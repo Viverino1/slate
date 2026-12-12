@@ -241,9 +241,18 @@ struct ToolDock: View {
 
         return VStack(spacing: 12) {
             HStack(spacing: 6) {
-                ForEach(InkStroke.widthPresets, id: \.self) { width in
+                ForEach(Array(InkStroke.widthPresets.enumerated()), id: \.offset) { index, width in
                     let selected = abs(inkWidth - width) < 0.01
-                    let dotSize = min(max(width * 2, 5), 18)
+                    let dotSize: CGFloat = switch index {
+                    case 0: 6
+                    case 1: 10
+                    default: 16
+                    }
+                    let sizeLabel = switch index {
+                    case 0: "Small"
+                    case 1: "Medium"
+                    default: "Large"
+                    }
                     Button {
                         inkWidth = width
                     } label: {
@@ -259,36 +268,21 @@ struct ToolDock: View {
                             .contentShape(.circle)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Thickness \(Int(width.rounded()))")
+                    .accessibilityLabel("\(sizeLabel) thickness")
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
 
             Divider()
 
-            HStack(spacing: 10) {
-                ForEach(InkColor.allCases, id: \.self) { choice in
-                    let selected = inkColor == choice
-                    Button {
-                        inkColor = choice
-                    } label: {
-                        ZStack {
-                            if selected {
-                                Circle()
-                                    .strokeBorder(Color.primary.opacity(0.75), lineWidth: 2)
-                                    .frame(width: 34, height: 34)
-                            }
-                            Circle()
-                                .fill(Color(uiColor: choice.uiColor(dark: isDark)))
-                                .frame(width: 26, height: 26)
-                        }
-                        .frame(width: 38, height: 38)
-                        .contentShape(.circle)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(choice == .adaptive ? (isDark ? "White" : "Black") : choice.title)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
+            InkColorCircles(
+                selectedColor: inkColor,
+                circleSize: 26,
+                ringSize: 34,
+                hitSize: 38,
+                spacing: 10
+            ) { choice in
+                inkColor = choice
             }
         }
         .padding(12)

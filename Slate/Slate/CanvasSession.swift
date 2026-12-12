@@ -58,22 +58,32 @@ nonisolated struct EncodedStroke: Codable, Sendable {
     }
 }
 
+nonisolated struct EncodedPDFPage: Codable, Sendable {
+    var id: UUID
+    var documentID: UUID?
+    var frame: CGRect
+    var pngData: Data
+}
+
 nonisolated struct DrawingSnapshot: Codable, Sendable {
     var strokes: [EncodedStroke] = []
+    var pdfPages: [EncodedPDFPage] = []
     var viewport = CanvasViewport()
 
     private enum CodingKeys: String, CodingKey {
-        case strokes, viewport
+        case strokes, pdfPages, viewport
     }
 
-    init(strokes: [EncodedStroke] = [], viewport: CanvasViewport = CanvasViewport()) {
+    init(strokes: [EncodedStroke] = [], pdfPages: [EncodedPDFPage] = [], viewport: CanvasViewport = CanvasViewport()) {
         self.strokes = strokes
+        self.pdfPages = pdfPages
         self.viewport = viewport
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         viewport = try container.decodeIfPresent(CanvasViewport.self, forKey: .viewport) ?? CanvasViewport()
+        pdfPages = try container.decodeIfPresent([EncodedPDFPage].self, forKey: .pdfPages) ?? []
         if let styled = try? container.decodeIfPresent([EncodedStroke].self, forKey: .strokes) {
             strokes = styled
         } else {
@@ -126,8 +136,8 @@ final class StrokeDraft {
 }
 
 final class InkStroke {
-    nonisolated static let defaultWidth: CGFloat = 3.2
-    static let widthPresets: [CGFloat] = [1.8, 3.2, 5.5, 9.0]
+    nonisolated static let defaultWidth: CGFloat = 1.8
+    static let widthPresets: [CGFloat] = [1.8, 3.2, 9.0]
     let id: UUID
     let points: [CGPoint]
     let color: InkColor
@@ -145,7 +155,16 @@ final class InkStroke {
         bounds = path.boundingBoxOfPath.insetBy(dx: -width / 2, dy: -width / 2)
     }
 
-    func transformed(translation: CGPoint = .zero, scale: CGFloat = 1, anchor: CGPoint = .zero) -> InkStroke {
+    convenience init?(points: [CGPoint], color: InkColor, width: CGFloat, id: UUID = UUID()) {
+        guard let first = points.first else { return nil }
+        let draft = StrokeDraft(at: first, color: color, width: width)
+        for point in points.dropFirst() {
+            draft.append(point)
+        }
+        self.init(draft: draft, id: id)
+    }
+
+    func transformed(translation: CGPoint = .zero, scale: CGFloat = 1, anchor: CGPoint = .zero, newID: UUID? = nil) -> InkStroke {
         let newWidth = scale == 1 ? width : min(max(width * scale, 0.8), 40)
         let transformedPoints = points.map { point in
             CGPoint(
@@ -153,12 +172,12 @@ final class InkStroke {
                 y: anchor.y + (point.y - anchor.y) * scale + translation.y
             )
         }
-        guard let first = transformedPoints.first else { return self }
-        let draft = StrokeDraft(at: first, color: color, width: newWidth)
-        for point in transformedPoints.dropFirst() {
-            draft.append(point)
-        }
-        return InkStroke(draft: draft, id: id)
+        return InkStroke(points: transformedPoints, color: color, width: newWidth, id: newID ?? id) ?? self
+    }
+
+    func recolored(_ newColor: InkColor) -> InkStroke {
+        guard newColor != color else { return self }
+        return InkStroke(points: points, color: newColor, width: width, id: id) ?? self
     }
 
     func intersectsEraser(from start: CGPoint, to end: CGPoint, radius: CGFloat) -> Bool {
@@ -188,15 +207,70 @@ final class InkStroke {
     }
 }
 
+final class CanvasPDFPage: Identifiable {
+    final class MaskStorage {
+        let pngData: Data
+        lazy var mask: CGImage? = PDFImporter.decodeInkMask(from: pngData)
+
+        init(pngData: Data) {
+            self.pngData = pngData
+        }
+    }
+
+    let id: UUID
+    let documentID: UUID
+    let frame: CGRect
+    let storage: MaskStorage
+
+    var pngData: Data { storage.pngData }
+    var inkMask: CGImage? { storage.mask }
+
+    init(id: UUID = UUID(), documentID: UUID = UUID(), frame: CGRect, pngData: Data) {
+        self.id = id
+        self.documentID = documentID
+        self.frame = frame
+        self.storage = MaskStorage(pngData: pngData)
+    }
+
+    init(id: UUID, documentID: UUID, frame: CGRect, storage: MaskStorage) {
+        self.id = id
+        self.documentID = documentID
+        self.frame = frame
+        self.storage = storage
+    }
+
+    func transformed(
+        translation: CGPoint = .zero,
+        scale: CGFloat = 1,
+        anchor: CGPoint = .zero,
+        newID: UUID? = nil,
+        newDocumentID: UUID? = nil
+    ) -> CanvasPDFPage {
+        let transformedFrame = CGRect(
+            x: anchor.x + (frame.minX - anchor.x) * scale + translation.x,
+            y: anchor.y + (frame.minY - anchor.y) * scale + translation.y,
+            width: max(frame.width * scale, 24),
+            height: max(frame.height * scale, 24)
+        ).standardized
+        return CanvasPDFPage(
+            id: newID ?? id,
+            documentID: newDocumentID ?? documentID,
+            frame: transformedFrame,
+            storage: storage
+        )
+    }
+}
+
 @Observable
 final class CanvasSession {
     private enum Edit {
-        case draw(InkStroke)
-        case erase([(index: Int, stroke: InkStroke)])
-        case transform([(index: Int, before: InkStroke, after: InkStroke)])
+        case insert(strokes: [InkStroke], pages: [CanvasPDFPage])
+        case erase(strokes: [(index: Int, stroke: InkStroke)], pages: [(index: Int, page: CanvasPDFPage)])
+        case replace(strokes: [(index: Int, before: InkStroke, after: InkStroke)], pages: [(index: Int, before: CanvasPDFPage, after: CanvasPDFPage)])
     }
 
     private(set) var strokes: [InkStroke]
+    private(set) var pdfPages: [CanvasPDFPage]
     private(set) var revision = 0
     private var past: [Edit] = []
     private var future: [Edit] = []
@@ -208,6 +282,13 @@ final class CanvasSession {
         viewport = snapshot.viewport
         committedViewport = snapshot.viewport
         strokes = Self.makeStrokes(from: snapshot)
+        pdfPages = Self.makePDFPages(from: snapshot)
+    }
+
+    private static func makePDFPages(from snapshot: DrawingSnapshot) -> [CanvasPDFPage] {
+        snapshot.pdfPages.map {
+            CanvasPDFPage(id: $0.id, documentID: $0.documentID ?? $0.id, frame: $0.frame, pngData: $0.pngData)
+        }
     }
 
     private static func makeStrokes(from snapshot: DrawingSnapshot) -> [InkStroke] {
@@ -224,8 +305,16 @@ final class CanvasSession {
     var snapshot: DrawingSnapshot {
         DrawingSnapshot(
             strokes: strokes.map { EncodedStroke(points: $0.points, color: $0.color, width: $0.width) },
+            pdfPages: pdfPages.map {
+                EncodedPDFPage(id: $0.id, documentID: $0.documentID, frame: $0.frame, pngData: $0.pngData)
+            },
             viewport: viewport
         )
+    }
+
+    var contentBounds: CGRect {
+        let strokeBounds = strokes.reduce(CGRect.null) { $0.union($1.bounds) }
+        return pdfPages.reduce(strokeBounds) { $0.union($1.frame) }
     }
 
     var canUndo: Bool { !past.isEmpty }
@@ -245,47 +334,116 @@ final class CanvasSession {
         viewport = snapshot.viewport
         committedViewport = snapshot.viewport
         strokes = Self.makeStrokes(from: snapshot)
+        pdfPages = Self.makePDFPages(from: snapshot)
         past.removeAll()
         future.removeAll()
         revision += 1
     }
 
+    @discardableResult
+    func importPDFPages(_ imported: [ImportedPDFPage], visibleWorldRect: CGRect) -> CGRect? {
+        guard !imported.isEmpty else { return nil }
+        let pageGap: CGFloat = 28
+        let anchorGap: CGFloat = 56
+        let existing = contentBounds
+        let centerX = existing.isNull ? visibleWorldRect.midX : existing.midX
+        var cursorY = existing.isNull ? (visibleWorldRect.minY + pageGap) : (existing.maxY + anchorGap)
+        let documentID = UUID()
+
+        var placed: [CanvasPDFPage] = []
+        placed.reserveCapacity(imported.count)
+        for page in imported {
+            let frame = CGRect(
+                x: centerX - page.size.width / 2,
+                y: cursorY,
+                width: page.size.width,
+                height: page.size.height
+            )
+            placed.append(CanvasPDFPage(documentID: documentID, frame: frame, pngData: page.pngData))
+            cursorY = frame.maxY + pageGap
+        }
+        apply(.insert(strokes: [], pages: placed))
+        return placed.first?.frame
+    }
+
     func draw(_ stroke: InkStroke) {
-        apply(.draw(stroke))
+        apply(.insert(strokes: [stroke], pages: []))
+    }
+
+    func insert(strokes newStrokes: [InkStroke] = [], pages newPages: [CanvasPDFPage] = []) {
+        guard !newStrokes.isEmpty || !newPages.isEmpty else { return }
+        apply(.insert(strokes: newStrokes, pages: newPages))
+    }
+
+    func erase(strokeIDs: Set<UUID> = [], pageIDs: Set<UUID> = []) {
+        let removedStrokes = strokeIDs.isEmpty ? [] : strokes.enumerated().compactMap { index, stroke in
+            strokeIDs.contains(stroke.id) ? (index, stroke) : nil
+        }
+        let removedPages = pageIDs.isEmpty ? [] : pdfPages.enumerated().compactMap { index, page in
+            pageIDs.contains(page.id) ? (index, page) : nil
+        }
+        guard !removedStrokes.isEmpty || !removedPages.isEmpty else { return }
+        apply(.erase(strokes: removedStrokes, pages: removedPages))
     }
 
     func erase(_ ids: Set<UUID>) {
-        guard !ids.isEmpty else { return }
-        let removed = strokes.enumerated().compactMap { index, stroke in
-            ids.contains(stroke.id) ? (index, stroke) : nil
-        }
-        guard !removed.isEmpty else { return }
-        apply(.erase(removed))
+        erase(strokeIDs: ids)
     }
 
-    func transform(_ ids: Set<UUID>, translation: CGPoint = .zero, scale: CGFloat = 1, anchor: CGPoint = .zero) {
+    func deletePDFPage(_ id: UUID) {
+        erase(pageIDs: [id])
+    }
+
+    func transform(
+        strokeIDs: Set<UUID> = [],
+        pageIDs: Set<UUID> = [],
+        translation: CGPoint = .zero,
+        scale: CGFloat = 1,
+        anchor: CGPoint = .zero
+    ) {
+        let changedStrokes: [(index: Int, before: InkStroke, after: InkStroke)] = strokeIDs.isEmpty ? [] : strokes.enumerated().compactMap { index, stroke in
+            guard strokeIDs.contains(stroke.id) else { return nil }
+            return (index, stroke, stroke.transformed(translation: translation, scale: scale, anchor: anchor))
+        }
+        let changedPages: [(index: Int, before: CanvasPDFPage, after: CanvasPDFPage)] = pageIDs.isEmpty ? [] : pdfPages.enumerated().compactMap { index, page in
+            guard pageIDs.contains(page.id) else { return nil }
+            return (index, page, page.transformed(translation: translation, scale: scale, anchor: anchor))
+        }
+        guard !changedStrokes.isEmpty || !changedPages.isEmpty else { return }
+        apply(.replace(strokes: changedStrokes, pages: changedPages))
+    }
+
+    func recolor(_ ids: Set<UUID>, to color: InkColor) {
         guard !ids.isEmpty else { return }
         let changed = strokes.enumerated().compactMap { index, stroke -> (index: Int, before: InkStroke, after: InkStroke)? in
-            guard ids.contains(stroke.id) else { return nil }
-            let updated = stroke.transformed(translation: translation, scale: scale, anchor: anchor)
-            return (index, stroke, updated)
+            guard ids.contains(stroke.id), stroke.color != color else { return nil }
+            return (index, stroke, stroke.recolored(color))
         }
         guard !changed.isEmpty else { return }
-        apply(.transform(changed))
+        apply(.replace(strokes: changed, pages: []))
     }
 
     func undo() {
         guard let edit = past.popLast() else { return }
         switch edit {
-        case .draw:
-            strokes.removeLast()
-        case .erase(let removed):
-            for (index, stroke) in removed {
+        case .insert(let insertedStrokes, let insertedPages):
+            let sIDs = Set(insertedStrokes.map(\.id))
+            strokes.removeAll { sIDs.contains($0.id) }
+            let pIDs = Set(insertedPages.map(\.id))
+            pdfPages.removeAll { pIDs.contains($0.id) }
+        case .erase(let removedStrokes, let removedPages):
+            for (index, stroke) in removedStrokes {
                 strokes.insert(stroke, at: index)
             }
-        case .transform(let changed):
-            for (index, before, _) in changed {
+            for (index, page) in removedPages {
+                pdfPages.insert(page, at: index)
+            }
+        case .replace(let changedStrokes, let changedPages):
+            for (index, before, _) in changedStrokes {
                 strokes[index] = before
+            }
+            for (index, before, _) in changedPages {
+                pdfPages[index] = before
             }
         }
         future.append(edit)
@@ -306,14 +464,20 @@ final class CanvasSession {
 
     private func perform(_ edit: Edit) {
         switch edit {
-        case .draw(let stroke):
-            strokes.append(stroke)
-        case .erase(let removed):
-            let ids = Set(removed.map { $0.stroke.id })
-            strokes.removeAll { ids.contains($0.id) }
-        case .transform(let changed):
-            for (index, _, after) in changed {
+        case .insert(let insertedStrokes, let insertedPages):
+            strokes.append(contentsOf: insertedStrokes)
+            pdfPages.append(contentsOf: insertedPages)
+        case .erase(let removedStrokes, let removedPages):
+            let sIDs = Set(removedStrokes.map { $0.stroke.id })
+            strokes.removeAll { sIDs.contains($0.id) }
+            let pIDs = Set(removedPages.map { $0.page.id })
+            pdfPages.removeAll { pIDs.contains($0.id) }
+        case .replace(let changedStrokes, let changedPages):
+            for (index, _, after) in changedStrokes {
                 strokes[index] = after
+            }
+            for (index, _, after) in changedPages {
+                pdfPages[index] = after
             }
         }
         past.append(edit)

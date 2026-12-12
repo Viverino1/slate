@@ -43,12 +43,16 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var erased: Set<UUID> = []
     private var lastEraserPoint: CGPoint?
     private var selectedIDs: Set<UUID> = []
+    private var selectedPageIDs: Set<UUID> = []
     private var selectionAction: SelectionAction?
-    private lazy var deleteButton = makeDeleteButton()
     private var fitAnimation: FitAnimation?
     private var fitDisplayLink: CADisplayLink?
     private var panGesture: UIPanGestureRecognizer?
     private var pinchGesture: UIPinchGestureRecognizer?
+    private var fitTapGesture: UITapGestureRecognizer?
+    private var pasteLongPressGesture: UILongPressGestureRecognizer?
+    private var lastFitTapTime: CFTimeInterval = 0
+    private let feedback = UIImpactFeedbackGenerator(style: .light)
 
     var tool: WritingTool = .pencil {
         didSet {
@@ -60,6 +64,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     var inkColor: InkColor = .adaptive
     var inkWidth: CGFloat = InkStroke.defaultWidth
     var fitViewport: CGRect?
+    var menuModel: CanvasMenuModel?
     var onOpenFiles: (() -> Void)?
 
     override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
@@ -97,10 +102,12 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         addGestureRecognizer(pinch)
 
         let fitTap = UITapGestureRecognizer(target: self, action: #selector(handleFitTap(_:)))
-        fitTap.numberOfTouchesRequired = 3
+        fitTap.numberOfTouchesRequired = 1
         fitTap.numberOfTapsRequired = 2
         fitTap.allowedTouchTypes = directType
         fitTap.cancelsTouchesInView = false
+        fitTap.delegate = self
+        fitTapGesture = fitTap
         addGestureRecognizer(fitTap)
 
         let filesSwipe = UISwipeGestureRecognizer(target: self, action: #selector(handleFilesSwipe(_:)))
@@ -110,7 +117,15 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         filesSwipe.cancelsTouchesInView = false
         addGestureRecognizer(filesSwipe)
 
-        addSubview(deleteButton)
+        let pasteLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handlePasteLongPress(_:)))
+        pasteLongPress.numberOfTouchesRequired = 1
+        pasteLongPress.minimumPressDuration = 0.42
+        pasteLongPress.allowableMovement = 12
+        pasteLongPress.allowedTouchTypes = directType
+        pasteLongPress.cancelsTouchesInView = false
+        pasteLongPress.delegate = self
+        pasteLongPressGesture = pasteLongPress
+        addGestureRecognizer(pasteLongPress)
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: WritingCanvas, _) in
             view.setNeedsDisplay()
@@ -119,7 +134,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        updateDeleteButton()
+        updateSelectionMenu()
     }
 
     @available(*, unavailable)
@@ -130,10 +145,19 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     func refreshDrawing(revision: Int) {
         guard drawingRevision != revision else { return }
         drawingRevision = revision
+        hidePasteMenu()
         stopFitting()
         cancelEdit()
         selectedIDs.formIntersection(Set(session.strokes.map(\.id)))
+        selectedPageIDs.formIntersection(Set(session.pdfPages.map(\.id)))
         applyViewport(session.viewport)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === pasteLongPressGesture || gestureRecognizer === fitTapGesture {
+            return touch.view === self && touch.type == .direct
+        }
+        return true
     }
 
     func gestureRecognizer(
@@ -156,7 +180,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
         let dark = traitCollection.userInterfaceStyle == .dark
-        context.setFillColor((dark ? UIColor(white: 0.10, alpha: 1) : UIColor(red: 0.985, green: 0.980, blue: 0.966, alpha: 1)).cgColor)
+        context.setFillColor(Self.canvasBackgroundColor(dark: dark).cgColor)
         context.fill(rect)
 
         let visible = CGRect(
@@ -167,6 +191,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         context.scaleBy(x: zoom, y: zoom)
         context.translateBy(x: -camera.x, y: -camera.y)
         drawGrid(in: context, visible: visible, dark: dark)
+        drawPDFPages(in: context, visible: visible, dark: dark)
         context.setLineCap(.round)
         context.setLineJoin(.round)
         drawStrokes(in: context, visible: visible, dark: dark)
@@ -179,6 +204,73 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         context.restoreGState()
 
         drawSelectionOverlay(in: context)
+    }
+
+    private static func canvasBackgroundColor(dark: Bool) -> UIColor {
+        dark ? UIColor(white: 0.10, alpha: 1) : UIColor(red: 0.985, green: 0.980, blue: 0.966, alpha: 1)
+    }
+
+    private func drawPDFPages(in context: CGContext, visible: CGRect, dark: Bool) {
+        guard !session.pdfPages.isEmpty else { return }
+        let pageBackground = Self.canvasBackgroundColor(dark: dark).cgColor
+        let pageInk = InkColor.adaptive.uiColor(dark: dark).cgColor
+        let borderColor = (dark ? UIColor(white: 1, alpha: 0.16) : UIColor(white: 0, alpha: 0.14)).cgColor
+        let borderWidth = max(0.75, 1 / zoom)
+        let isTransforming = switch selectionAction {
+        case .move, .resize: true
+        case .lasso, .none: false
+        }
+
+        for page in session.pdfPages where !(isTransforming && selectedPageIDs.contains(page.id)) {
+            guard page.frame.intersects(visible) else { continue }
+            drawPDFPage(page, in: page.frame, context: context, background: pageBackground, ink: pageInk, border: borderColor, borderWidth: borderWidth)
+        }
+
+        if isTransforming, !selectedPageIDs.isEmpty {
+            for page in session.pdfPages where selectedPageIDs.contains(page.id) {
+                let frame = livePageFrame(for: page)
+                guard frame.intersects(visible) else { continue }
+                drawPDFPage(page, in: frame, context: context, background: pageBackground, ink: pageInk, border: borderColor, borderWidth: borderWidth)
+            }
+        }
+    }
+
+    private func drawPDFPage(
+        _ page: CanvasPDFPage,
+        in frame: CGRect,
+        context: CGContext,
+        background: CGColor,
+        ink: CGColor,
+        border: CGColor,
+        borderWidth: CGFloat
+    ) {
+        context.setFillColor(background)
+        context.fill(frame)
+
+        if let mask = page.inkMask {
+            context.saveGState()
+            context.clip(to: frame)
+            context.translateBy(x: 0, y: frame.minY + frame.maxY)
+            context.scaleBy(x: 1, y: -1)
+            context.setFillColor(ink)
+            context.draw(mask, in: frame)
+            context.restoreGState()
+        }
+
+        context.setStrokeColor(border)
+        context.setLineWidth(borderWidth)
+        context.stroke(frame)
+    }
+
+    private func livePageFrame(for page: CanvasPDFPage) -> CGRect {
+        switch selectionAction {
+        case .move(_, let translation):
+            return page.frame.offsetBy(dx: translation.x, dy: translation.y)
+        case .resize(let anchor, _, _, _, let scale):
+            return page.transformed(scale: scale, anchor: anchor).frame
+        case .lasso, .none:
+            return page.frame
+        }
     }
 
     private func drawStrokes(in context: CGContext, visible: CGRect, dark: Bool) {
@@ -294,6 +386,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        hidePasteMenu()
         let liveFingers = activeFingerCount(event: event, adding: touches)
         if let active = activeTouch, active.phase == .ended || active.phase == .cancelled {
             cancelEdit()
@@ -341,7 +434,9 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         } else if !removed.isEmpty {
             session.erase(removed)
         } else if let completedSelection {
-            finishSelection(completedSelection)
+            if CACurrentMediaTime() - lastFitTapTime >= 0.08 {
+                finishSelection(completedSelection)
+            }
         } else {
             session.commitViewport()
         }
@@ -377,12 +472,13 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         switch gesture.state {
         case .began, .changed:
             guard activeTouch?.type != .pencil, gesture.numberOfTouches == 2 else { return }
+            hidePasteMenu()
             stopFitting()
             cancelEdit()
             camera.x -= movement.x / zoom
             camera.y -= movement.y / zoom
             session.updateViewport(CanvasViewport(origin: camera, zoom: zoom))
-            updateDeleteButton()
+            updateSelectionMenu()
             setNeedsDisplay()
         case .ended, .cancelled:
             session.commitViewport()
@@ -400,6 +496,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             let lowerBound = min(Self.minZoom, zoom)
             let newZoom = min(max(zoom * scale, lowerBound), Self.maxZoom)
             guard newZoom != zoom else { return }
+            hidePasteMenu()
             stopFitting()
             cancelEdit()
             let focus = gesture.location(in: self)
@@ -415,34 +512,99 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     @objc private func handleFitTap(_ gesture: UITapGestureRecognizer) {
         guard gesture.state == .ended else { return }
+        lastFitTapTime = CACurrentMediaTime()
+        hidePasteMenu()
         cancelEdit()
+        selectedIDs.removeAll()
+        selectedPageIDs.removeAll()
+        updateSelectionMenu()
         let viewport = fitViewport ?? convert(bounds.inset(by: safeAreaInsets), to: nil)
         fitDrawing(in: viewport)
     }
 
     @objc private func handleFilesSwipe(_ gesture: UISwipeGestureRecognizer) {
         guard gesture.state == .ended else { return }
+        hidePasteMenu()
         cancelEdit()
         onOpenFiles?()
     }
 
+    @objc private func handlePasteLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        guard activeTouch?.type != .pencil, activeFingerCount(event: nil) <= 1 else {
+            return
+        }
+        cancelEdit()
+        menuModel?.pastePoint = gesture.location(in: self)
+        feedback.impactOccurred()
+    }
+
+    var visibleWritingWorldRect: CGRect {
+        let viewport = screenWritingViewport()
+        return CGRect(
+            origin: worldPoint(at: viewport.origin),
+            size: CGSize(width: viewport.width / zoom, height: viewport.height / zoom)
+        )
+    }
+
+    private func screenWritingViewport() -> CGRect {
+        if let fitViewport {
+            let converted = convert(fitViewport, from: nil).intersection(bounds)
+            if !converted.isEmpty { return converted }
+        }
+        let safe = bounds.inset(by: safeAreaInsets)
+        return safe.isEmpty ? bounds : safe
+    }
+
+    func revealImportedPage(_ pageFrame: CGRect) {
+        let viewport = screenWritingViewport()
+        guard !viewport.isEmpty else { return }
+        let padding = min(24, viewport.width / 4, viewport.height / 4)
+        let available = viewport.insetBy(dx: padding, dy: padding)
+        let targetZoom = max(min(zoom, available.width / pageFrame.width), Self.minZoom)
+        guard targetZoom.isFinite, targetZoom > 0 else { return }
+
+        let currentVisible = CGRect(
+            origin: worldPoint(at: available.origin),
+            size: CGSize(width: available.width / zoom, height: available.height / zoom)
+        )
+        let previewHeight = min(pageFrame.height, max(120, available.height * 0.45))
+        let topBand = CGRect(x: pageFrame.minX, y: pageFrame.minY, width: pageFrame.width, height: previewHeight)
+        if targetZoom == zoom, currentVisible.contains(topBand) {
+            return
+        }
+
+        let destination = CanvasViewport(
+            origin: CGPoint(
+                x: pageFrame.midX - available.midX / targetZoom,
+                y: pageFrame.minY - available.minY / targetZoom
+            ),
+            zoom: targetZoom
+        )
+        animateViewport(to: destination, anchor: CGPoint(x: available.midX, y: available.midY))
+    }
+
     func fitDrawing(in windowViewport: CGRect) {
-        let ink = session.strokes.reduce(CGRect.null) { $0.union($1.bounds) }
-        guard !ink.isNull else { return }
+        let content = session.contentBounds
+        guard !content.isNull else { return }
 
         let viewport = convert(windowViewport, from: nil).intersection(bounds)
         guard !viewport.isEmpty else { return }
         let padding = min(24, viewport.width / 4, viewport.height / 4)
         let available = viewport.insetBy(dx: padding, dy: padding)
-        let fittedZoom = min(1, available.width / ink.width, available.height / ink.height)
+        let fittedZoom = min(1, available.width / content.width, available.height / content.height)
         guard fittedZoom.isFinite, fittedZoom > 0 else { return }
 
-        cancelEdit()
-        stopFitting()
         let destination = CanvasViewport(
-            origin: CGPoint(x: ink.midX - available.midX / fittedZoom, y: ink.midY - available.midY / fittedZoom),
+            origin: CGPoint(x: content.midX - available.midX / fittedZoom, y: content.midY - available.midY / fittedZoom),
             zoom: fittedZoom
         )
+        animateViewport(to: destination, anchor: CGPoint(x: available.midX, y: available.midY))
+    }
+
+    private func animateViewport(to destination: CanvasViewport, anchor: CGPoint) {
+        cancelEdit()
+        stopFitting()
         guard camera != destination.origin || zoom != destination.zoom else { return }
         if UIAccessibility.isReduceMotionEnabled || window == nil {
             applyViewport(destination)
@@ -453,7 +615,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         fitAnimation = FitAnimation(
             start: CanvasViewport(origin: camera, zoom: zoom),
             end: destination,
-            anchor: CGPoint(x: available.midX, y: available.midY),
+            anchor: anchor,
             startTime: CACurrentMediaTime()
         )
         let link = CADisplayLink(target: self, selector: #selector(updateFit(_:)))
@@ -477,7 +639,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         camera = viewport.origin
         zoom = viewport.zoom
         session.updateViewport(viewport)
-        updateDeleteButton()
+        updateSelectionMenu()
         setNeedsDisplay()
     }
 
@@ -495,6 +657,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             beginSelection(at: point, screen: touch.preciseLocation(in: self))
         } else {
             selectedIDs.removeAll()
+            selectedPageIDs.removeAll()
             switch tool {
             case .pencil:
                 draft = StrokeDraft(at: point, color: inkColor, width: inkWidth)
@@ -502,7 +665,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                 erase(from: point, to: point)
             }
         }
-        updateDeleteButton()
+        updateSelectionMenu()
         setNeedsDisplay()
     }
 
@@ -526,7 +689,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         erased.removeAll()
         lastEraserPoint = nil
         selectionAction = nil
-        updateDeleteButton()
+        updateSelectionMenu()
         setNeedsDisplay()
     }
 
@@ -599,8 +762,13 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                 let radius = 14 / zoom
                 if let hit = session.strokes.last(where: { $0.intersectsEraser(from: tap, to: tap, radius: radius) }) {
                     selectedIDs = [hit.id]
+                    selectedPageIDs.removeAll()
+                } else if let hitPage = session.pdfPages.last(where: { $0.frame.contains(tap) }) {
+                    selectedIDs.removeAll()
+                    selectedPageIDs = [hitPage.id]
                 } else {
                     selectedIDs.removeAll()
+                    selectedPageIDs.removeAll()
                 }
             } else if points.count >= 3 {
                 let lassoPath = CGMutablePath()
@@ -619,91 +787,140 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                     let insideCount = stroke.points.reduce(0) { $0 + (lassoPath.contains($1) ? 1 : 0) }
                     return insideCount >= max(1, (stroke.points.count + 2) / 3) ? stroke.id : nil
                 })
+                selectedPageIDs = Set(session.pdfPages.compactMap { page in
+                    let pageBox = page.frame
+                    guard pageBox.intersects(lassoBounds) else { return nil }
+                    let containsCorner = corners(of: pageBox).contains { lassoPath.contains($0) }
+                    let containsCenter = lassoPath.contains(CGPoint(x: pageBox.midX, y: pageBox.midY))
+                    let coversMajorSpan = containsCenter && (
+                        lassoBounds.width >= pageBox.width * 0.45 || lassoBounds.height >= pageBox.height * 0.45
+                    )
+                    let emptyCanvasLoop = selectedIDs.isEmpty && (containsCorner || containsCenter)
+                    return (containsCorner || coversMajorSpan || emptyCanvasLoop) ? page.id : nil
+                })
             } else {
                 selectedIDs.removeAll()
+                selectedPageIDs.removeAll()
             }
             session.commitViewport()
-            updateDeleteButton()
+            updateSelectionMenu()
             setNeedsDisplay()
         case .move(_, let translation):
             if hypot(translation.x * zoom, translation.y * zoom) >= 1.5 {
-                session.transform(selectedIDs, translation: translation)
+                session.transform(strokeIDs: selectedIDs, pageIDs: selectedPageIDs, translation: translation)
             } else {
                 session.commitViewport()
             }
-            updateDeleteButton()
+            updateSelectionMenu()
         case .resize(let anchor, _, _, _, let scale):
             if abs(scale - 1) >= 0.003 {
-                session.transform(selectedIDs, scale: scale, anchor: anchor)
+                session.transform(strokeIDs: selectedIDs, pageIDs: selectedPageIDs, scale: scale, anchor: anchor)
             } else {
                 session.commitViewport()
             }
-            updateDeleteButton()
+            updateSelectionMenu()
         }
     }
 
-    @objc private func deleteSelection() {
-        let ids = selectedIDs
-        guard !ids.isEmpty else { return }
-        selectedIDs.removeAll()
-        selectionAction = nil
-        session.erase(ids)
+    private func selectedStrokes() -> [InkStroke] {
+        session.strokes.filter { selectedIDs.contains($0.id) }
+    }
+
+    private func selectedPages() -> [CanvasPDFPage] {
+        session.pdfPages.filter { selectedPageIDs.contains($0.id) }
+    }
+
+    private func commonSelectionColor() -> InkColor? {
+        let strokes = selectedStrokes()
+        guard let first = strokes.first else { return nil }
+        return strokes.allSatisfy { $0.color == first.color } ? first.color : nil
+    }
+
+    func recolorSelection(_ color: InkColor) {
+        guard !selectedIDs.isEmpty else { return }
+        session.recolor(selectedIDs, to: color)
         drawingRevision = session.revision
-        updateDeleteButton()
+        updateSelectionMenu()
         setNeedsDisplay()
     }
 
-    private func makeDeleteButton() -> UIButton {
-        var config = UIButton.Configuration.glass()
-        config.image = UIImage(systemName: "trash")
-        config.title = "Delete"
-        config.imagePadding = 6
-        config.baseForegroundColor = .label
-        config.cornerStyle = .capsule
-        config.contentInsets = NSDirectionalEdgeInsets(top: 9, leading: 14, bottom: 9, trailing: 14)
-        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-            var outgoing = incoming
-            outgoing.font = UIFont.systemFont(ofSize: 15, weight: .medium)
-            return outgoing
-        }
-        let button = UIButton(configuration: config)
-        button.isHidden = true
-        button.accessibilityLabel = "Delete selection"
-        button.addTarget(self, action: #selector(deleteSelection), for: .touchUpInside)
-        return button
+    func copySelection() {
+        let strokes = selectedStrokes()
+        let pages = selectedPages()
+        guard !strokes.isEmpty || !pages.isEmpty else { return }
+        HandwritingClipboard.shared.copy(strokes: strokes, pages: pages)
+        selectedIDs.removeAll()
+        selectedPageIDs.removeAll()
+        selectionAction = nil
+        updateSelectionMenu()
+        setNeedsDisplay()
+        feedback.impactOccurred()
     }
 
-    private func updateDeleteButton() {
+    func duplicateSelection() {
+        let duplicated = HandwritingClipboard.duplicate(strokes: selectedStrokes(), pages: selectedPages())
+        guard !duplicated.strokes.isEmpty || !duplicated.pages.isEmpty else { return }
+        session.insert(strokes: duplicated.strokes, pages: duplicated.pages)
+        drawingRevision = session.revision
+        selectedIDs = Set(duplicated.strokes.map(\.id))
+        selectedPageIDs = Set(duplicated.pages.map(\.id))
+        selectionAction = nil
+        updateSelectionMenu()
+        setNeedsDisplay()
+    }
+
+    func pasteSelection() {
+        guard let anchor = menuModel?.pastePoint else { return }
+        hidePasteMenu()
+        let pasted = HandwritingClipboard.shared.pasteContent(centeredAt: worldPoint(at: anchor))
+        guard !pasted.strokes.isEmpty || !pasted.pages.isEmpty else { return }
+        session.insert(strokes: pasted.strokes, pages: pasted.pages)
+        drawingRevision = session.revision
+        selectedIDs = Set(pasted.strokes.map(\.id))
+        selectedPageIDs = Set(pasted.pages.map(\.id))
+        selectionAction = nil
+        updateSelectionMenu()
+        setNeedsDisplay()
+    }
+
+    func deleteSelection() {
+        let strokeIDs = selectedIDs
+        let pageIDs = selectedPageIDs
+        guard !strokeIDs.isEmpty || !pageIDs.isEmpty else { return }
+        selectedIDs.subtract(strokeIDs)
+        selectedPageIDs.subtract(pageIDs)
+        selectionAction = nil
+        session.erase(strokeIDs: strokeIDs, pageIDs: pageIDs)
+        drawingRevision = session.revision
+        updateSelectionMenu()
+        setNeedsDisplay()
+    }
+
+    private func updateSelectionMenu() {
         guard selectionAction == nil,
               let worldBox = baseSelectionWorldBounds(),
               bounds.width > 0, bounds.height > 0 else {
-            deleteButton.isHidden = true
+            menuModel?.selectionBox = nil
+            menuModel?.selectionColor = nil
+            menuModel?.hasSelectedStrokes = false
             return
         }
-        let screenBox = selectionScreenRect(for: worldBox)
-        let size = deleteButton.sizeThatFits(bounds.size)
-        let width = max(size.width, 96)
-        let height = max(size.height, 38)
-        let margin: CGFloat = 12
-        let minX = safeAreaInsets.left + margin + width / 2
-        let maxX = max(minX, bounds.width - safeAreaInsets.right - margin - width / 2)
-        let centerX = min(max(screenBox.midX, minX), maxX)
+        menuModel?.selectionBox = selectionScreenRect(for: worldBox)
+        menuModel?.selectionColor = commonSelectionColor()
+        menuModel?.hasSelectedStrokes = !selectedIDs.isEmpty
+    }
 
-        let minY = safeAreaInsets.top + margin + height / 2
-        let maxY = max(minY, bounds.height - safeAreaInsets.bottom - margin - height / 2)
-        let belowY = screenBox.maxY + margin + height / 2
-        let targetY = belowY <= maxY ? belowY : (screenBox.minY - margin - height / 2)
-        let centerY = min(max(targetY, minY), maxY)
-
-        deleteButton.bounds = CGRect(origin: .zero, size: CGSize(width: width, height: height))
-        deleteButton.center = CGPoint(x: centerX, y: centerY)
-        deleteButton.isHidden = false
+    private func hidePasteMenu() {
+        menuModel?.pastePoint = nil
     }
 
     private func baseSelectionWorldBounds() -> CGRect? {
-        guard !selectedIDs.isEmpty else { return nil }
-        let box = session.strokes.reduce(CGRect.null) { partial, stroke in
+        guard !selectedIDs.isEmpty || !selectedPageIDs.isEmpty else { return nil }
+        var box = session.strokes.reduce(CGRect.null) { partial, stroke in
             selectedIDs.contains(stroke.id) ? partial.union(stroke.bounds) : partial
+        }
+        box = session.pdfPages.reduce(box) { partial, page in
+            selectedPageIDs.contains(page.id) ? partial.union(page.frame) : partial
         }
         return box.isNull ? nil : box
     }
