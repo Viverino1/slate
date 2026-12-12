@@ -102,7 +102,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         addGestureRecognizer(pinch)
 
         let fitTap = UITapGestureRecognizer(target: self, action: #selector(handleFitTap(_:)))
-        fitTap.numberOfTouchesRequired = 1
+        fitTap.numberOfTouchesRequired = 2
         fitTap.numberOfTapsRequired = 2
         fitTap.allowedTouchTypes = directType
         fitTap.cancelsTouchesInView = false

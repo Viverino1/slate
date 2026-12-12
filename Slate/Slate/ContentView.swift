@@ -25,6 +25,7 @@ struct ContentView: View {
             menuModel: menuModel
         )
         .ignoresSafeArea()
+        .statusBarHidden(true)
         .overlay {
             CanvasOverlaysView(
                 menuModel: menuModel,

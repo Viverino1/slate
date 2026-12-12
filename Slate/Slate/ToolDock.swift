@@ -1,6 +1,6 @@
 import SwiftUI
 
-private enum DockPosition: CaseIterable {
+private enum DockPosition: String, CaseIterable {
     case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left
 
     var isVertical: Bool {
@@ -76,7 +76,7 @@ struct ToolDock: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Namespace private var dragSpace
-    @State private var dock: DockPosition = .top
+    @AppStorage("Toolbar Dock Position") private var dock: DockPosition = .top
     @State private var showPencilOptions = false
     @GestureState(resetTransaction: Transaction(animation: Self.snap)) private var translation: CGSize = .zero
 

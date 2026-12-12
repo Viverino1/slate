@@ -106,6 +106,8 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
         fatalError("Use init()")
     }
 
+    override var prefersStatusBarHidden: Bool { true }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         shouldShowFileExtensions = false
@@ -286,7 +288,7 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
                 session?.reload(from: snapshot)
             }
             observeStateChanges(for: document)
-            let editor = UIHostingController(rootView: ContentView(session: session) { [weak self] in
+            let editor = NoteEditorController(rootView: ContentView(session: session) { [weak self] in
                 self?.closeNote()
             })
             editor.modalPresentationStyle = .fullScreen
@@ -484,4 +486,8 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
         alert.addAction(UIAlertAction(title: "OK", style: .default))
         presenter.present(alert, animated: true)
     }
+}
+
+private final class NoteEditorController: UIHostingController<ContentView> {
+    override var prefersStatusBarHidden: Bool { true }
 }
