@@ -29,11 +29,11 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     private static let gridSpacing: CGFloat = 28
+    private static let gridDotDiameter: CGFloat = 1.6
     private static let minZoom: CGFloat = 0.05
     private static let maxZoom: CGFloat = 5
     private static let fitDuration: CFTimeInterval = 0.36
     private let session: CanvasSession
-    private lazy var gridColor = makeGridColor()
     private var camera = CGPoint.zero
     private var zoom: CGFloat = 1
     private var drawingRevision = 0
@@ -113,7 +113,6 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         addSubview(deleteButton)
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: WritingCanvas, _) in
-            view.gridColor = view.makeGridColor()
             view.setNeedsDisplay()
         }
     }
@@ -160,16 +159,6 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         context.setFillColor((dark ? UIColor(white: 0.10, alpha: 1) : UIColor(red: 0.985, green: 0.980, blue: 0.966, alpha: 1)).cgColor)
         context.fill(rect)
 
-        let pitch = gridPitch
-        context.saveGState()
-        context.setPatternPhase(CGSize(
-            width: (-camera.x * zoom).truncatingRemainder(dividingBy: pitch),
-            height: (camera.y * zoom).truncatingRemainder(dividingBy: pitch)
-        ))
-        gridColor.setFill()
-        context.fill(rect)
-        context.restoreGState()
-
         let visible = CGRect(
             origin: worldPoint(at: rect.origin),
             size: CGSize(width: rect.width / zoom, height: rect.height / zoom)
@@ -177,6 +166,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         context.saveGState()
         context.scaleBy(x: zoom, y: zoom)
         context.translateBy(x: -camera.x, y: -camera.y)
+        drawGrid(in: context, visible: visible, dark: dark)
         context.setLineCap(.round)
         context.setLineJoin(.round)
         drawStrokes(in: context, visible: visible, dark: dark)
@@ -485,10 +475,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     private func applyViewport(_ viewport: CanvasViewport) {
         camera = viewport.origin
-        if zoom != viewport.zoom {
-            zoom = viewport.zoom
-            gridColor = makeGridColor()
-        }
+        zoom = viewport.zoom
         session.updateViewport(viewport)
         updateDeleteButton()
         setNeedsDisplay()
@@ -780,25 +767,49 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         CGPoint(x: point.x / zoom + camera.x, y: point.y / zoom + camera.y)
     }
 
-    private var gridPitch: CGFloat {
-        var pitch = Self.gridSpacing * zoom
-        while pitch < Self.gridSpacing / 2 {
-            pitch *= 2
-        }
-        while pitch > Self.gridSpacing * 2 {
-            pitch /= 2
-        }
-        return pitch
-    }
+    private func drawGrid(in context: CGContext, visible: CGRect, dark: Bool) {
+        let spacing = Self.gridSpacing
+        let screenSpacing = spacing * zoom
+        let fadeStart: CGFloat = 7
+        let fadeEnd: CGFloat = 3.5
+        guard screenSpacing > fadeEnd else { return }
 
-    private func makeGridColor() -> UIColor {
-        let pitch = gridPitch
-        let dark = traitCollection.userInterfaceStyle == .dark
-        let dot = dark ? UIColor(white: 0.23, alpha: 1) : UIColor(red: 0.84, green: 0.83, blue: 0.80, alpha: 1)
-        let tile = UIGraphicsImageRenderer(size: CGSize(width: pitch, height: pitch)).image { renderer in
-            renderer.cgContext.setFillColor(dot.cgColor)
-            renderer.cgContext.fillEllipse(in: CGRect(x: pitch / 2 - 0.8, y: pitch / 2 - 0.8, width: 1.6, height: 1.6))
+        let alpha = min(1, max(0, (screenSpacing - fadeEnd) / (fadeStart - fadeEnd)))
+        let dotColor = dark ? UIColor(white: 0.23, alpha: alpha) : UIColor(red: 0.84, green: 0.83, blue: 0.80, alpha: alpha)
+        let halfSpacing = spacing / 2
+        let diameter = Self.gridDotDiameter
+        let radius = diameter / 2
+        let firstCol = Int(floor((visible.minX - radius - halfSpacing) / spacing))
+        let lastCol = Int(ceil((visible.maxX + radius - halfSpacing) / spacing))
+        let firstRow = Int(floor((visible.minY - radius - halfSpacing) / spacing))
+        let lastRow = Int(ceil((visible.maxY + radius - halfSpacing) / spacing))
+        guard firstCol <= lastCol, firstRow <= lastRow else { return }
+
+        let useEllipses = screenSpacing >= 12
+        var rects: [CGRect] = []
+        if !useEllipses {
+            rects.reserveCapacity((lastRow - firstRow + 1) * (lastCol - firstCol + 1))
         }
-        return UIColor(patternImage: tile)
+
+        for row in firstRow...lastRow {
+            let y = CGFloat(row) * spacing + halfSpacing - radius
+            for col in firstCol...lastCol {
+                let dotRect = CGRect(x: CGFloat(col) * spacing + halfSpacing - radius, y: y, width: diameter, height: diameter)
+                if useEllipses {
+                    context.addEllipse(in: dotRect)
+                } else {
+                    rects.append(dotRect)
+                }
+            }
+        }
+
+        context.saveGState()
+        context.setFillColor(dotColor.cgColor)
+        if useEllipses {
+            context.fillPath()
+        } else {
+            context.fill(rects)
+        }
+        context.restoreGState()
     }
 }

@@ -91,19 +91,19 @@ struct ToolDock: View {
 
             layout {
                 dragHandle(in: geometry.size, scale: scale)
-                pencilButton
-                toolButton(.eraser, icon: "eraser", title: "Eraser")
-                Rectangle()
-                    .fill(.primary.opacity(0.12))
-                    .frame(width: dock.isVertical ? 27 : 1, height: dock.isVertical ? 1 : 27)
-                    .padding(dock.isVertical ? .vertical : .horizontal, 2)
-                    .accessibilityHidden(true)
                 button("arrow.uturn.backward", title: "Undo", action: session.undo)
                     .disabled(!session.canUndo)
                     .opacity(session.canUndo ? 1 : 0.34)
                 button("arrow.uturn.forward", title: "Redo", action: session.redo)
                     .disabled(!session.canRedo)
                     .opacity(session.canRedo ? 1 : 0.34)
+                Rectangle()
+                    .fill(.primary.opacity(0.12))
+                    .frame(width: dock.isVertical ? 27 : 1, height: dock.isVertical ? 1 : 27)
+                    .padding(dock.isVertical ? .vertical : .horizontal, 2)
+                    .accessibilityHidden(true)
+                pencilButton
+                toolButton(.eraser, icon: "eraser", title: "Eraser")
             }
             .frame(width: toolbarSize.width, height: toolbarSize.height)
             .background {
