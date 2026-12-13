@@ -102,7 +102,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         addGestureRecognizer(pinch)
 
         let fitTap = UITapGestureRecognizer(target: self, action: #selector(handleFitTap(_:)))
-        fitTap.numberOfTouchesRequired = 2
+        fitTap.numberOfTouchesRequired = 3
         fitTap.numberOfTapsRequired = 2
         fitTap.allowedTouchTypes = directType
         fitTap.cancelsTouchesInView = false
@@ -585,7 +585,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     func fitDrawing(in windowViewport: CGRect) {
-        let content = session.contentBounds
+        let content = session.inkBounds
         guard !content.isNull else { return }
 
         let viewport = convert(windowViewport, from: nil).intersection(bounds)
@@ -758,19 +758,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private func finishSelection(_ action: SelectionAction) {
         switch action {
         case .lasso(_, let points, let maxDragDistance):
-            if maxDragDistance < 8, let tap = points.last {
-                let radius = 14 / zoom
-                if let hit = session.strokes.last(where: { $0.intersectsEraser(from: tap, to: tap, radius: radius) }) {
-                    selectedIDs = [hit.id]
-                    selectedPageIDs.removeAll()
-                } else if let hitPage = session.pdfPages.last(where: { $0.frame.contains(tap) }) {
-                    selectedIDs.removeAll()
-                    selectedPageIDs = [hitPage.id]
-                } else {
-                    selectedIDs.removeAll()
-                    selectedPageIDs.removeAll()
-                }
-            } else if points.count >= 3 {
+            if maxDragDistance >= 12, points.count >= 3 {
                 let lassoPath = CGMutablePath()
                 lassoPath.move(to: points[0])
                 for point in points.dropFirst() {

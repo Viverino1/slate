@@ -312,9 +312,12 @@ final class CanvasSession {
         )
     }
 
+    var inkBounds: CGRect {
+        strokes.reduce(CGRect.null) { $0.union($1.bounds) }
+    }
+
     var contentBounds: CGRect {
-        let strokeBounds = strokes.reduce(CGRect.null) { $0.union($1.bounds) }
-        return pdfPages.reduce(strokeBounds) { $0.union($1.frame) }
+        pdfPages.reduce(inkBounds) { $0.union($1.frame) }
     }
 
     var canUndo: Bool { !past.isEmpty }
