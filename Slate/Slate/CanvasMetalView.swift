@@ -104,7 +104,9 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
     private var strokeToCell: [UUID: SpatialCellKey] = [:]
     private var penChunks: [PenChunkKey: PenChunkBuffer] = [:]
     private var highlightBuffers: [HighlighterKey: HighlightBuffer] = [:]
-    private var dynamicVertexBuffer: MTLBuffer?
+    private var stagingBuffers: [MTLBuffer?] = [nil, nil, nil]
+    private var stagingRingIndex = 0
+    private var stagingCursor = 0
 
     var frameProvider: (() -> CanvasMetalFrame?)?
 
@@ -280,6 +282,8 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         }
 
         syncCaches(with: frame)
+        stagingRingIndex = (stagingRingIndex + 1) % 3
+        stagingCursor = 0
 
         let scale = Float(max(contentScaleFactor, 1))
         let visible = CGRect(
@@ -628,11 +632,11 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             resetStencil(encoder: encoder)
             stencilTag = 1
         }
-        guard let buffer = uploadDynamicVertices(vertices) else { return }
+        guard let upload = uploadDynamicVertices(vertices) else { return }
         encoder.setRenderPipelineState(dark ? highlighterScreenPipeline : highlighterMultiplyPipeline)
         encoder.setDepthStencilState(stencilGuardState)
         encoder.setStencilReferenceValue(stencilTag)
-        encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+        encoder.setVertexBuffer(upload.buffer, offset: upload.offset, index: 0)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 1)
         var colorVec = Self.srgbColor(hlColor.uiColor(dark: dark))
         encoder.setFragmentBytes(&colorVec, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
@@ -647,10 +651,10 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         dark: Bool
     ) {
         let vertices = draft.currentMetalVertices()
-        guard vertices.count >= 3, let buffer = uploadDynamicVertices(vertices) else { return }
+        guard vertices.count >= 3, let upload = uploadDynamicVertices(vertices) else { return }
         encoder.setRenderPipelineState(penPipeline)
         encoder.setDepthStencilState(noStencilState)
-        encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+        encoder.setVertexBuffer(upload.buffer, offset: upload.offset, index: 0)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 1)
         var colorVec = Self.srgbColor(draft.color.uiColor(dark: dark))
         encoder.setFragmentBytes(&colorVec, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
@@ -724,16 +728,23 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
                 stencilTag += 1
             }
 
-            encoder.setRenderPipelineState(penPipeline)
-            encoder.setDepthStencilState(noStencilState)
-            encoder.setVertexBytes(&selUniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 1)
+            var groupedPenVertices: [InkColor: [SIMD2<Float>]] = [:]
             for stroke in frame.session.strokes where !stroke.isHighlighter && frame.selectedStrokeIDs.contains(stroke.id) {
-                let vertices = stroke.metalVertices(forZoom: effectiveZoom)
-                guard vertices.count >= 3, let buffer = uploadDynamicVertices(vertices) else { continue }
-                var colorVec = Self.srgbColor(stroke.color.uiColor(dark: frame.dark))
-                encoder.setVertexBuffer(buffer, offset: 0, index: 0)
-                encoder.setFragmentBytes(&colorVec, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
+                groupedPenVertices[stroke.color, default: []].append(contentsOf: stroke.metalVertices(forZoom: effectiveZoom))
+            }
+            if !groupedPenVertices.isEmpty {
+                encoder.setRenderPipelineState(penPipeline)
+                encoder.setDepthStencilState(noStencilState)
+                encoder.setVertexBytes(&selUniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 1)
+                for color in InkColor.allCases {
+                    guard let vertices = groupedPenVertices[color],
+                          vertices.count >= 3,
+                          let upload = uploadDynamicVertices(vertices) else { continue }
+                    var colorVec = Self.srgbColor(color.uiColor(dark: frame.dark))
+                    encoder.setVertexBuffer(upload.buffer, offset: upload.offset, index: 0)
+                    encoder.setFragmentBytes(&colorVec, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
+                }
             }
         }
     }
@@ -794,19 +805,42 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         return chunk
     }
 
-    private func uploadDynamicVertices(_ vertices: [SIMD2<Float>]) -> MTLBuffer? {
+    private func uploadDynamicVertices(_ vertices: [SIMD2<Float>]) -> (buffer: MTLBuffer, offset: Int)? {
         guard let device, !vertices.isEmpty else { return nil }
         let needed = vertices.count * MemoryLayout<SIMD2<Float>>.stride
-        if dynamicVertexBuffer == nil || (dynamicVertexBuffer?.length ?? 0) < needed {
-            dynamicVertexBuffer = device.makeBuffer(length: max(needed, 65_536), options: .storageModeShared)
+        let aligned = (needed + 15) & ~15
+
+        if stagingBuffers[stagingRingIndex] == nil {
+            stagingBuffers[stagingRingIndex] = device.makeBuffer(
+                length: max(aligned, 131_072),
+                options: .storageModeShared
+            )
+        } else if stagingCursor == 0, let existing = stagingBuffers[stagingRingIndex], existing.length < aligned {
+            stagingBuffers[stagingRingIndex] = device.makeBuffer(
+                length: max(aligned, 131_072),
+                options: .storageModeShared
+            )
         }
-        guard let dynamicVertexBuffer else { return nil }
-        vertices.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                memcpy(dynamicVertexBuffer.contents(), base, needed)
+
+        if let activeBuffer = stagingBuffers[stagingRingIndex], stagingCursor + aligned <= activeBuffer.length {
+            let offset = stagingCursor
+            vertices.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    memcpy(activeBuffer.contents().advanced(by: offset), base, needed)
+                }
             }
+            stagingCursor += aligned
+            return (activeBuffer, offset)
         }
-        return dynamicVertexBuffer
+
+        // Fall back to a one-off buffer without invalidating prior offsets already encoded this frame.
+        guard let overflowBuffer = vertices.withUnsafeBytes({ raw -> MTLBuffer? in
+            guard let base = raw.baseAddress else { return nil }
+            return device.makeBuffer(bytes: base, length: needed, options: .storageModeShared)
+        }) else {
+            return nil
+        }
+        return (overflowBuffer, 0)
     }
 
     private func makeUniforms(
