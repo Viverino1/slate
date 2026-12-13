@@ -4,11 +4,13 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     let session: CanvasSession
     let openFiles: () -> Void
-    @State private var tool: WritingTool = .pencil
-    @State private var inkColor: InkColor = .adaptive
-    @State private var inkWidth: CGFloat = InkStroke.defaultWidth
-    @State private var highlighterColor: HighlighterColor = .green
-    @State private var highlighterWidth: CGFloat = InkStroke.defaultHighlighterWidth
+    @AppStorage("Toolbar Active Tool") private var tool: WritingTool = .pencil
+    @AppStorage("Toolbar Ink Color") private var inkColor: InkColor = .adaptive
+    @AppStorage("Toolbar Ink Width") private var inkWidth: Double = Double(InkStroke.defaultWidth)
+    @AppStorage("Toolbar Highlighter Color") private var highlighterColor: HighlighterColor = .green
+    @AppStorage("Toolbar Highlighter Width") private var highlighterWidth: Double = Double(InkStroke.defaultHighlighterWidth)
+    @AppStorage("Toolbar Eraser Mode") private var eraserMode: EraserMode = .stroke
+    @AppStorage("Toolbar Eraser Width") private var eraserWidth: Double = Double(InkStroke.defaultEraserWidth)
     @State private var surface = CanvasReference()
     @State private var menuModel = CanvasMenuModel()
     @State private var showPDFImporter = false
@@ -21,9 +23,11 @@ struct ContentView: View {
             session: session,
             tool: tool,
             inkColor: inkColor,
-            inkWidth: inkWidth,
+            inkWidth: resolvedWidth(inkWidth, fallback: InkStroke.defaultWidth),
             highlighterColor: highlighterColor,
-            highlighterWidth: highlighterWidth,
+            highlighterWidth: resolvedWidth(highlighterWidth, fallback: InkStroke.defaultHighlighterWidth),
+            eraserMode: eraserMode,
+            eraserWidth: resolvedWidth(eraserWidth, fallback: InkStroke.defaultEraserWidth),
             revision: session.revision,
             openFiles: openFiles,
             reference: surface,
@@ -47,9 +51,11 @@ struct ContentView: View {
             ToolDock(
                 tool: $tool,
                 inkColor: $inkColor,
-                inkWidth: $inkWidth,
+                inkWidth: cgFloatBinding($inkWidth, fallback: InkStroke.defaultWidth),
                 highlighterColor: $highlighterColor,
-                highlighterWidth: $highlighterWidth,
+                highlighterWidth: cgFloatBinding($highlighterWidth, fallback: InkStroke.defaultHighlighterWidth),
+                eraserMode: $eraserMode,
+                eraserWidth: cgFloatBinding($eraserWidth, fallback: InkStroke.defaultEraserWidth),
                 session: session
             ) { viewport in
                 surface.fitViewport = viewport
@@ -103,6 +109,17 @@ struct ContentView: View {
         }
     }
 
+    private func resolvedWidth(_ raw: Double, fallback: CGFloat) -> CGFloat {
+        (raw.isFinite && raw > 0) ? CGFloat(raw) : fallback
+    }
+
+    private func cgFloatBinding(_ storage: Binding<Double>, fallback: CGFloat) -> Binding<CGFloat> {
+        Binding(
+            get: { resolvedWidth(storage.wrappedValue, fallback: fallback) },
+            set: { storage.wrappedValue = Double($0) }
+        )
+    }
+
     private func startPDFImport(from url: URL) {
         guard importProgress == nil else { return }
         importProgress = (0, 0)
@@ -147,13 +164,13 @@ private struct CanvasOverlaysView: View {
                 anchorRect: menuModel.selectionBox,
                 originPoint: nil,
                 preferAbove: false,
-                initialSize: CGSize(width: menuModel.hasSelectedInkStrokes ? 244 : 132, height: 46),
+                initialSize: CGSize(width: menuModel.hasRecolorableSelection ? 244 : 132, height: 46),
                 container: bounds,
                 safeArea: safe
             ) {
                 LassoSelectionMenu(
                     selectedColor: menuModel.selectionColor,
-                    showColorOptions: menuModel.hasSelectedInkStrokes,
+                    showColorOptions: menuModel.hasRecolorableSelection,
                     onSelectColor: { reference.canvas?.recolorSelection($0) },
                     onCopy: { reference.canvas?.copySelection() },
                     onRotate: { reference.canvas?.rotateSelection() },
@@ -276,6 +293,8 @@ private struct WritingSurface: UIViewRepresentable {
     let inkWidth: CGFloat
     let highlighterColor: HighlighterColor
     let highlighterWidth: CGFloat
+    let eraserMode: EraserMode
+    let eraserWidth: CGFloat
     let revision: Int
     let openFiles: () -> Void
     let reference: CanvasReference
@@ -283,6 +302,13 @@ private struct WritingSurface: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WritingCanvas {
         let canvas = WritingCanvas(session: session)
+        canvas.tool = tool
+        canvas.inkColor = inkColor
+        canvas.inkWidth = inkWidth
+        canvas.highlighterColor = highlighterColor
+        canvas.highlighterWidth = highlighterWidth
+        canvas.eraserMode = eraserMode
+        canvas.eraserWidth = eraserWidth
         canvas.onOpenFiles = openFiles
         canvas.fitViewport = reference.fitViewport
         canvas.menuModel = menuModel
@@ -296,6 +322,8 @@ private struct WritingSurface: UIViewRepresentable {
         view.inkWidth = inkWidth
         view.highlighterColor = highlighterColor
         view.highlighterWidth = highlighterWidth
+        view.eraserMode = eraserMode
+        view.eraserWidth = eraserWidth
         view.onOpenFiles = openFiles
         view.fitViewport = reference.fitViewport
         view.menuModel = menuModel

@@ -4,7 +4,7 @@ import SwiftUI
 final class CanvasMenuModel {
     var selectionBox: CGRect?
     var selectionColor: InkColor?
-    var hasSelectedInkStrokes = false
+    var hasRecolorableSelection = false
     var pastePoint: CGPoint?
 }
 
@@ -143,8 +143,8 @@ struct LongPressMenu: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            GlassIconButton(icon: "doc.on.clipboard", label: "Paste", disabled: !canPaste, action: onPaste)
             GlassIconButton(icon: "doc.badge.plus", label: "Import PDF", disabled: isImportingPDF, action: onImportPDF)
+            GlassIconButton(icon: "doc.on.clipboard", label: "Paste", disabled: !canPaste, action: onPaste)
             GlassIconButton(icon: "viewfinder", label: "Fit to Ink", disabled: !canFit, action: onFitToInk)
         }
         .padding(.horizontal, 8)

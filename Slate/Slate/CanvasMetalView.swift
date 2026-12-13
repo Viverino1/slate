@@ -19,6 +19,9 @@ struct CanvasMetalFrame {
     let dark: Bool
     let hiddenStrokeIDs: Set<UUID>
     let hiddenPageIDs: Set<UUID>
+    let overriddenPages: [UUID: CanvasPDFPage]
+    let floatingCutoutPages: [CanvasPDFPage]
+    let previewReplacementStrokes: [InkStroke]
     let selectedStrokeIDs: Set<UUID>
     let selectedPageIDs: Set<UUID>
     let selectionTransform: CanvasSelectionTransform?
@@ -121,6 +124,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
     private let gridPipeline: MTLRenderPipelineState
     private let stencilClearPipeline: MTLRenderPipelineState
     private let pdfPipeline: MTLRenderPipelineState
+    private let pdfCutoutPipeline: MTLRenderPipelineState
     private let highlighterMultiplyPipeline: MTLRenderPipelineState
     private let highlighterScreenPipeline: MTLRenderPipelineState
     private let penPipeline: MTLRenderPipelineState
@@ -159,6 +163,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
               let clearFrag = library.makeFunction(name: "stencilClearFragment"),
               let pdfVert = library.makeFunction(name: "pdfVertex"),
               let pdfFrag = library.makeFunction(name: "pdfFragment"),
+              let pdfCutoutFrag = library.makeFunction(name: "pdfCutoutFragment"),
               let strokeVert = library.makeFunction(name: "strokeVertex"),
               let penVert = library.makeFunction(name: "penVertex"),
               let penFrag = library.makeFunction(name: "penFragment"),
@@ -189,6 +194,22 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
                 sampleCount: preferredSamples
             )
             self.pdfPipeline = try device.makeRenderPipelineState(descriptor: pdfDesc)
+
+            let cutoutDesc = Self.makePipelineDescriptor(
+                vertex: pdfVert,
+                fragment: pdfCutoutFrag,
+                sampleCount: preferredSamples
+            )
+            if let attachment = cutoutDesc.colorAttachments[0] {
+                attachment.isBlendingEnabled = true
+                attachment.rgbBlendOperation = .add
+                attachment.sourceRGBBlendFactor = .one
+                attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                attachment.alphaBlendOperation = .add
+                attachment.sourceAlphaBlendFactor = .one
+                attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            }
+            self.pdfCutoutPipeline = try device.makeRenderPipelineState(descriptor: cutoutDesc)
 
             let penDesc = Self.makePipelineDescriptor(
                 vertex: penVert,
@@ -336,6 +357,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             grid: frame.grid,
             visible: visible,
             hiddenPageIDs: frame.hiddenPageIDs,
+            overriddenPages: frame.overriddenPages,
             dark: frame.dark
         )
 
@@ -350,6 +372,18 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             strokeIndices: visibleStrokeIndices,
             stencilTag: &stencilTag
         )
+        for stroke in frame.previewReplacementStrokes where stroke.isHighlighter {
+            if let hlColor = stroke.highlighterColor {
+                drawDynamicHighlighter(
+                    encoder: encoder,
+                    uniforms: &baseUniforms,
+                    vertices: stroke.metalVertices(forZoom: frame.zoom),
+                    color: hlColor,
+                    dark: frame.dark,
+                    stencilTag: &stencilTag
+                )
+            }
+        }
 
         // Live highlighter draft renders beneath static pen ink so writing over highlights stays crisp.
         if let draft = frame.draft, let hlColor = draft.highlighterColor {
@@ -370,6 +404,24 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             frame: frame,
             visible: visible
         )
+        if !frame.previewReplacementStrokes.isEmpty {
+            var previewPenVertices: [PenMetalVertex] = []
+            for stroke in frame.previewReplacementStrokes where !stroke.isHighlighter && stroke.bounds.intersects(visible) {
+                let colorIndex = stroke.color.metalIndex
+                for pos in stroke.metalVertices(forZoom: frame.zoom) {
+                    previewPenVertices.append(PenMetalVertex(position: pos, colorIndex: colorIndex))
+                }
+            }
+            if previewPenVertices.count >= 3, let upload = uploadDynamicVertices(previewPenVertices) {
+                var palette = Self.penPalette(dark: frame.dark)
+                encoder.setRenderPipelineState(penPipeline)
+                encoder.setDepthStencilState(noStencilState)
+                encoder.setVertexBuffer(upload.buffer, offset: upload.offset, index: 0)
+                encoder.setVertexBytes(&baseUniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&palette, length: MemoryLayout<PenPalette>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: previewPenVertices.count)
+            }
+        }
 
         // 4. Live pen draft
         if let draft = frame.draft, !draft.isHighlighter {
@@ -501,6 +553,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         grid: SpatialGrid,
         visible: CGRect,
         hiddenPageIDs: Set<UUID>,
+        overriddenPages: [UUID: CanvasPDFPage],
         dark: Bool
     ) {
         guard !pages.isEmpty else { return }
@@ -508,17 +561,67 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         guard !pageIndices.isEmpty else { return }
 
         let bg = Self.srgbColor(Self.canvasBackgroundColor(dark: dark))
-        let ink = Self.srgbColor(InkColor.adaptive.uiColor(dark: dark))
+        let palette = (
+            adaptive: Self.srgbColor(InkColor.adaptive.uiColor(dark: dark)),
+            red: Self.srgbColor(InkColor.red.uiColor(dark: dark)),
+            blue: Self.srgbColor(InkColor.blue.uiColor(dark: dark))
+        )
         let border = Self.srgbColor(dark ? UIColor(white: 1, alpha: 0.16) : UIColor(white: 0, alpha: 0.14))
 
-        encoder.setRenderPipelineState(pdfPipeline)
+        var visibleBase: [CanvasPDFPage] = []
+        var visibleCutouts: [CanvasPDFPage] = []
+        for index in pageIndices {
+            let rawPage = pages[index]
+            let page = overriddenPages[rawPage.id] ?? rawPage
+            guard !hiddenPageIDs.contains(page.id), page.frame.intersects(visible) else { continue }
+            if page.isCutout {
+                visibleCutouts.append(page)
+            } else {
+                visibleBase.append(page)
+            }
+        }
+
+        drawPDFPageList(
+            visibleBase,
+            pipeline: pdfPipeline,
+            encoder: encoder,
+            uniforms: &uniforms,
+            bg: bg,
+            inkPalette: palette,
+            border: border
+        )
+        drawPDFPageList(
+            visibleCutouts,
+            pipeline: pdfCutoutPipeline,
+            encoder: encoder,
+            uniforms: &uniforms,
+            bg: bg,
+            inkPalette: palette,
+            border: border
+        )
+    }
+
+    private func drawPDFPageList(
+        _ list: [CanvasPDFPage],
+        pipeline: MTLRenderPipelineState,
+        encoder: MTLRenderCommandEncoder,
+        uniforms: inout CanvasUniforms,
+        bg: SIMD4<Float>,
+        inkPalette: (adaptive: SIMD4<Float>, red: SIMD4<Float>, blue: SIMD4<Float>),
+        border: SIMD4<Float>
+    ) {
+        guard !list.isEmpty else { return }
+        encoder.setRenderPipelineState(pipeline)
         encoder.setDepthStencilState(noStencilState)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 0)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 0)
 
-        for index in pageIndices {
-            let page = pages[index]
-            guard !hiddenPageIDs.contains(page.id), page.frame.intersects(visible) else { continue }
+        for page in list {
+            let ink = switch page.color {
+            case .adaptive: inkPalette.adaptive
+            case .red: inkPalette.red
+            case .blue: inkPalette.blue
+            }
             var pdfUniforms = PDFUniforms(
                 pageOriginAndSize: SIMD4<Float>(
                     Float(page.frame.minX),
@@ -616,7 +719,24 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         dark: Bool,
         stencilTag: inout UInt32
     ) {
-        let vertices = draft.currentMetalVertices()
+        drawDynamicHighlighter(
+            encoder: encoder,
+            uniforms: &uniforms,
+            vertices: draft.currentMetalVertices(),
+            color: hlColor,
+            dark: dark,
+            stencilTag: &stencilTag
+        )
+    }
+
+    private func drawDynamicHighlighter(
+        encoder: MTLRenderCommandEncoder,
+        uniforms: inout CanvasUniforms,
+        vertices: [SIMD2<Float>],
+        color hlColor: HighlighterColor,
+        dark: Bool,
+        stencilTag: inout UInt32
+    ) {
         guard vertices.count >= 3 else { return }
         if stencilTag >= 255 {
             resetStencil(encoder: encoder)
@@ -664,34 +784,39 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         var selUniforms = makeUniforms(frame: frame, scale: scale, transform: transform)
         let effectiveZoom = frame.zoom * transform.scale
 
-        if !frame.selectedPageIDs.isEmpty {
+        if !frame.selectedPageIDs.isEmpty || !frame.floatingCutoutPages.isEmpty {
             let bg = Self.srgbColor(Self.canvasBackgroundColor(dark: frame.dark))
-            let ink = Self.srgbColor(InkColor.adaptive.uiColor(dark: frame.dark))
+            let palette = (
+                adaptive: Self.srgbColor(InkColor.adaptive.uiColor(dark: frame.dark)),
+                red: Self.srgbColor(InkColor.red.uiColor(dark: frame.dark)),
+                blue: Self.srgbColor(InkColor.blue.uiColor(dark: frame.dark))
+            )
             let border = Self.srgbColor(frame.dark ? UIColor(white: 1, alpha: 0.16) : UIColor(white: 0, alpha: 0.14))
-            encoder.setRenderPipelineState(pdfPipeline)
-            encoder.setDepthStencilState(noStencilState)
-            encoder.setVertexBytes(&selUniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 0)
-            encoder.setFragmentBytes(&selUniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 0)
-
+            var selectedBase: [CanvasPDFPage] = []
+            var selectedCutouts: [CanvasPDFPage] = []
             for page in frame.session.pdfPages where frame.selectedPageIDs.contains(page.id) {
-                var pdfUniforms = PDFUniforms(
-                    pageOriginAndSize: SIMD4<Float>(
-                        Float(page.frame.minX),
-                        Float(page.frame.minY),
-                        Float(page.frame.width),
-                        Float(page.frame.height)
-                    ),
-                    bgColor: bg,
-                    inkColor: ink,
-                    borderColor: border,
-                    quarterTurns: UInt32(page.rotation & 3)
-                )
-                let tex = textureCache.texture(forKey: ObjectIdentifier(page.storage), pngData: page.pngData)
-                encoder.setVertexBytes(&pdfUniforms, length: MemoryLayout<PDFUniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&pdfUniforms, length: MemoryLayout<PDFUniforms>.stride, index: 1)
-                encoder.setFragmentTexture(tex, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                if page.isCutout { selectedCutouts.append(page) } else { selectedBase.append(page) }
             }
+            selectedCutouts.append(contentsOf: frame.floatingCutoutPages)
+
+            drawPDFPageList(
+                selectedBase,
+                pipeline: pdfPipeline,
+                encoder: encoder,
+                uniforms: &selUniforms,
+                bg: bg,
+                inkPalette: palette,
+                border: border
+            )
+            drawPDFPageList(
+                selectedCutouts,
+                pipeline: pdfCutoutPipeline,
+                encoder: encoder,
+                uniforms: &selUniforms,
+                bg: bg,
+                inkPalette: palette,
+                border: border
+            )
         }
 
         if !frame.selectedStrokeIDs.isEmpty {
@@ -1034,6 +1159,16 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         float borderMask = 1.0 - smoothstep(borderPt - borderAA, borderPt + borderAA, minEdge);
         pageRGB = mix(pageRGB, p.borderColor.rgb, borderMask * p.borderColor.a);
         return float4(pageRGB, 1.0);
+    }
+
+    fragment float4 pdfCutoutFragment(
+        PDFOut in [[stage_in]],
+        constant PDFUniforms &p [[buffer(1)]],
+        texture2d<float> pdfTex [[texture(0)]]
+    ) {
+        constexpr sampler pdfSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+        float inkAlpha = pdfTex.sample(pdfSampler, in.texUV).r;
+        return float4(p.inkColor.rgb * inkAlpha, inkAlpha);
     }
 
     vertex StrokeOut strokeVertex(

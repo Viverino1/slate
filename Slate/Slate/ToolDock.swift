@@ -63,7 +63,12 @@ private enum DockPosition: String, CaseIterable {
 }
 
 struct ToolDock: View {
-    fileprivate static let longSide: CGFloat = 298
+    private enum ToolPopover: Equatable {
+        case picker
+        case options
+    }
+
+    fileprivate static let longSide: CGFloat = 206
     fileprivate static let shortSide: CGFloat = 60
     fileprivate static let edgeInset: CGFloat = 20
     private static let snap = Animation.easeOut(duration: 0.22)
@@ -73,14 +78,15 @@ struct ToolDock: View {
     @Binding var inkWidth: CGFloat
     @Binding var highlighterColor: HighlighterColor
     @Binding var highlighterWidth: CGFloat
+    @Binding var eraserMode: EraserMode
+    @Binding var eraserWidth: CGFloat
     let session: CanvasSession
     let onViewportChange: (CGRect) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Namespace private var dragSpace
     @AppStorage("Toolbar Dock Position") private var dock: DockPosition = .top
-    @State private var showPencilOptions = false
-    @State private var showHighlighterOptions = false
+    @State private var activePopover: ToolPopover?
     @GestureState(resetTransaction: Transaction(animation: Self.snap)) private var translation: CGSize = .zero
 
     var body: some View {
@@ -105,9 +111,7 @@ struct ToolDock: View {
                     .frame(width: dock.isVertical ? 27 : 1, height: dock.isVertical ? 1 : 27)
                     .padding(dock.isVertical ? .vertical : .horizontal, 2)
                     .accessibilityHidden(true)
-                pencilButton
-                highlighterButton
-                toolButton(.eraser, icon: "eraser", title: "Eraser")
+                activeToolButton
             }
             .frame(width: toolbarSize.width, height: toolbarSize.height)
             .background {
@@ -125,14 +129,6 @@ struct ToolDock: View {
             }
         }
         .coordinateSpace(.named(dragSpace))
-        .onChange(of: tool) { _, newTool in
-            if newTool != .pencil {
-                showPencilOptions = false
-            }
-            if newTool != .highlighter {
-                showHighlighterOptions = false
-            }
-        }
     }
 
     private func dragHandle(in size: CGSize, scale: CGFloat) -> some View {
@@ -179,66 +175,47 @@ struct ToolDock: View {
         }
     }
 
-    private var pencilButton: some View {
+    private var activeToolButton: some View {
         let isDark = colorScheme == .dark
-        return pressableToolButton(
-            target: .pencil,
-            title: "Pencil",
-            valueDescription: inkColor.title,
-            swatch: Color(uiColor: inkColor.uiColor(dark: isDark)),
-            showSwatch: tool != .pencil || inkColor != .adaptive,
-            isShowingOptions: $showPencilOptions,
-            iconView: {
-                Image(systemName: "pencil")
-                    .font(.system(size: 19, weight: .medium))
-            },
-            popover: {
-                pencilOptionsPopover
-            }
-        )
-    }
+        let title: String
+        let valueDescription: String
+        let swatch: Color
+        let showSwatch: Bool
 
-    private var highlighterButton: some View {
-        let isDark = colorScheme == .dark
-        let swatch = Color(uiColor: highlighterColor.swatchColor(dark: isDark))
-        return pressableToolButton(
-            target: .highlighter,
-            title: "Highlighter",
-            valueDescription: highlighterColor.title,
-            swatch: swatch,
-            showSwatch: true,
-            isShowingOptions: $showHighlighterOptions,
-            iconView: {
-                HighlighterMarkerIcon(tipColor: swatch)
-            },
-            popover: {
-                highlighterOptionsPopover
-            }
-        )
-    }
+        switch tool {
+        case .pencil:
+            title = "Pencil"
+            valueDescription = inkColor.title
+            swatch = Color(uiColor: inkColor.uiColor(dark: isDark))
+            showSwatch = inkColor != .adaptive
+        case .highlighter:
+            title = "Highlighter"
+            valueDescription = highlighterColor.title
+            swatch = Color(uiColor: highlighterColor.swatchColor(dark: isDark))
+            showSwatch = true
+        case .eraser:
+            title = "Eraser"
+            valueDescription = eraserMode == .stroke ? "Object Eraser" : "Precision Eraser"
+            swatch = .clear
+            showSwatch = false
+        case .lasso:
+            title = "Lasso"
+            valueDescription = "Selection"
+            swatch = .clear
+            showSwatch = false
+        }
 
-    private func pressableToolButton<IconContent: View, PopoverContent: View>(
-        target: WritingTool,
-        title: String,
-        valueDescription: String,
-        swatch: Color,
-        showSwatch: Bool,
-        isShowingOptions: Binding<Bool>,
-        @ViewBuilder iconView: () -> IconContent,
-        @ViewBuilder popover: @escaping () -> PopoverContent
-    ) -> some View {
-        let isSelected = tool == target
-        let isDark = colorScheme == .dark
-        let iconColor: Color = isSelected ? Color(white: 0.12) : .primary
+        let popoverBinding = Binding<Bool>(
+            get: { activePopover != nil },
+            set: { if !$0 { activePopover = nil } }
+        )
 
         return ZStack {
-            iconView()
-                .foregroundStyle(iconColor)
+            toolIconView(for: tool, highlighterSwatch: swatch)
+                .foregroundStyle(Color(white: 0.12))
                 .frame(width: 38, height: 38)
                 .background {
-                    if isSelected {
-                        selectionHighlight(dark: isDark)
-                    }
+                    selectionHighlight(dark: isDark)
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if showSwatch {
@@ -252,15 +229,10 @@ struct ToolDock: View {
 
             PencilTriggerView(
                 onTap: {
-                    if tool == target {
-                        isShowingOptions.wrappedValue.toggle()
-                    } else {
-                        tool = target
-                    }
+                    activePopover = (activePopover == .picker) ? nil : .picker
                 },
-                onForceOrLongPress: {
-                    tool = target
-                    isShowingOptions.wrappedValue = true
+                onForceOrLongPress: tool == .lasso ? nil : {
+                    activePopover = .options
                 }
             )
         }
@@ -269,76 +241,233 @@ struct ToolDock: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
         .accessibilityValue(valueDescription)
-        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAddTraits([.isButton, .isSelected])
         .accessibilityAction {
-            if tool == target {
-                isShowingOptions.wrappedValue.toggle()
-            } else {
-                tool = target
-            }
+            activePopover = (activePopover == .picker) ? nil : .picker
         }
         .accessibilityAction(named: "\(title) options") {
-            tool = target
-            isShowingOptions.wrappedValue = true
+            if tool != .lasso {
+                activePopover = .options
+            }
         }
-        .popover(isPresented: isShowingOptions, attachmentAnchor: .rect(.bounds), arrowEdge: dock.popoverEdge) {
-            popover()
-                .presentationCompactAdaptation(.popover)
+        .popover(isPresented: popoverBinding, attachmentAnchor: .rect(.bounds), arrowEdge: dock.popoverEdge) {
+            Group {
+                switch activePopover {
+                case .picker:
+                    toolPickerPopover
+                case .options, .none:
+                    toolOptionsPopover
+                }
+            }
+            .presentationCompactAdaptation(.popover)
         }
     }
 
-    private var pencilOptionsPopover: some View {
+    @ViewBuilder
+    private func toolIconView(for toolChoice: WritingTool, highlighterSwatch: Color) -> some View {
+        switch toolChoice {
+        case .pencil:
+            Image(systemName: "pencil")
+                .font(.system(size: 19, weight: .medium))
+        case .highlighter:
+            HighlighterMarkerIcon(tipColor: highlighterSwatch)
+        case .eraser:
+            Image(systemName: eraserMode == .stroke ? "scribble.variable" : "eraser.fill")
+                .font(.system(size: 19, weight: .medium))
+        case .lasso:
+            Image(systemName: "lasso")
+                .font(.system(size: 19, weight: .medium))
+        }
+    }
+
+    var toolPickerPopover: some View {
         let isDark = colorScheme == .dark
-        let activeColor = Color(uiColor: inkColor.uiColor(dark: isDark))
+        let activeHighlighterColor = Color(uiColor: highlighterColor.swatchColor(dark: isDark))
 
-        return VStack(spacing: 12) {
-            thicknessPresetsRow(
-                presets: InkStroke.widthPresets,
-                dotSizes: [6, 10, 16],
-                selectedWidth: $inkWidth,
-                swatch: activeColor
-            )
+        return HStack(spacing: 8) {
+            toolModeOptionButton(choice: .pencil, label: "Pencil") {
+                Image(systemName: "pencil")
+                    .font(.system(size: 18, weight: .medium))
+            }
+            toolModeOptionButton(choice: .highlighter, label: "Highlighter") {
+                HighlighterMarkerIcon(tipColor: activeHighlighterColor)
+            }
+            toolModeOptionButton(choice: .eraser, label: "Eraser") {
+                Image(systemName: eraserMode == .stroke ? "scribble.variable" : "eraser.fill")
+                    .font(.system(size: 18, weight: .medium))
+            }
+            toolModeOptionButton(choice: .lasso, label: "Lasso") {
+                Image(systemName: "lasso")
+                    .font(.system(size: 18, weight: .medium))
+            }
+        }
+        .padding(10)
+    }
 
-            Divider()
+    @ViewBuilder
+    var toolOptionsPopover: some View {
+        let isDark = colorScheme == .dark
+        let activeInkColor = Color(uiColor: inkColor.uiColor(dark: isDark))
+        let activeHighlighterColor = Color(uiColor: highlighterColor.swatchColor(dark: isDark))
 
-            InkColorCircles(
-                selectedColor: inkColor,
-                circleSize: 26,
-                ringSize: 34,
-                hitSize: 38,
-                spacing: 10
-            ) { choice in
-                inkColor = choice
+        VStack(spacing: 12) {
+            switch tool {
+            case .pencil:
+                thicknessPresetsRow(
+                    presets: InkStroke.widthPresets,
+                    dotSizes: [6, 10, 16],
+                    selectedWidth: $inkWidth,
+                    swatch: activeInkColor
+                )
+
+                Divider()
+
+                InkColorCircles(
+                    selectedColor: inkColor,
+                    circleSize: 26,
+                    ringSize: 34,
+                    hitSize: 38,
+                    spacing: 10
+                ) { choice in
+                    inkColor = choice
+                }
+
+            case .highlighter:
+                thicknessPresetsRow(
+                    presets: InkStroke.highlighterWidthPresets,
+                    dotSizes: [8, 12, 18],
+                    selectedWidth: $highlighterWidth,
+                    swatch: activeHighlighterColor
+                )
+
+                Divider()
+
+                HighlighterColorCircles(
+                    selectedColor: highlighterColor,
+                    circleSize: 26,
+                    ringSize: 34,
+                    hitSize: 38,
+                    spacing: 10
+                ) { choice in
+                    highlighterColor = choice
+                }
+
+            case .eraser:
+                HStack(spacing: 8) {
+                    eraserModeButton(
+                        mode: .stroke,
+                        icon: "scribble.variable",
+                        label: "Object Eraser"
+                    )
+                    eraserModeButton(
+                        mode: .regular,
+                        icon: "eraser.fill",
+                        label: "Precision Eraser"
+                    )
+                }
+
+                Divider()
+                    .opacity(eraserMode == .regular ? 1 : 0.25)
+
+                thicknessPresetsRow(
+                    presets: InkStroke.eraserWidthPresets,
+                    dotSizes: [8, 12, 18],
+                    selectedWidth: $eraserWidth,
+                    swatch: .primary
+                )
+                .opacity(eraserMode == .regular ? 1 : 0.25)
+                .allowsHitTesting(eraserMode == .regular)
+
+            case .lasso:
+                EmptyView()
             }
         }
         .padding(12)
     }
 
-    private var highlighterOptionsPopover: some View {
-        let isDark = colorScheme == .dark
-        let activeColor = Color(uiColor: highlighterColor.swatchColor(dark: isDark))
+    private func toolModeOptionButton<IconContent: View>(
+        choice: WritingTool,
+        label: String,
+        @ViewBuilder icon: () -> IconContent
+    ) -> some View {
+        let selected = tool == choice
+        return ZStack {
+            icon()
+                .foregroundStyle(.primary)
+                .frame(width: 38, height: 38)
+                .background {
+                    if selected {
+                        Circle().fill(Color.primary.opacity(0.12))
+                    }
+                }
 
-        return VStack(spacing: 12) {
-            thicknessPresetsRow(
-                presets: InkStroke.highlighterWidthPresets,
-                dotSizes: [8, 12, 18],
-                selectedWidth: $highlighterWidth,
-                swatch: activeColor
+            PencilTriggerView(
+                onTap: {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        tool = choice
+                    }
+                },
+                onForceOrLongPress: choice == .lasso ? nil : {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        tool = choice
+                        activePopover = .options
+                    }
+                }
             )
-
-            Divider()
-
-            HighlighterColorCircles(
-                selectedColor: highlighterColor,
-                circleSize: 26,
-                ringSize: 34,
-                hitSize: 38,
-                spacing: 10
-            ) { choice in
-                highlighterColor = choice
+        }
+        .frame(width: 38, height: 38)
+        .contentShape(.circle)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction {
+            tool = choice
+        }
+        .accessibilityAction(named: "\(label) options") {
+            if choice != .lasso {
+                tool = choice
+                activePopover = .options
             }
         }
-        .padding(12)
+    }
+
+    private func eraserModeButton(mode: EraserMode, icon: String, label: String) -> some View {
+        selectableIconButton(selected: eraserMode == mode, label: label) {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                eraserMode = mode
+            }
+        } icon: {
+            Image(systemName: icon)
+                .font(.system(size: 18, weight: .medium))
+        }
+    }
+
+    private func selectableIconButton<IconContent: View>(
+        selected: Bool,
+        label: String,
+        action: @escaping () -> Void,
+        @ViewBuilder icon: () -> IconContent
+    ) -> some View {
+        Button(action: action) {
+            icon()
+                .foregroundStyle(.primary)
+                .frame(width: 38, height: 38)
+                .background {
+                    if selected {
+                        Circle().fill(Color.primary.opacity(0.12))
+                    }
+                }
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func thicknessPresetsRow(
@@ -375,17 +504,6 @@ struct ToolDock: View {
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-    }
-
-    private func toolButton(_ choice: WritingTool, icon: String, title: String) -> some View {
-        button(icon, title: title, selected: tool == choice) {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                tool = choice
-            }
-        }
-        .accessibilityAddTraits(tool == choice ? .isSelected : [])
     }
 
     private func button(_ icon: String, title: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
@@ -440,7 +558,7 @@ struct ToolDock: View {
 
 private struct PencilTriggerView: UIViewRepresentable {
     let onTap: () -> Void
-    let onForceOrLongPress: () -> Void
+    let onForceOrLongPress: (() -> Void)?
 
     func makeUIView(context: Context) -> PencilPressControl {
         let control = PencilPressControl()
@@ -519,9 +637,10 @@ private final class PencilPressControl: UIView {
     }
 
     private func triggerOptions() {
+        guard let onForceOrLongPress else { return }
         didTriggerOptions = true
         feedback.impactOccurred()
-        onForceOrLongPress?()
+        onForceOrLongPress()
     }
 }
 

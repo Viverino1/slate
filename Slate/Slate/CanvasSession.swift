@@ -1,8 +1,13 @@
 import UIKit
 import simd
 
-enum WritingTool {
-    case pencil, highlighter, eraser
+enum WritingTool: String, CaseIterable, Equatable, Sendable {
+    case pencil, highlighter, lasso, eraser
+}
+
+enum EraserMode: String, CaseIterable, Equatable, Sendable {
+    case stroke
+    case regular
 }
 
 nonisolated enum InkColor: String, Codable, CaseIterable, Equatable, Sendable {
@@ -114,6 +119,8 @@ nonisolated struct EncodedPDFPage: Codable, Sendable {
     var documentID: UUID?
     var frame: CGRect
     var rotation: Int?
+    var isCutout: Bool?
+    var color: InkColor?
     var pngData: Data
 }
 
@@ -657,6 +664,8 @@ nonisolated final class InkStroke: @unchecked Sendable {
     static let widthPresets: [CGFloat] = [1.8, 3.2, 9.0]
     nonisolated static let defaultHighlighterWidth: CGFloat = 20
     static let highlighterWidthPresets: [CGFloat] = [14, 20, 28]
+    nonisolated static let defaultEraserWidth: CGFloat = 18
+    static let eraserWidthPresets: [CGFloat] = [8, 18, 36]
     let id: UUID
     let points: [CGPoint]
     let color: InkColor
@@ -933,6 +942,113 @@ nonisolated final class InkStroke: @unchecked Sendable {
             return target.contains(sample) || (isHighlighter && path.contains(sample))
         }
     }
+
+    func splitErasing(from start: CGPoint, to end: CGPoint, radius: CGFloat) -> [InkStroke]? {
+        let hitRadius = radius + (isHighlighter ? width * 0.25 : width * 0.42)
+        let hitRadiusSq = hitRadius * hitRadius
+        let sweep = CGRect(
+            x: min(start.x, end.x),
+            y: min(start.y, end.y),
+            width: abs(end.x - start.x),
+            height: abs(end.y - start.y)
+        ).insetBy(dx: -(hitRadius + 2), dy: -(hitRadius + 2))
+        guard bounds.intersects(sweep), !points.isEmpty else { return nil }
+
+        let abx = end.x - start.x
+        let aby = end.y - start.y
+        let abLenSq = abx * abx + aby * aby
+
+        func isPointErased(_ p: CGPoint) -> Bool {
+            let t = abLenSq > 0 ? min(max(((p.x - start.x) * abx + (p.y - start.y) * aby) / abLenSq, 0), 1) : 0
+            let cx = start.x + t * abx
+            let cy = start.y + t * aby
+            let dx = p.x - cx
+            let dy = p.y - cy
+            return (dx * dx + dy * dy) <= hitRadiusSq
+        }
+
+        if points.count == 1 {
+            return isPointErased(points[0]) ? [] : nil
+        }
+
+        let sampleStep = min(max(radius * 0.25, 1.0), 3.0)
+        var chains: [[CGPoint]] = []
+        var currentChain: [CGPoint] = []
+        var didErase = false
+
+        let p0 = points[0]
+        var prevErased = isPointErased(p0)
+        if prevErased {
+            didErase = true
+        } else {
+            currentChain.append(p0)
+        }
+
+        for idx in 1..<points.count {
+            let a = points[idx - 1]
+            let b = points[idx]
+            let segBox = CGRect(
+                x: min(a.x, b.x),
+                y: min(a.y, b.y),
+                width: abs(b.x - a.x),
+                height: abs(b.y - a.y)
+            )
+            guard segBox.intersects(sweep) else {
+                let bErased = isPointErased(b)
+                if bErased != prevErased {
+                    if !prevErased { currentChain.append(b) }
+                    if currentChain.count >= 2 { chains.append(currentChain) }
+                    currentChain.removeAll(keepingCapacity: true)
+                    prevErased = bErased
+                    if bErased { didErase = true }
+                } else if !bErased {
+                    if currentChain.isEmpty { currentChain.append(a) }
+                    currentChain.append(b)
+                }
+                continue
+            }
+
+            let segLen = hypot(b.x - a.x, b.y - a.y)
+            let steps = max(1, Int(ceil(segLen / sampleStep)))
+            var lastPoint = a
+            for s in 1...steps {
+                let frac = CGFloat(s) / CGFloat(steps)
+                let pt = CGPoint(x: a.x + (b.x - a.x) * frac, y: a.y + (b.y - a.y) * frac)
+                let erased = isPointErased(pt)
+                if erased {
+                    didErase = true
+                    if !prevErased {
+                        if currentChain.count >= 2 { chains.append(currentChain) }
+                        currentChain.removeAll(keepingCapacity: true)
+                    }
+                } else {
+                    if prevErased {
+                        currentChain = [pt]
+                    } else if s == steps || lastPoint != pt {
+                        if currentChain.isEmpty { currentChain.append(lastPoint) }
+                        currentChain.append(pt)
+                    }
+                }
+                prevErased = erased
+                lastPoint = pt
+            }
+        }
+
+        if currentChain.count >= 2 {
+            chains.append(currentChain)
+        }
+        guard didErase else { return nil }
+        return chains.compactMap {
+            InkStroke(
+                points: $0,
+                color: color,
+                width: width,
+                highlighterColor: highlighterColor,
+                smooth: smooth,
+                id: UUID()
+            )
+        }
+    }
 }
 
 final class CanvasPDFPage: Identifiable {
@@ -949,25 +1065,59 @@ final class CanvasPDFPage: Identifiable {
     let documentID: UUID
     let frame: CGRect
     let rotation: Int
+    let isCutout: Bool
+    let color: InkColor
     let storage: MaskStorage
 
     var pngData: Data { storage.pngData }
     var inkMask: CGImage? { storage.mask }
 
-    init(id: UUID = UUID(), documentID: UUID = UUID(), frame: CGRect, rotation: Int = 0, pngData: Data) {
+    init(
+        id: UUID = UUID(),
+        documentID: UUID = UUID(),
+        frame: CGRect,
+        rotation: Int = 0,
+        isCutout: Bool = false,
+        color: InkColor = .adaptive,
+        pngData: Data
+    ) {
         self.id = id
         self.documentID = documentID
         self.frame = frame
         self.rotation = ((rotation % 4) + 4) % 4
+        self.isCutout = isCutout
+        self.color = color
         self.storage = MaskStorage(pngData: pngData)
     }
 
-    init(id: UUID, documentID: UUID, frame: CGRect, rotation: Int = 0, storage: MaskStorage) {
+    init(
+        id: UUID,
+        documentID: UUID,
+        frame: CGRect,
+        rotation: Int = 0,
+        isCutout: Bool = false,
+        color: InkColor = .adaptive,
+        storage: MaskStorage
+    ) {
         self.id = id
         self.documentID = documentID
         self.frame = frame
         self.rotation = ((rotation % 4) + 4) % 4
+        self.isCutout = isCutout
+        self.color = color
         self.storage = storage
+    }
+
+    func recolored(_ color: InkColor) -> CanvasPDFPage {
+        CanvasPDFPage(
+            id: id,
+            documentID: documentID,
+            frame: frame,
+            rotation: rotation,
+            isCutout: isCutout,
+            color: color,
+            storage: storage
+        )
     }
 
     func transformed(
@@ -981,8 +1131,8 @@ final class CanvasPDFPage: Identifiable {
         var transformedFrame = CGRect(
             x: anchor.x + (frame.minX - anchor.x) * scale + translation.x,
             y: anchor.y + (frame.minY - anchor.y) * scale + translation.y,
-            width: max(frame.width * scale, 24),
-            height: max(frame.height * scale, 24)
+            width: max(frame.width * scale, 4),
+            height: max(frame.height * scale, 4)
         ).standardized
         let extraTurns = ((quarterTurnsClockwise % 4) + 4) % 4
         if extraTurns != 0 {
@@ -1009,6 +1159,8 @@ final class CanvasPDFPage: Identifiable {
             documentID: newDocumentID ?? documentID,
             frame: transformedFrame,
             rotation: (rotation + extraTurns) % 4,
+            isCutout: isCutout,
+            color: color,
             storage: storage
         )
     }
@@ -1026,6 +1178,8 @@ final class CanvasSession {
         case insert(strokes: [InkStroke], pages: [CanvasPDFPage])
         case erase(strokes: [(index: Int, stroke: InkStroke)], pages: [(index: Int, page: CanvasPDFPage)])
         case replace(strokes: [(index: Int, before: InkStroke, after: InkStroke)], pages: [(index: Int, before: CanvasPDFPage, after: CanvasPDFPage)])
+        case spliceStrokes([(index: Int, before: InkStroke, after: [InkStroke])])
+        case group([Edit])
 
         var dirtyBounds: CGRect {
             var bounds = CGRect.null
@@ -1042,6 +1196,16 @@ final class CanvasSession {
                 }
                 for item in changedPages {
                     bounds = bounds.union(item.before.frame).union(item.after.frame)
+                }
+            case .spliceStrokes(let items):
+                for item in items {
+                    bounds = bounds.union(item.before.bounds)
+                    for s in item.after { bounds = bounds.union(s.bounds) }
+                }
+            case .group(let edits):
+                for sub in edits {
+                    let subBounds = sub.dirtyBounds
+                    if !subBounds.isNull { bounds = bounds.union(subBounds) }
                 }
             }
             return bounds
@@ -1074,6 +1238,8 @@ final class CanvasSession {
                 documentID: $0.documentID ?? $0.id,
                 frame: $0.frame,
                 rotation: $0.rotation ?? 0,
+                isCutout: $0.isCutout ?? false,
+                color: $0.color ?? .adaptive,
                 pngData: $0.pngData
             )
         }
@@ -1108,6 +1274,8 @@ final class CanvasSession {
                     documentID: $0.documentID,
                     frame: $0.frame,
                     rotation: $0.rotation == 0 ? nil : $0.rotation,
+                    isCutout: $0.isCutout ? true : nil,
+                    color: $0.color == .adaptive ? nil : $0.color,
                     pngData: $0.pngData
                 )
             },
@@ -1187,8 +1355,13 @@ final class CanvasSession {
         let pageGap: CGFloat = 28
         let anchorGap: CGFloat = 56
         let existing = contentBounds
-        let centerX = existing.isNull ? visibleWorldRect.midX : existing.midX
-        var cursorY = existing.isNull ? (visibleWorldRect.minY + pageGap) : (existing.maxY + anchorGap)
+        let maxPageWidth = imported.map(\.size.width).max() ?? 0
+        let centerX = existing.isNull
+            ? visibleWorldRect.midX
+            : (existing.maxX + anchorGap + maxPageWidth / 2)
+        var cursorY = existing.isNull
+            ? (visibleWorldRect.minY + pageGap)
+            : (pdfPages.first(where: { !$0.isCutout })?.frame.minY ?? existing.minY)
         let documentID = UUID()
 
         var placed: [CanvasPDFPage] = []
@@ -1274,18 +1447,159 @@ final class CanvasSession {
         apply(.replace(strokes: changedStrokes, pages: changedPages))
     }
 
-    func recolor(_ ids: Set<UUID>, to color: InkColor) {
-        guard !ids.isEmpty else { return }
-        let changed = strokes.enumerated().compactMap { index, stroke -> (index: Int, before: InkStroke, after: InkStroke)? in
-            guard ids.contains(stroke.id), !stroke.isHighlighter, stroke.color != color else { return nil }
+    private func commitPDFCutoutsEdit(
+        cutouts: [(sourceID: UUID, erasedSource: CanvasPDFPage, cutout: CanvasPDFPage)],
+        extraStrokeIDs: Set<UUID>,
+        extraPageIDs: Set<UUID>,
+        transformPage: (CanvasPDFPage) -> CanvasPDFPage?,
+        transformStroke: (InkStroke) -> InkStroke?,
+        transformCutout: (CanvasPDFPage) -> CanvasPDFPage
+    ) -> [CanvasPDFPage] {
+        var changedPages: [(index: Int, before: CanvasPDFPage, after: CanvasPDFPage)] = []
+        var erasedMap: [UUID: CanvasPDFPage] = [:]
+        for item in cutouts { erasedMap[item.sourceID] = item.erasedSource }
+
+        for (index, page) in pdfPages.enumerated() {
+            if let erased = erasedMap[page.id] {
+                changedPages.append((index, page, erased))
+            } else if extraPageIDs.contains(page.id), let updated = transformPage(page) {
+                changedPages.append((index, page, updated))
+            }
+        }
+        let changedStrokes: [(index: Int, before: InkStroke, after: InkStroke)] = extraStrokeIDs.isEmpty ? [] : strokes.enumerated().compactMap { index, stroke in
+            guard extraStrokeIDs.contains(stroke.id), let updated = transformStroke(stroke) else { return nil }
+            return (index, stroke, updated)
+        }
+        let resultingCutouts = cutouts.map { transformCutout($0.cutout) }
+        var edits: [Edit] = []
+        if !changedStrokes.isEmpty || !changedPages.isEmpty {
+            edits.append(.replace(strokes: changedStrokes, pages: changedPages))
+        }
+        if !resultingCutouts.isEmpty {
+            edits.append(.insert(strokes: [], pages: resultingCutouts))
+        }
+        guard !edits.isEmpty else { return [] }
+        apply(edits.count == 1 ? edits[0] : .group(edits))
+        return resultingCutouts
+    }
+
+    func commitPDFCutoutsTransform(
+        cutouts: [(sourceID: UUID, erasedSource: CanvasPDFPage, cutout: CanvasPDFPage)],
+        extraStrokeIDs: Set<UUID> = [],
+        extraPageIDs: Set<UUID> = [],
+        translation: CGPoint = .zero,
+        scale: CGFloat = 1,
+        anchor: CGPoint = .zero
+    ) -> [CanvasPDFPage] {
+        commitPDFCutoutsEdit(
+            cutouts: cutouts,
+            extraStrokeIDs: extraStrokeIDs,
+            extraPageIDs: extraPageIDs,
+            transformPage: { $0.transformed(translation: translation, scale: scale, anchor: anchor) },
+            transformStroke: { $0.transformed(translation: translation, scale: scale, anchor: anchor) },
+            transformCutout: { $0.transformed(translation: translation, scale: scale, anchor: anchor) }
+        )
+    }
+
+    func commitPDFCutoutsRotate(
+        cutouts: [(sourceID: UUID, erasedSource: CanvasPDFPage, cutout: CanvasPDFPage)],
+        extraStrokeIDs: Set<UUID> = [],
+        extraPageIDs: Set<UUID> = [],
+        quarterTurnsClockwise: Int = 1,
+        anchor: CGPoint
+    ) -> [CanvasPDFPage] {
+        let turns = ((quarterTurnsClockwise % 4) + 4) % 4
+        guard turns != 0 else { return [] }
+        return commitPDFCutoutsEdit(
+            cutouts: cutouts,
+            extraStrokeIDs: extraStrokeIDs,
+            extraPageIDs: extraPageIDs,
+            transformPage: { $0.transformed(anchor: anchor, quarterTurnsClockwise: turns) },
+            transformStroke: { $0.rotatedQuarterTurnsClockwise(turns, anchor: anchor) },
+            transformCutout: { $0.transformed(anchor: anchor, quarterTurnsClockwise: turns) }
+        )
+    }
+
+    func commitPDFCutoutsRecolor(
+        cutouts: [(sourceID: UUID, erasedSource: CanvasPDFPage, cutout: CanvasPDFPage)],
+        extraStrokeIDs: Set<UUID> = [],
+        extraPageIDs: Set<UUID> = [],
+        to color: InkColor
+    ) -> [CanvasPDFPage] {
+        commitPDFCutoutsEdit(
+            cutouts: cutouts,
+            extraStrokeIDs: extraStrokeIDs,
+            extraPageIDs: extraPageIDs,
+            transformPage: { $0.color == color ? nil : $0.recolored(color) },
+            transformStroke: { (!$0.isHighlighter && $0.color != color) ? $0.recolored(color) : nil },
+            transformCutout: { $0.recolored(color) }
+        )
+    }
+
+    func commitPDFCutoutsDelete(
+        cutouts: [(sourceID: UUID, erasedSource: CanvasPDFPage)],
+        extraStrokeIDs: Set<UUID> = [],
+        extraPageIDs: Set<UUID> = []
+    ) {
+        var changedPages: [(index: Int, before: CanvasPDFPage, after: CanvasPDFPage)] = []
+        var erasedMap: [UUID: CanvasPDFPage] = [:]
+        for item in cutouts { erasedMap[item.sourceID] = item.erasedSource }
+        for (index, page) in pdfPages.enumerated() {
+            if let erased = erasedMap[page.id] {
+                changedPages.append((index, page, erased))
+            }
+        }
+        let removedStrokes = extraStrokeIDs.isEmpty ? [] : strokes.enumerated().compactMap { index, stroke in
+            extraStrokeIDs.contains(stroke.id) ? (index, stroke) : nil
+        }
+        let removedPages = extraPageIDs.isEmpty ? [] : pdfPages.enumerated().compactMap { index, page in
+            extraPageIDs.contains(page.id) ? (index, page) : nil
+        }
+        var edits: [Edit] = []
+        if !changedPages.isEmpty {
+            edits.append(.replace(strokes: [], pages: changedPages))
+        }
+        if !removedStrokes.isEmpty || !removedPages.isEmpty {
+            edits.append(.erase(strokes: removedStrokes, pages: removedPages))
+        }
+        guard !edits.isEmpty else { return }
+        apply(edits.count == 1 ? edits[0] : .group(edits))
+    }
+
+    func replaceErasedStrokes(_ replacements: [UUID: [InkStroke]]) {
+        guard !replacements.isEmpty else { return }
+        let items: [(index: Int, before: InkStroke, after: [InkStroke])] = strokes.enumerated().compactMap { index, stroke in
+            guard let after = replacements[stroke.id] else { return nil }
+            return (index, stroke, after)
+        }
+        guard !items.isEmpty else { return }
+        apply(.spliceStrokes(items))
+    }
+
+    func recolor(_ strokeIDs: Set<UUID>, pageIDs: Set<UUID> = [], to color: InkColor) {
+        guard !strokeIDs.isEmpty || !pageIDs.isEmpty else { return }
+        let changedStrokes = strokeIDs.isEmpty ? [] : strokes.enumerated().compactMap { index, stroke -> (index: Int, before: InkStroke, after: InkStroke)? in
+            guard strokeIDs.contains(stroke.id), !stroke.isHighlighter, stroke.color != color else { return nil }
             return (index, stroke, stroke.recolored(color))
         }
-        guard !changed.isEmpty else { return }
-        apply(.replace(strokes: changed, pages: []))
+        let changedPages = pageIDs.isEmpty ? [] : pdfPages.enumerated().compactMap { index, page -> (index: Int, before: CanvasPDFPage, after: CanvasPDFPage)? in
+            guard pageIDs.contains(page.id), page.color != color else { return nil }
+            return (index, page, page.recolored(color))
+        }
+        guard !changedStrokes.isEmpty || !changedPages.isEmpty else { return }
+        apply(.replace(strokes: changedStrokes, pages: changedPages))
     }
 
     func undo() {
         guard let edit = past.popLast() else { return }
+        revertEdit(edit)
+        future.append(edit)
+        committedViewport = viewport
+        recordChange(dirtyRect: edit.dirtyBounds)
+        didEdit?()
+    }
+
+    private func revertEdit(_ edit: Edit) {
         switch edit {
         case .insert(let insertedStrokes, let insertedPages):
             let sIDs = Set(insertedStrokes.map(\.id))
@@ -1306,11 +1620,15 @@ final class CanvasSession {
             for (index, before, _) in changedPages {
                 pdfPages[index] = before
             }
+        case .spliceStrokes(let items):
+            for item in items {
+                strokes.replaceSubrange(item.index..<(item.index + item.after.count), with: [item.before])
+            }
+        case .group(let edits):
+            for sub in edits.reversed() {
+                revertEdit(sub)
+            }
         }
-        future.append(edit)
-        committedViewport = viewport
-        recordChange(dirtyRect: edit.dirtyBounds)
-        didEdit?()
     }
 
     func redo() {
@@ -1324,6 +1642,14 @@ final class CanvasSession {
     }
 
     private func perform(_ edit: Edit) {
+        executeEdit(edit)
+        past.append(edit)
+        committedViewport = viewport
+        recordChange(dirtyRect: edit.dirtyBounds)
+        didEdit?()
+    }
+
+    private func executeEdit(_ edit: Edit) {
         switch edit {
         case .insert(let insertedStrokes, let insertedPages):
             strokes.append(contentsOf: insertedStrokes)
@@ -1340,10 +1666,14 @@ final class CanvasSession {
             for (index, _, after) in changedPages {
                 pdfPages[index] = after
             }
+        case .spliceStrokes(let items):
+            for item in items.reversed() {
+                strokes.replaceSubrange(item.index...item.index, with: item.after)
+            }
+        case .group(let edits):
+            for sub in edits {
+                executeEdit(sub)
+            }
         }
-        past.append(edit)
-        committedViewport = viewport
-        recordChange(dirtyRect: edit.dirtyBounds)
-        didEdit?()
     }
 }

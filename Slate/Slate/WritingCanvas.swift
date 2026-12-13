@@ -49,11 +49,15 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var holdAnchorScreen: CGPoint?
     private var snappedShape: SnapShapeKind?
     private var erased: Set<UUID> = []
+    private var regularErasedReplacements: [UUID: [InkStroke]] = [:]
     private var lastEraserPoint: CGPoint?
     private var selectedIDs: Set<UUID> = [] {
         didSet { cachedSelectionBounds = nil }
     }
     private var selectedPageIDs: Set<UUID> = [] {
+        didSet { cachedSelectionBounds = nil }
+    }
+    private var selectedCutouts: [(sourceID: UUID, erasedSource: CanvasPDFPage, cutout: CanvasPDFPage)] = [] {
         didSet { cachedSelectionBounds = nil }
     }
     private var cachedSelectionBounds: CGRect?
@@ -83,6 +87,14 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     var inkWidth: CGFloat = InkStroke.defaultWidth
     var highlighterColor: HighlighterColor = .green
     var highlighterWidth: CGFloat = InkStroke.defaultHighlighterWidth
+    var eraserMode: EraserMode = .stroke {
+        didSet {
+            if eraserMode != oldValue {
+                cancelEdit()
+            }
+        }
+    }
+    var eraserWidth: CGFloat = InkStroke.defaultEraserWidth
     var fitViewport: CGRect?
     var menuModel: CanvasMenuModel?
     var onOpenFiles: (() -> Void)?
@@ -180,6 +192,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         cancelEdit()
         selectedIDs.formIntersection(Set(session.strokes.map(\.id)))
         selectedPageIDs.formIntersection(Set(session.pdfPages.map(\.id)))
+        selectedCutouts.removeAll()
         applyViewport(session.viewport)
     }
 
@@ -224,6 +237,11 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         let dark = traitCollection.userInterfaceStyle == .dark
         let hiddenStrokes = isTransformingSelection ? erased.union(selectedIDs) : erased
         let hiddenPages = isTransformingSelection ? selectedPageIDs : []
+        let overriddenPages: [UUID: CanvasPDFPage] = isTransformingSelection && !selectedCutouts.isEmpty
+            ? Dictionary(selectedCutouts.map { ($0.sourceID, $0.erasedSource) }, uniquingKeysWith: { first, _ in first })
+            : [:]
+        let floatingCutouts = isTransformingSelection ? selectedCutouts.map(\.cutout) : []
+        let previewReplacements = regularErasedReplacements.isEmpty ? [] : regularErasedReplacements.values.flatMap { $0 }
         let transform: CanvasSelectionTransform? = switch selectionAction {
         case .move(_, let translation):
             CanvasSelectionTransform(origin: .zero, scale: 1, offset: translation)
@@ -240,6 +258,9 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             dark: dark,
             hiddenStrokeIDs: hiddenStrokes,
             hiddenPageIDs: hiddenPages,
+            overriddenPages: overriddenPages,
+            floatingCutoutPages: floatingCutouts,
+            previewReplacementStrokes: previewReplacements,
             selectedStrokeIDs: selectedIDs,
             selectedPageIDs: selectedPageIDs,
             selectionTransform: transform,
@@ -248,8 +269,40 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     fileprivate func drawActiveOverlay(in context: CGContext, dirtyRect: CGRect) {
-        guard selectionAction != nil || !selectedIDs.isEmpty || !selectedPageIDs.isEmpty else { return }
-        drawSelectionOverlay(in: context)
+        if selectionAction != nil || !selectedIDs.isEmpty || !selectedPageIDs.isEmpty || !selectedCutouts.isEmpty {
+            drawSelectionOverlay(in: context)
+        }
+        if lastEraserPoint != nil {
+            drawEraserCursor(in: context)
+        }
+    }
+
+    private func drawEraserCursor(in context: CGContext) {
+        guard let eraserPoint = lastEraserPoint else { return }
+        let center = screenPoint(at: eraserPoint)
+        let screenRadius = eraserMode == .regular
+            ? max(eraserWidth / 2, 2) * zoom
+            : 11
+        let r = max(screenRadius, 2)
+        let rect = CGRect(
+            x: center.x - r,
+            y: center.y - r,
+            width: r * 2,
+            height: r * 2
+        )
+        let dark = traitCollection.userInterfaceStyle == .dark
+        let ringColor = dark ? UIColor.white : UIColor(white: 0.15, alpha: 1)
+        let haloColor = dark ? UIColor(white: 0, alpha: 0.35) : UIColor(white: 1, alpha: 0.65)
+        context.saveGState()
+        context.setFillColor(ringColor.withAlphaComponent(0.06).cgColor)
+        context.fillEllipse(in: rect)
+        context.setStrokeColor(haloColor.cgColor)
+        context.setLineWidth(2.5)
+        context.strokeEllipse(in: rect)
+        context.setStrokeColor(ringColor.withAlphaComponent(0.85).cgColor)
+        context.setLineWidth(1.25)
+        context.strokeEllipse(in: rect)
+        context.restoreGState()
     }
 
     private func drawSelectionOverlay(in context: CGContext) {
@@ -348,12 +401,16 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         }
         let ink = draft.map { InkStroke(draft: $0) }
         let removed = erased
+        let replacements = regularErasedReplacements
         let completedSelection = selectionAction
         let wasTransforming = isTransformingSelection
         cancelEdit()
         session.updateViewport(CanvasViewport(origin: camera, zoom: zoom))
         if let ink {
             session.draw(ink)
+            setCanvasNeedsDisplay()
+        } else if !replacements.isEmpty {
+            session.replaceErasedStrokes(replacements)
             setCanvasNeedsDisplay()
         } else if !removed.isEmpty {
             session.erase(removed)
@@ -443,6 +500,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         cancelEdit()
         selectedIDs.removeAll()
         selectedPageIDs.removeAll()
+        selectedCutouts.removeAll()
         updateSelectionMenu()
         let viewport = fitViewport ?? convert(bounds.inset(by: safeAreaInsets), to: nil)
         fitDrawing(in: viewport)
@@ -577,7 +635,11 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     private func invalidateOverlayIfActive() {
-        let hasOverlay = selectionAction != nil || !selectedIDs.isEmpty || !selectedPageIDs.isEmpty
+        let hasOverlay = selectionAction != nil
+            || !selectedIDs.isEmpty
+            || !selectedPageIDs.isEmpty
+            || !selectedCutouts.isEmpty
+            || lastEraserPoint != nil
         overlayView.isHidden = !hasOverlay
         if hasOverlay {
             overlayView.setNeedsDisplay()
@@ -589,16 +651,17 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         cancelShapeHold()
         activeTouch = touch
         let point = worldPoint(for: touch)
-        if touch.type == .direct {
+        if touch.type == .direct || tool == .lasso {
             beginSelection(at: point, screen: touch.preciseLocation(in: self))
             if isTransformingSelection {
                 setCanvasNeedsDisplay()
             }
             invalidateOverlayIfActive()
         } else {
-            let hadSelection = !selectedIDs.isEmpty || !selectedPageIDs.isEmpty
+            let hadSelection = !selectedIDs.isEmpty || !selectedPageIDs.isEmpty || !selectedCutouts.isEmpty
             selectedIDs.removeAll()
             selectedPageIDs.removeAll()
+            selectedCutouts.removeAll()
             if hadSelection {
                 invalidateOverlayIfActive()
             }
@@ -611,6 +674,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                 draft = StrokeDraft(at: point, color: inkColor, width: highlighterWidth, highlighterColor: highlighterColor)
                 holdAnchorScreen = touch.preciseLocation(in: self)
                 setCanvasNeedsDisplay()
+            case .lasso:
+                break
             case .eraser:
                 erase(from: point, to: point)
             }
@@ -701,10 +766,11 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         cancelShapeHold()
         fingerTouches = fingerTouches.filter { $0.phase != .ended && $0.phase != .cancelled }
         guard activeTouch != nil else { return }
-        let needsCanvasRedraw = draft != nil || !erased.isEmpty || isTransformingSelection
+        let needsCanvasRedraw = draft != nil || !erased.isEmpty || !regularErasedReplacements.isEmpty || isTransformingSelection
         activeTouch = nil
         draft = nil
         erased.removeAll()
+        regularErasedReplacements.removeAll()
         lastEraserPoint = nil
         selectionAction = nil
         updateSelectionMenu()
@@ -798,35 +864,75 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                     let insideCount = stroke.points.reduce(0) { $0 + (lassoPath.contains($1) ? 1 : 0) }
                     return insideCount >= max(1, (stroke.points.count + 2) / 3) ? stroke.id : nil
                 })
-                selectedPageIDs = Set(grid.pageIndices(in: lassoBounds).compactMap { index in
+                selectedPageIDs = []
+                selectedCutouts = []
+                for index in grid.pageIndices(in: lassoBounds) {
                     let page = session.pdfPages[index]
                     let pageBox = page.frame
-                    guard pageBox.intersects(lassoBounds) else { return nil }
+                    guard pageBox.intersects(lassoBounds) else { continue }
                     let containsCorner = corners(of: pageBox).contains { lassoPath.contains($0) }
                     let containsCenter = lassoPath.contains(CGPoint(x: pageBox.midX, y: pageBox.midY))
-                    let coversMajorSpan = containsCenter && (
-                        lassoBounds.width >= pageBox.width * 0.45 || lassoBounds.height >= pageBox.height * 0.45
-                    )
-                    let emptyCanvasLoop = selectedIDs.isEmpty && (containsCorner || containsCenter)
-                    return (containsCorner || coversMajorSpan || emptyCanvasLoop) ? page.id : nil
-                })
+                    if page.isCutout {
+                        if containsCorner || containsCenter {
+                            selectedPageIDs.insert(page.id)
+                            continue
+                        }
+                    } else {
+                        let coversMajorSpan = containsCenter && (
+                            lassoBounds.width >= pageBox.width * 0.45 || lassoBounds.height >= pageBox.height * 0.45
+                        )
+                        if containsCorner || coversMajorSpan {
+                            selectedPageIDs.insert(page.id)
+                            continue
+                        }
+                    }
+                    if let extracted = PDFImporter.extractCutout(from: page, lassoWorldPoints: points) {
+                        selectedCutouts.append((sourceID: page.id, erasedSource: extracted.erasedPage, cutout: extracted.cutout))
+                    } else if !page.isCutout, selectedIDs.isEmpty, containsCenter {
+                        selectedPageIDs.insert(page.id)
+                    }
+                }
             } else {
                 selectedIDs.removeAll()
                 selectedPageIDs.removeAll()
+                selectedCutouts.removeAll()
             }
             session.commitViewport()
             updateSelectionMenu()
             invalidateOverlayIfActive()
         case .move(_, let translation):
             if hypot(translation.x * zoom, translation.y * zoom) >= 1.5 {
-                session.transform(strokeIDs: selectedIDs, pageIDs: selectedPageIDs, translation: translation)
+                if !selectedCutouts.isEmpty {
+                    let inserted = session.commitPDFCutoutsTransform(
+                        cutouts: selectedCutouts,
+                        extraStrokeIDs: selectedIDs,
+                        extraPageIDs: selectedPageIDs,
+                        translation: translation
+                    )
+                    selectedPageIDs.formUnion(inserted.map(\.id))
+                    selectedCutouts.removeAll()
+                } else {
+                    session.transform(strokeIDs: selectedIDs, pageIDs: selectedPageIDs, translation: translation)
+                }
             } else {
                 session.commitViewport()
             }
             updateSelectionMenu()
         case .resize(let anchor, _, _, _, let scale):
             if abs(scale - 1) >= 0.003 {
-                session.transform(strokeIDs: selectedIDs, pageIDs: selectedPageIDs, scale: scale, anchor: anchor)
+                if !selectedCutouts.isEmpty {
+                    let inserted = session.commitPDFCutoutsTransform(
+                        cutouts: selectedCutouts,
+                        extraStrokeIDs: selectedIDs,
+                        extraPageIDs: selectedPageIDs,
+                        scale: scale,
+                        anchor: anchor
+                    )
+                    selectedPageIDs.formUnion(inserted.map(\.id))
+                    selectedCutouts.removeAll()
+                } else {
+                    session.transform(strokeIDs: selectedIDs, pageIDs: selectedPageIDs, scale: scale, anchor: anchor)
+                }
             } else {
                 session.commitViewport()
             }
@@ -842,14 +948,25 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         session.pdfPages.filter { selectedPageIDs.contains($0.id) }
     }
 
-    private func commonInkSelectionColor(_ penStrokes: [InkStroke]) -> InkColor? {
-        guard let first = penStrokes.first else { return nil }
-        return penStrokes.allSatisfy { $0.color == first.color } ? first.color : nil
+    private func commonSelectionColor(_ colors: [InkColor]) -> InkColor? {
+        guard let first = colors.first else { return nil }
+        return colors.allSatisfy { $0 == first } ? first : nil
     }
 
     func recolorSelection(_ color: InkColor) {
-        guard !selectedIDs.isEmpty else { return }
-        session.recolor(selectedIDs, to: color)
+        guard !selectedIDs.isEmpty || !selectedPageIDs.isEmpty || !selectedCutouts.isEmpty else { return }
+        if !selectedCutouts.isEmpty {
+            let inserted = session.commitPDFCutoutsRecolor(
+                cutouts: selectedCutouts,
+                extraStrokeIDs: selectedIDs,
+                extraPageIDs: selectedPageIDs,
+                to: color
+            )
+            selectedPageIDs.formUnion(inserted.map(\.id))
+            selectedCutouts.removeAll()
+        } else {
+            session.recolor(selectedIDs, pageIDs: selectedPageIDs, to: color)
+        }
         drawingRevision = session.revision
         updateSelectionMenu()
         setCanvasNeedsDisplay()
@@ -858,11 +975,12 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     func copySelection() {
         let strokes = selectedStrokes()
-        let pages = selectedPages()
+        let pages = selectedPages() + selectedCutouts.map(\.cutout)
         guard !strokes.isEmpty || !pages.isEmpty else { return }
         HandwritingClipboard.shared.copy(strokes: strokes, pages: pages)
         selectedIDs.removeAll()
         selectedPageIDs.removeAll()
+        selectedCutouts.removeAll()
         selectionAction = nil
         updateSelectionMenu()
         invalidateOverlayIfActive()
@@ -872,7 +990,19 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     func rotateSelection() {
         guard let box = baseSelectionWorldBounds() else { return }
         let anchor = CGPoint(x: box.midX, y: box.midY)
-        session.rotate(strokeIDs: selectedIDs, pageIDs: selectedPageIDs, quarterTurnsClockwise: 1, anchor: anchor)
+        if !selectedCutouts.isEmpty {
+            let inserted = session.commitPDFCutoutsRotate(
+                cutouts: selectedCutouts,
+                extraStrokeIDs: selectedIDs,
+                extraPageIDs: selectedPageIDs,
+                quarterTurnsClockwise: 1,
+                anchor: anchor
+            )
+            selectedPageIDs.formUnion(inserted.map(\.id))
+            selectedCutouts.removeAll()
+        } else {
+            session.rotate(strokeIDs: selectedIDs, pageIDs: selectedPageIDs, quarterTurnsClockwise: 1, anchor: anchor)
+        }
         drawingRevision = session.revision
         cachedSelectionBounds = nil
         updateSelectionMenu()
@@ -890,6 +1020,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         drawingRevision = session.revision
         selectedIDs = Set(pasted.strokes.map(\.id))
         selectedPageIDs = Set(pasted.pages.map(\.id))
+        selectedCutouts.removeAll()
         selectionAction = nil
         updateSelectionMenu()
         setCanvasNeedsDisplay()
@@ -899,11 +1030,21 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     func deleteSelection() {
         let strokeIDs = selectedIDs
         let pageIDs = selectedPageIDs
-        guard !strokeIDs.isEmpty || !pageIDs.isEmpty else { return }
+        let cutouts = selectedCutouts
+        guard !strokeIDs.isEmpty || !pageIDs.isEmpty || !cutouts.isEmpty else { return }
         selectedIDs.subtract(strokeIDs)
         selectedPageIDs.subtract(pageIDs)
+        selectedCutouts.removeAll()
         selectionAction = nil
-        session.erase(strokeIDs: strokeIDs, pageIDs: pageIDs)
+        if !cutouts.isEmpty {
+            session.commitPDFCutoutsDelete(
+                cutouts: cutouts.map { ($0.sourceID, $0.erasedSource) },
+                extraStrokeIDs: strokeIDs,
+                extraPageIDs: pageIDs
+            )
+        } else {
+            session.erase(strokeIDs: strokeIDs, pageIDs: pageIDs)
+        }
         drawingRevision = session.revision
         updateSelectionMenu()
         setCanvasNeedsDisplay()
@@ -916,13 +1057,16 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
               bounds.width > 0, bounds.height > 0 else {
             menuModel?.selectionBox = nil
             menuModel?.selectionColor = nil
-            menuModel?.hasSelectedInkStrokes = false
+            menuModel?.hasRecolorableSelection = false
             return
         }
         let penStrokes = selectedStrokes().filter { !$0.isHighlighter }
+        let selectedColors = penStrokes.map(\.color)
+            + selectedPages().map(\.color)
+            + selectedCutouts.map(\.cutout.color)
         menuModel?.selectionBox = selectionScreenRect(for: worldBox)
-        menuModel?.selectionColor = commonInkSelectionColor(penStrokes)
-        menuModel?.hasSelectedInkStrokes = !penStrokes.isEmpty
+        menuModel?.selectionColor = commonSelectionColor(selectedColors)
+        menuModel?.hasRecolorableSelection = !selectedColors.isEmpty
     }
 
     private func hidePasteMenu() {
@@ -930,7 +1074,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     private func baseSelectionWorldBounds() -> CGRect? {
-        guard !selectedIDs.isEmpty || !selectedPageIDs.isEmpty else { return nil }
+        guard !selectedIDs.isEmpty || !selectedPageIDs.isEmpty || !selectedCutouts.isEmpty else { return nil }
         if let cachedSelectionBounds {
             return cachedSelectionBounds.isNull ? nil : cachedSelectionBounds
         }
@@ -939,6 +1083,9 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         }
         box = session.pdfPages.reduce(box) { partial, page in
             selectedPageIDs.contains(page.id) ? partial.union(page.frame) : partial
+        }
+        box = selectedCutouts.reduce(box) { partial, item in
+            partial.union(item.cutout.frame)
         }
         cachedSelectionBounds = box
         return box.isNull ? nil : box
@@ -987,25 +1134,63 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     private func erase(from start: CGPoint, to end: CGPoint) {
         lastEraserPoint = end
-        let radius = 11 / zoom
-        let sweepBounds = CGRect(
-            x: min(start.x, end.x) - radius,
-            y: min(start.y, end.y) - radius,
-            width: abs(end.x - start.x) + radius * 2,
-            height: abs(end.y - start.y) + radius * 2
-        )
-        var hitAny = false
-        for index in ensureGrid().strokeIndices(in: sweepBounds) {
-            let stroke = session.strokes[index]
-            guard !erased.contains(stroke.id) else { continue }
-            if stroke.intersectsEraser(from: start, to: end, radius: radius) {
-                erased.insert(stroke.id)
-                hitAny = true
+        switch eraserMode {
+        case .stroke:
+            let radius = 11 / zoom
+            let sweepBounds = CGRect(
+                x: min(start.x, end.x) - radius,
+                y: min(start.y, end.y) - radius,
+                width: abs(end.x - start.x) + radius * 2,
+                height: abs(end.y - start.y) + radius * 2
+            )
+            var hitAny = false
+            for index in ensureGrid().strokeIndices(in: sweepBounds) {
+                let stroke = session.strokes[index]
+                guard !erased.contains(stroke.id) else { continue }
+                if stroke.intersectsEraser(from: start, to: end, radius: radius) {
+                    erased.insert(stroke.id)
+                    hitAny = true
+                }
+            }
+            if hitAny {
+                setCanvasNeedsDisplay()
+            }
+        case .regular:
+            let radius = max(eraserWidth / 2, 2)
+            let sweepBounds = CGRect(
+                x: min(start.x, end.x),
+                y: min(start.y, end.y),
+                width: abs(end.x - start.x),
+                height: abs(end.y - start.y)
+            ).insetBy(dx: -(radius + 60), dy: -(radius + 60))
+            var hitAny = false
+            for index in ensureGrid().strokeIndices(in: sweepBounds) {
+                let original = session.strokes[index]
+                let existing = regularErasedReplacements[original.id]
+                let candidates = existing ?? [original]
+                guard !candidates.isEmpty else { continue }
+
+                var changed = false
+                var nextFragments: [InkStroke] = []
+                for fragment in candidates {
+                    if let split = fragment.splitErasing(from: start, to: end, radius: radius) {
+                        changed = true
+                        nextFragments.append(contentsOf: split)
+                    } else {
+                        nextFragments.append(fragment)
+                    }
+                }
+                if changed {
+                    erased.insert(original.id)
+                    regularErasedReplacements[original.id] = nextFragments
+                    hitAny = true
+                }
+            }
+            if hitAny {
+                setCanvasNeedsDisplay()
             }
         }
-        if hitAny {
-            setCanvasNeedsDisplay()
-        }
+        invalidateOverlayIfActive()
     }
 
     private func worldPoint(for touch: UITouch) -> CGPoint {

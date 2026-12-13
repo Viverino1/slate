@@ -145,6 +145,224 @@ nonisolated enum PDFImporter {
         )
     }
 
+    @MainActor
+    static func extractCutout(
+        from page: CanvasPDFPage,
+        lassoWorldPoints: [CGPoint]
+    ) -> (cutout: CanvasPDFPage, erasedPage: CanvasPDFPage)? {
+        guard lassoWorldPoints.count >= 3,
+              page.frame.width > 0, page.frame.height > 0,
+              let decoded = decodeGrayscaleBitmap(from: page.pngData) else {
+            return nil
+        }
+
+        let width = decoded.width
+        let height = decoded.height
+        var pageBytes = decoded.bytes
+        let turns = page.rotation & 3
+
+        let lassoPixels: [CGPoint] = lassoWorldPoints.map { pt in
+            let bx = (pt.x - page.frame.minX) / page.frame.width
+            let by = (pt.y - page.frame.minY) / page.frame.height
+            let (ux, uy): (CGFloat, CGFloat) = switch turns {
+            case 1: (by, 1 - bx)
+            case 2: (1 - bx, 1 - by)
+            case 3: (1 - by, bx)
+            default: (bx, by)
+            }
+            return CGPoint(x: ux * CGFloat(width), y: uy * CGFloat(height))
+        }
+
+        var rawBounds = CGRect.null
+        for pt in lassoPixels {
+            rawBounds = rawBounds.union(CGRect(origin: pt, size: .zero))
+        }
+        let minPX = max(0, Int(floor(rawBounds.minX)) - 1)
+        let maxPX = min(width - 1, Int(ceil(rawBounds.maxX)) + 1)
+        let minPY = max(0, Int(floor(rawBounds.minY)) - 1)
+        let maxPY = min(height - 1, Int(ceil(rawBounds.maxY)) + 1)
+        let cropW = maxPX - minPX + 1
+        let cropH = maxPY - minPY + 1
+        guard cropW > 0, cropH > 0 else { return nil }
+
+        var maskBytes = [UInt8](repeating: 0, count: cropW * cropH)
+        let renderedMask = maskBytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: cropW,
+                      height: cropH,
+                      bitsPerComponent: 8,
+                      bytesPerRow: cropW,
+                      space: CGColorSpaceCreateDeviceGray(),
+                      bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  ) else {
+                return false
+            }
+            // Flip so row 0 of maskBytes corresponds to minPY (top of pageBytes).
+            ctx.translateBy(x: 0, y: CGFloat(cropH))
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.setShouldAntialias(false)
+            ctx.beginPath()
+            let first = lassoPixels[0]
+            ctx.move(to: CGPoint(x: first.x - CGFloat(minPX), y: first.y - CGFloat(minPY)))
+            for pt in lassoPixels.dropFirst() {
+                ctx.addLine(to: CGPoint(x: pt.x - CGFloat(minPX), y: pt.y - CGFloat(minPY)))
+            }
+            ctx.closePath()
+            ctx.setFillColor(gray: 1, alpha: 1)
+            ctx.fillPath()
+            return true
+        }
+        guard renderedMask else { return nil }
+
+        var cropBytes = [UInt8](repeating: 0, count: cropW * cropH)
+        var inkMinX = cropW
+        var inkMaxX = -1
+        var inkMinY = cropH
+        var inkMaxY = -1
+
+        for ly in 0..<cropH {
+            let py = minPY + ly
+            let srcRow = py * width
+            let localRow = ly * cropW
+            for lx in 0..<cropW {
+                let m = Int(maskBytes[localRow + lx])
+                guard m > 0 else { continue }
+                let px = minPX + lx
+                let src = Int(pageBytes[srcRow + px])
+                let cut = UInt8((src * m + 127) / 255)
+                cropBytes[localRow + lx] = cut
+                if cut > 8 {
+                    if lx < inkMinX { inkMinX = lx }
+                    if lx > inkMaxX { inkMaxX = lx }
+                    if ly < inkMinY { inkMinY = ly }
+                    if ly > inkMaxY { inkMaxY = ly }
+                }
+                pageBytes[srcRow + px] = UInt8((src * (255 - m) + 127) / 255)
+            }
+        }
+
+        guard inkMaxX >= inkMinX, inkMaxY >= inkMinY else { return nil }
+
+        let trimMinX = max(0, inkMinX - 1)
+        let trimMaxX = min(cropW - 1, inkMaxX + 1)
+        let trimMinY = max(0, inkMinY - 1)
+        let trimMaxY = min(cropH - 1, inkMaxY + 1)
+        let trimW = trimMaxX - trimMinX + 1
+        let trimH = trimMaxY - trimMinY + 1
+
+        var trimmedBytes = [UInt8](repeating: 0, count: trimW * trimH)
+        for ty in 0..<trimH {
+            let srcStart = (trimMinY + ty) * cropW + trimMinX
+            let dstStart = ty * trimW
+            trimmedBytes[dstStart..<(dstStart + trimW)] = cropBytes[srcStart..<(srcStart + trimW)]
+        }
+
+        guard let cutoutPNG = encodeGrayscalePNG(bytes: trimmedBytes, width: trimW, height: trimH),
+              let erasedPNG = encodeGrayscalePNG(bytes: pageBytes, width: width, height: height) else {
+            return nil
+        }
+
+        let u0 = CGFloat(minPX + trimMinX) / CGFloat(width)
+        let u1 = CGFloat(minPX + trimMaxX + 1) / CGFloat(width)
+        let v0 = CGFloat(minPY + trimMinY) / CGFloat(height)
+        let v1 = CGFloat(minPY + trimMaxY + 1) / CGFloat(height)
+
+        func worldCorner(_ u: CGFloat, _ v: CGFloat) -> CGPoint {
+            let (bx, by): (CGFloat, CGFloat) = switch turns {
+            case 1: (1 - v, u)
+            case 2: (1 - u, 1 - v)
+            case 3: (v, 1 - u)
+            default: (u, v)
+            }
+            return CGPoint(
+                x: page.frame.minX + bx * page.frame.width,
+                y: page.frame.minY + by * page.frame.height
+            )
+        }
+
+        let wc0 = worldCorner(u0, v0)
+        let wc1 = worldCorner(u1, v1)
+        let cutoutFrame = CGRect(
+            x: min(wc0.x, wc1.x),
+            y: min(wc0.y, wc1.y),
+            width: max(abs(wc1.x - wc0.x), 4),
+            height: max(abs(wc1.y - wc0.y), 4)
+        )
+
+        let cutoutPage = CanvasPDFPage(
+            documentID: UUID(),
+            frame: cutoutFrame,
+            rotation: page.rotation,
+            isCutout: true,
+            color: page.color,
+            pngData: cutoutPNG
+        )
+        let erasedPage = CanvasPDFPage(
+            id: page.id,
+            documentID: page.documentID,
+            frame: page.frame,
+            rotation: page.rotation,
+            isCutout: page.isCutout,
+            color: page.color,
+            pngData: erasedPNG
+        )
+        return (cutoutPage, erasedPage)
+    }
+
+    private static func decodeGrayscaleBitmap(from pngData: Data) -> (bytes: [UInt8], width: Int, height: Int)? {
+        guard let provider = CGDataProvider(data: pngData as CFData),
+              let sourceImage = CGImage(
+                  pngDataProviderSource: provider,
+                  decode: nil,
+                  shouldInterpolate: true,
+                  intent: .defaultIntent
+              ) else {
+            return nil
+        }
+        let width = sourceImage.width
+        let height = sourceImage.height
+        guard width > 0, height > 0 else { return nil }
+
+        if sourceImage.bitsPerComponent == 8,
+           sourceImage.bitsPerPixel == 8,
+           sourceImage.colorSpace?.model == .monochrome,
+           let cfData = sourceImage.dataProvider?.data,
+           let ptr = CFDataGetBytePtr(cfData),
+           CFDataGetLength(cfData) >= sourceImage.bytesPerRow * height {
+            var out = [UInt8](repeating: 0, count: width * height)
+            let bpr = sourceImage.bytesPerRow
+            for y in 0..<height {
+                let srcOffset = y * bpr
+                let dstOffset = y * width
+                for x in 0..<width {
+                    out[dstOffset + x] = ptr[srcOffset + x]
+                }
+            }
+            return (out, width, height)
+        }
+
+        var out = [UInt8](repeating: 0, count: width * height)
+        let ok = out.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: width,
+                      space: CGColorSpaceCreateDeviceGray(),
+                      bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  ) else {
+                return false
+            }
+            ctx.draw(sourceImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return ok ? (out, width, height) : nil
+    }
+
     static func renderAndProcessPage(_ page: PDFPage, displayRect: CGRect) -> Data? {
         let maxSideScale = maxRenderedDimension / max(displayRect.width, displayRect.height)
         let pixelBudgetScale = sqrt(maxRenderedPixels / (displayRect.width * displayRect.height))
