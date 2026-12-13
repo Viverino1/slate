@@ -49,9 +49,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var fitDisplayLink: CADisplayLink?
     private var panGesture: UIPanGestureRecognizer?
     private var pinchGesture: UIPinchGestureRecognizer?
-    private var fitTapGesture: UITapGestureRecognizer?
     private var pasteLongPressGesture: UILongPressGestureRecognizer?
-    private var lastFitTapTime: CFTimeInterval = 0
     private let feedback = UIImpactFeedbackGenerator(style: .light)
 
     var tool: WritingTool = .pencil {
@@ -101,15 +99,6 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         pinchGesture = pinch
         addGestureRecognizer(pinch)
 
-        let fitTap = UITapGestureRecognizer(target: self, action: #selector(handleFitTap(_:)))
-        fitTap.numberOfTouchesRequired = 3
-        fitTap.numberOfTapsRequired = 2
-        fitTap.allowedTouchTypes = directType
-        fitTap.cancelsTouchesInView = false
-        fitTap.delegate = self
-        fitTapGesture = fitTap
-        addGestureRecognizer(fitTap)
-
         let filesSwipe = UISwipeGestureRecognizer(target: self, action: #selector(handleFilesSwipe(_:)))
         filesSwipe.numberOfTouchesRequired = 3
         filesSwipe.direction = .down
@@ -154,7 +143,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        if gestureRecognizer === pasteLongPressGesture || gestureRecognizer === fitTapGesture {
+        if gestureRecognizer === pasteLongPressGesture {
             return touch.view === self && touch.type == .direct
         }
         return true
@@ -434,9 +423,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         } else if !removed.isEmpty {
             session.erase(removed)
         } else if let completedSelection {
-            if CACurrentMediaTime() - lastFitTapTime >= 0.08 {
-                finishSelection(completedSelection)
-            }
+            finishSelection(completedSelection)
         } else {
             session.commitViewport()
         }
@@ -510,9 +497,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    @objc private func handleFitTap(_ gesture: UITapGestureRecognizer) {
-        guard gesture.state == .ended else { return }
-        lastFitTapTime = CACurrentMediaTime()
+    func fitToInk() {
         hidePasteMenu()
         cancelEdit()
         selectedIDs.removeAll()

@@ -31,6 +31,7 @@ struct ContentView: View {
                 menuModel: menuModel,
                 reference: surface,
                 isImportingPDF: importProgress != nil,
+                canFit: !session.inkBounds.isNull,
                 onImportPDF: {
                     menuModel.pastePoint = nil
                     showPDFImporter = true
@@ -119,6 +120,7 @@ private struct CanvasOverlaysView: View {
     let menuModel: CanvasMenuModel
     let reference: CanvasReference
     let isImportingPDF: Bool
+    let canFit: Bool
     let onImportPDF: () -> Void
 
     var body: some View {
@@ -148,15 +150,17 @@ private struct CanvasOverlaysView: View {
                 anchorRect: menuModel.pastePoint.map { CGRect(x: $0.x - 1, y: $0.y - 12, width: 2, height: 24) },
                 originPoint: menuModel.pastePoint,
                 preferAbove: true,
-                initialSize: CGSize(width: 98, height: 44),
+                initialSize: CGSize(width: 128, height: 44),
                 container: bounds,
                 safeArea: safe
             ) {
                 LongPressMenu(
                     canPaste: HandwritingClipboard.shared.hasInk,
                     isImportingPDF: isImportingPDF,
+                    canFit: canFit,
                     onPaste: { reference.canvas?.pasteSelection() },
-                    onImportPDF: onImportPDF
+                    onImportPDF: onImportPDF,
+                    onFitToInk: { reference.canvas?.fitToInk() }
                 )
             }
         }
