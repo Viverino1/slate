@@ -56,14 +56,30 @@ private struct PDFUniforms {
     var _pad2: UInt32 = 0
 }
 
-private struct PenChunkKey: Hashable {
-    let cell: SpatialCellKey
-    let color: InkColor
-    let lod: Int
+private struct PenMetalVertex {
+    var position: SIMD2<Float>
+    var colorIndex: UInt32
+    var _pad: UInt32 = 0
+}
+
+private struct PenPalette {
+    var color0: SIMD4<Float>
+    var color1: SIMD4<Float>
+    var color2: SIMD4<Float>
+}
+
+private extension InkColor {
+    var metalIndex: UInt32 {
+        switch self {
+        case .adaptive: 0
+        case .red: 1
+        case .blue: 2
+        }
+    }
 }
 
 private struct HighlighterKey: Hashable {
-    let id: UUID
+    let instanceID: ObjectIdentifier
     let lod: Int
 }
 
@@ -77,8 +93,27 @@ private struct HighlightBuffer {
     let vertexCount: Int
 }
 
+private final class PenBatch {
+    var strokes: [InkStroke] = []
+    var bounds: CGRect = .null
+    var strokeIDs: Set<UUID> = []
+    var buffersByLOD: [Int: PenChunkBuffer] = [:]
+
+    func append(_ stroke: InkStroke) {
+        strokes.append(stroke)
+        bounds = bounds.union(stroke.bounds)
+        strokeIDs.insert(stroke.id)
+        buffersByLOD.removeAll(keepingCapacity: true)
+    }
+
+    func canAccept(_ stroke: InkStroke) -> Bool {
+        guard strokes.count < 128 else { return false }
+        let nextBounds = bounds.union(stroke.bounds)
+        return nextBounds.width <= 2048 && nextBounds.height <= 2048
+    }
+}
+
 final class CanvasMetalView: MTKView, MTKViewDelegate {
-    private static let cellSize: CGFloat = 512
     private static let gridSpacing: CGFloat = 28
     private static let gridDotDiameter: CGFloat = 1.6
 
@@ -99,10 +134,8 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
 
     private var syncedRevision = -1
     private var syncedHiddenStrokes: Set<UUID> = []
-    private var cellBounds: [SpatialCellKey: CGRect] = [:]
-    private var cellPenStrokes: [SpatialCellKey: [InkStroke]] = [:]
-    private var strokeToCell: [UUID: SpatialCellKey] = [:]
-    private var penChunks: [PenChunkKey: PenChunkBuffer] = [:]
+    private var indexedPenStrokes: [InkStroke] = []
+    private var penBatches: [PenBatch] = []
     private var highlightBuffers: [HighlighterKey: HighlightBuffer] = [:]
     private var stagingBuffers: [MTLBuffer?] = [nil, nil, nil]
     private var stagingRingIndex = 0
@@ -127,6 +160,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
               let pdfVert = library.makeFunction(name: "pdfVertex"),
               let pdfFrag = library.makeFunction(name: "pdfFragment"),
               let strokeVert = library.makeFunction(name: "strokeVertex"),
+              let penVert = library.makeFunction(name: "penVertex"),
               let penFrag = library.makeFunction(name: "penFragment"),
               let hlMulFrag = library.makeFunction(name: "highlighterMultiplyFragment"),
               let hlScrFrag = library.makeFunction(name: "highlighterScreenFragment") else {
@@ -157,7 +191,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             self.pdfPipeline = try device.makeRenderPipelineState(descriptor: pdfDesc)
 
             let penDesc = Self.makePipelineDescriptor(
-                vertex: strokeVert,
+                vertex: penVert,
                 fragment: penFrag,
                 sampleCount: preferredSamples
             )
@@ -373,103 +407,65 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         let hiddenChanged = frame.hiddenStrokeIDs != syncedHiddenStrokes
 
         if revisionChanged {
-            let dirty = session.dirtyRegion(since: syncedRevision)
-            let activeIDs = Set(session.strokes.lazy.map(\.id))
-            highlightBuffers = highlightBuffers.filter { activeIDs.contains($0.key.id) }
-
-            switch dirty {
-            case .none:
-                break
-            case .rect(let rect):
-                if cellBounds.isEmpty && !session.strokes.isEmpty {
-                    rebuildCellIndex(strokes: session.strokes)
-                } else {
-                    updateCellIndex(strokes: session.strokes, dirtyRect: rect, deltaHidden: [])
-                }
-            case .all:
-                rebuildCellIndex(strokes: session.strokes)
-            }
+            let activeInstances = Set(session.strokes.lazy.filter(\.isHighlighter).map { ObjectIdentifier($0) })
+            highlightBuffers = highlightBuffers.filter { activeInstances.contains($0.key.instanceID) }
+            syncPenBatches(from: session.strokes)
             syncedRevision = session.revision
         }
 
         if hiddenChanged {
             let delta = frame.hiddenStrokeIDs.symmetricDifference(syncedHiddenStrokes)
-            for id in delta {
-                if let cell = strokeToCell[id] {
-                    invalidateChunks(in: cell)
+            if !delta.isEmpty {
+                for batch in penBatches where !batch.strokeIDs.isDisjoint(with: delta) {
+                    batch.buffersByLOD.removeAll(keepingCapacity: true)
                 }
             }
             syncedHiddenStrokes = frame.hiddenStrokeIDs
         }
     }
 
-    private func rebuildCellIndex(strokes: [InkStroke]) {
-        cellBounds.removeAll(keepingCapacity: true)
-        cellPenStrokes.removeAll(keepingCapacity: true)
-        strokeToCell.removeAll(keepingCapacity: true)
-        penChunks.removeAll(keepingCapacity: true)
-
-        for stroke in strokes where !stroke.isHighlighter {
-            let cell = cellForStroke(stroke)
-            strokeToCell[stroke.id] = cell
-            cellPenStrokes[cell, default: []].append(stroke)
-            cellBounds[cell] = (cellBounds[cell] ?? .null).union(stroke.bounds)
-        }
-    }
-
-    private func updateCellIndex(strokes: [InkStroke], dirtyRect: CGRect, deltaHidden: Set<UUID>) {
-        let expanded = dirtyRect.insetBy(dx: -8, dy: -8)
-        let minX = Int(floor(expanded.minX / Self.cellSize))
-        let maxX = Int(floor(expanded.maxX / Self.cellSize))
-        let minY = Int(floor(expanded.minY / Self.cellSize))
-        let maxY = Int(floor(expanded.maxY / Self.cellSize))
-
-        var dirtyCells = Set<SpatialCellKey>()
-        for cy in minY...maxY {
-            for cx in minX...maxX {
-                dirtyCells.insert(SpatialCellKey(x: cx, y: cy))
+    private func syncPenBatches(from allStrokes: [InkStroke]) {
+        let newPenStrokes = allStrokes.filter { !$0.isHighlighter }
+        if newPenStrokes.count >= indexedPenStrokes.count,
+           zip(indexedPenStrokes, newPenStrokes).allSatisfy({ $0 === $1 }) {
+            for stroke in newPenStrokes[indexedPenStrokes.count...] {
+                appendStrokeToBatches(stroke)
             }
+            indexedPenStrokes = newPenStrokes
+            return
         }
-        // Check if any previously indexed strokes inside dirtyCells were removed or added.
-        let currentIDs = Set(strokes.lazy.filter { !$0.isHighlighter }.map(\.id))
-        for (id, cell) in strokeToCell where !currentIDs.contains(id) {
-            dirtyCells.insert(cell)
-            strokeToCell.removeValue(forKey: id)
-        }
-        for stroke in strokes where !stroke.isHighlighter && stroke.bounds.intersects(expanded) {
-            let cell = cellForStroke(stroke)
-            dirtyCells.insert(cell)
-            if let oldCell = strokeToCell[stroke.id], oldCell != cell {
-                dirtyCells.insert(oldCell)
+
+        let oldBatches = penBatches
+        var signatureMap: [ObjectIdentifier: PenBatch] = [:]
+        for batch in oldBatches {
+            if let first = batch.strokes.first {
+                signatureMap[ObjectIdentifier(first)] = batch
             }
         }
 
-        for cell in dirtyCells {
-            cellPenStrokes[cell] = nil
-            cellBounds[cell] = nil
-            invalidateChunks(in: cell)
+        penBatches.removeAll(keepingCapacity: true)
+        for stroke in newPenStrokes {
+            appendStrokeToBatches(stroke)
         }
-
-        for stroke in strokes where !stroke.isHighlighter {
-            let cell = cellForStroke(stroke)
-            if dirtyCells.contains(cell) {
-                strokeToCell[stroke.id] = cell
-                cellPenStrokes[cell, default: []].append(stroke)
-                cellBounds[cell] = (cellBounds[cell] ?? .null).union(stroke.bounds)
+        for batch in penBatches {
+            if let first = batch.strokes.first,
+               let prior = signatureMap[ObjectIdentifier(first)],
+               prior.strokes.count == batch.strokes.count,
+               zip(prior.strokes, batch.strokes).allSatisfy({ $0 === $1 }) {
+                batch.buffersByLOD = prior.buffersByLOD
             }
         }
-        _ = deltaHidden
+        indexedPenStrokes = newPenStrokes
     }
 
-    private func invalidateChunks(in cell: SpatialCellKey) {
-        penChunks = penChunks.filter { $0.key.cell != cell }
-    }
-
-    private func cellForStroke(_ stroke: InkStroke) -> SpatialCellKey {
-        SpatialCellKey(
-            x: Int(floor(stroke.bounds.midX / Self.cellSize)),
-            y: Int(floor(stroke.bounds.midY / Self.cellSize))
-        )
+    private func appendStrokeToBatches(_ stroke: InkStroke) {
+        if let last = penBatches.last, last.canAccept(stroke) {
+            last.append(stroke)
+        } else {
+            let batch = PenBatch()
+            batch.append(stroke)
+            penBatches.append(batch)
+        }
     }
 
     private func drawGrid(encoder: MTLRenderCommandEncoder, uniforms: inout CanvasUniforms, frame: CanvasMetalFrame) {
@@ -594,27 +590,21 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         frame: CanvasMetalFrame,
         visible: CGRect
     ) {
-        guard !cellBounds.isEmpty else { return }
+        guard !penBatches.isEmpty else { return }
         let lod = frame.zoom >= 0.42 ? 0 : (frame.zoom >= 0.16 ? 1 : 2)
+        var palette = Self.penPalette(dark: frame.dark)
         encoder.setRenderPipelineState(penPipeline)
         encoder.setDepthStencilState(noStencilState)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&palette, length: MemoryLayout<PenPalette>.stride, index: 0)
 
-        var activeColor: InkColor?
-        for (cell, boundsRect) in cellBounds where boundsRect.intersects(visible) {
-            for color in InkColor.allCases {
-                guard let chunk = chunkBuffer(cell: cell, color: color, lod: lod, hiddenIDs: frame.hiddenStrokeIDs),
-                      chunk.vertexCount >= 3 else {
-                    continue
-                }
-                if activeColor != color {
-                    var vec = Self.srgbColor(color.uiColor(dark: frame.dark))
-                    encoder.setFragmentBytes(&vec, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    activeColor = color
-                }
-                encoder.setVertexBuffer(chunk.buffer, offset: 0, index: 0)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: chunk.vertexCount)
+        for batch in penBatches where batch.bounds.intersects(visible) {
+            guard let chunk = buffer(for: batch, lod: lod, hiddenIDs: frame.hiddenStrokeIDs),
+                  chunk.vertexCount >= 3 else {
+                continue
             }
+            encoder.setVertexBuffer(chunk.buffer, offset: 0, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: chunk.vertexCount)
         }
     }
 
@@ -650,14 +640,16 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         draft: StrokeDraft,
         dark: Bool
     ) {
-        let vertices = draft.currentMetalVertices()
+        let rawVertices = draft.currentMetalVertices()
+        let colorIndex = draft.color.metalIndex
+        let vertices = rawVertices.map { PenMetalVertex(position: $0, colorIndex: colorIndex) }
         guard vertices.count >= 3, let upload = uploadDynamicVertices(vertices) else { return }
+        var palette = Self.penPalette(dark: dark)
         encoder.setRenderPipelineState(penPipeline)
         encoder.setDepthStencilState(noStencilState)
         encoder.setVertexBuffer(upload.buffer, offset: upload.offset, index: 0)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 1)
-        var colorVec = Self.srgbColor(draft.color.uiColor(dark: dark))
-        encoder.setFragmentBytes(&colorVec, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+        encoder.setFragmentBytes(&palette, length: MemoryLayout<PenPalette>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
     }
 
@@ -728,23 +720,21 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
                 stencilTag += 1
             }
 
-            var groupedPenVertices: [InkColor: [SIMD2<Float>]] = [:]
+            var selectedVertices: [PenMetalVertex] = []
             for stroke in frame.session.strokes where !stroke.isHighlighter && frame.selectedStrokeIDs.contains(stroke.id) {
-                groupedPenVertices[stroke.color, default: []].append(contentsOf: stroke.metalVertices(forZoom: effectiveZoom))
+                let colorIndex = stroke.color.metalIndex
+                for pos in stroke.metalVertices(forZoom: effectiveZoom) {
+                    selectedVertices.append(PenMetalVertex(position: pos, colorIndex: colorIndex))
+                }
             }
-            if !groupedPenVertices.isEmpty {
+            if selectedVertices.count >= 3, let upload = uploadDynamicVertices(selectedVertices) {
+                var palette = Self.penPalette(dark: frame.dark)
                 encoder.setRenderPipelineState(penPipeline)
                 encoder.setDepthStencilState(noStencilState)
                 encoder.setVertexBytes(&selUniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 1)
-                for color in InkColor.allCases {
-                    guard let vertices = groupedPenVertices[color],
-                          vertices.count >= 3,
-                          let upload = uploadDynamicVertices(vertices) else { continue }
-                    var colorVec = Self.srgbColor(color.uiColor(dark: frame.dark))
-                    encoder.setVertexBuffer(upload.buffer, offset: upload.offset, index: 0)
-                    encoder.setFragmentBytes(&colorVec, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
-                }
+                encoder.setVertexBuffer(upload.buffer, offset: upload.offset, index: 0)
+                encoder.setFragmentBytes(&palette, length: MemoryLayout<PenPalette>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: selectedVertices.count)
             }
         }
     }
@@ -758,7 +748,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
 
     private func bufferForHighlighter(_ stroke: InkStroke, zoom: CGFloat) -> HighlightBuffer? {
         let lod = stroke.metalLODLevel(forZoom: zoom)
-        let key = HighlighterKey(id: stroke.id, lod: lod)
+        let key = HighlighterKey(instanceID: ObjectIdentifier(stroke), lod: lod)
         if let existing = highlightBuffers[key] {
             return existing.vertexCount >= 3 ? existing : nil
         }
@@ -776,38 +766,39 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         return item
     }
 
-    private func chunkBuffer(cell: SpatialCellKey, color: InkColor, lod: Int, hiddenIDs: Set<UUID>) -> PenChunkBuffer? {
-        let key = PenChunkKey(cell: cell, color: color, lod: lod)
-        if let cached = penChunks[key] {
+    private func buffer(for batch: PenBatch, lod: Int, hiddenIDs: Set<UUID>) -> PenChunkBuffer? {
+        if let cached = batch.buffersByLOD[lod] {
             return cached.vertexCount >= 3 ? cached : nil
         }
-        guard let device, let strokes = cellPenStrokes[cell] else { return nil }
+        guard let device else { return nil }
         let zoomProxy: CGFloat = lod == 0 ? 1.0 : (lod == 1 ? 0.25 : 0.10)
-        var vertices: [SIMD2<Float>] = []
-        for stroke in strokes where stroke.color == color && !hiddenIDs.contains(stroke.id) {
-            vertices.append(contentsOf: stroke.metalVertices(forZoom: zoomProxy))
+        var vertices: [PenMetalVertex] = []
+        for stroke in batch.strokes where !hiddenIDs.contains(stroke.id) {
+            let colorIndex = stroke.color.metalIndex
+            for pos in stroke.metalVertices(forZoom: zoomProxy) {
+                vertices.append(PenMetalVertex(position: pos, colorIndex: colorIndex))
+            }
         }
         guard !vertices.isEmpty else {
-            // Cache an empty placeholder so hidden/absent color combinations don't re-scan strokes each frame.
             if let dummy = device.makeBuffer(length: 16, options: .storageModeShared) {
-                penChunks[key] = PenChunkBuffer(buffer: dummy, vertexCount: 0)
+                batch.buffersByLOD[lod] = PenChunkBuffer(buffer: dummy, vertexCount: 0)
             }
             return nil
         }
-        let byteSize = vertices.count * MemoryLayout<SIMD2<Float>>.stride
+        let byteSize = vertices.count * MemoryLayout<PenMetalVertex>.stride
         guard let buffer = vertices.withUnsafeBytes({ raw in
             device.makeBuffer(bytes: raw.baseAddress!, length: byteSize, options: .storageModeShared)
         }) else {
             return nil
         }
         let chunk = PenChunkBuffer(buffer: buffer, vertexCount: vertices.count)
-        penChunks[key] = chunk
+        batch.buffersByLOD[lod] = chunk
         return chunk
     }
 
-    private func uploadDynamicVertices(_ vertices: [SIMD2<Float>]) -> (buffer: MTLBuffer, offset: Int)? {
+    private func uploadDynamicVertices<T>(_ vertices: [T]) -> (buffer: MTLBuffer, offset: Int)? {
         guard let device, !vertices.isEmpty else { return nil }
-        let needed = vertices.count * MemoryLayout<SIMD2<Float>>.stride
+        let needed = vertices.count * MemoryLayout<T>.stride
         let aligned = (needed + 15) & ~15
 
         if stagingBuffers[stagingRingIndex] == nil {
@@ -856,6 +847,14 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             transformOrigin: SIMD2<Float>(Float(transform.origin.x), Float(transform.origin.y)),
             transformScale: Float(transform.scale),
             transformOffset: SIMD2<Float>(Float(transform.offset.x), Float(transform.offset.y))
+        )
+    }
+
+    private static func penPalette(dark: Bool) -> PenPalette {
+        PenPalette(
+            color0: srgbColor(InkColor.adaptive.uiColor(dark: dark)),
+            color1: srgbColor(InkColor.red.uiColor(dark: dark)),
+            color2: srgbColor(InkColor.blue.uiColor(dark: dark))
         )
     }
 
@@ -925,6 +924,21 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
 
     struct StrokeOut {
         float4 position [[position]];
+    };
+
+    struct PenVertexIn {
+        float2 position;
+        uint colorIndex;
+        uint _pad;
+    };
+
+    struct PenOut {
+        float4 position [[position]];
+        uint colorIndex [[flat]];
+    };
+
+    struct PenPalette {
+        float4 colors[3];
     };
 
     static inline float2 worldToNDC(float2 worldPos, constant CanvasUniforms &u) {
@@ -1032,8 +1046,22 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         return out;
     }
 
-    fragment float4 penFragment(constant float4 &color [[buffer(0)]]) {
-        return color;
+    vertex PenOut penVertex(
+        uint vid [[vertex_id]],
+        const device PenVertexIn *vertices [[buffer(0)]],
+        constant CanvasUniforms &u [[buffer(1)]]
+    ) {
+        PenOut out;
+        out.position = float4(worldToNDC(vertices[vid].position, u), 0.0, 1.0);
+        out.colorIndex = vertices[vid].colorIndex;
+        return out;
+    }
+
+    fragment float4 penFragment(
+        PenOut in [[stage_in]],
+        constant PenPalette &palette [[buffer(0)]]
+    ) {
+        return palette.colors[min(in.colorIndex, 2u)];
     }
 
     fragment float4 highlighterMultiplyFragment(constant float4 &color [[buffer(0)]]) {
