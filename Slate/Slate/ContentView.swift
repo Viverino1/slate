@@ -14,6 +14,7 @@ struct ContentView: View {
     @State private var showPDFImporter = false
     @State private var importProgress: (completed: Int, total: Int)?
     @State private var importErrorMessage: String?
+    @AppStorage(SlateApp.showFPSKey) private var showFPSCounter = false
 
     var body: some View {
         WritingSurface(
@@ -53,6 +54,14 @@ struct ContentView: View {
             ) { viewport in
                 surface.fitViewport = viewport
                 surface.canvas?.fitViewport = viewport
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if showFPSCounter {
+                FPSOverlayBadge()
+                    .padding(.top, 16)
+                    .padding(.leading, 16)
+                    .allowsHitTesting(false)
             }
         }
         .overlay(alignment: .bottom) {
@@ -291,5 +300,76 @@ private struct WritingSurface: UIViewRepresentable {
         view.fitViewport = reference.fitViewport
         view.menuModel = menuModel
         view.refreshDrawing(revision: revision)
+    }
+}
+
+private struct FPSOverlayBadge: View {
+    @State private var monitor = FPSMonitor()
+
+    private var statusColor: Color {
+        if monitor.fps >= 55 { return .green }
+        if monitor.fps >= 40 { return .yellow }
+        return .red
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(statusColor)
+                .frame(width: 7, height: 7)
+            Text(monitor.fps > 0 ? "\(monitor.fps) FPS" : "— FPS")
+                .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .glassEffect(.regular, in: .capsule)
+        .onAppear {
+            monitor.setActive(true)
+        }
+        .onDisappear {
+            monitor.setActive(false)
+        }
+    }
+}
+
+@Observable
+private final class FPSMonitor {
+    private(set) var fps: Int = 0
+    @ObservationIgnored private var displayLink: CADisplayLink?
+    @ObservationIgnored private var lastTimestamp: CFTimeInterval = 0
+    @ObservationIgnored private var windowStart: CFTimeInterval = 0
+    @ObservationIgnored private var frameCount: Int = 0
+
+    func setActive(_ active: Bool) {
+        if active {
+            guard displayLink == nil else { return }
+            lastTimestamp = 0
+            windowStart = 0
+            frameCount = 0
+            let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+            displayLink = link
+            link.add(to: .main, forMode: .common)
+        } else {
+            displayLink?.invalidate()
+            displayLink = nil
+            fps = 0
+        }
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        let now = link.timestamp
+        guard lastTimestamp > 0 else {
+            lastTimestamp = now
+            windowStart = now
+            return
+        }
+        lastTimestamp = now
+        frameCount += 1
+        let elapsed = now - windowStart
+        if elapsed >= 0.25 {
+            fps = Int((Double(frameCount) / elapsed).rounded())
+            windowStart = now
+            frameCount = 0
+        }
     }
 }

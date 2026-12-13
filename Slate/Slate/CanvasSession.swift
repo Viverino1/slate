@@ -1,4 +1,5 @@
 import UIKit
+import simd
 
 enum WritingTool {
     case pencil, highlighter, eraser
@@ -144,7 +145,12 @@ nonisolated struct DrawingSnapshot: Codable, Sendable {
     }
 }
 
-nonisolated private struct ChiselNib {
+nonisolated struct ChiselSupport: Equatable {
+    let maxIdx: Int
+    let minIdx: Int
+}
+
+nonisolated struct ChiselNib {
     // Tilted ~22 deg from vertical so horizontal passes get full width and sharp chisel cuts.
     private static let u = CGPoint(x: sin(22 * CGFloat.pi / 180), y: -cos(22 * CGFloat.pi / 180))
     private static let v = CGPoint(x: cos(22 * CGFloat.pi / 180), y: sin(22 * CGFloat.pi / 180))
@@ -154,7 +160,6 @@ nonisolated private struct ChiselNib {
     init(width: CGFloat) {
         let halfLen = width * 0.52
         let halfThick = max(width * 0.14, 1.8)
-        // Consistent positive winding order (in UIKit coordinates).
         offsets = [
             CGPoint(x: Self.u.x * halfLen - Self.v.x * halfThick, y: Self.u.y * halfLen - Self.v.y * halfThick),
             CGPoint(x: Self.u.x * halfLen + Self.v.x * halfThick, y: Self.u.y * halfLen + Self.v.y * halfThick),
@@ -164,49 +169,92 @@ nonisolated private struct ChiselNib {
     }
 
     func appendCap(at center: CGPoint, to path: CGMutablePath) {
-        appendOriented([
+        appendOriented(capCorners(at: center), to: path)
+    }
+
+    func appendCapTriangles(at center: CGPoint, to vertices: inout [SIMD2<Float>]) {
+        appendQuadTriangles(capCorners(at: center), to: &vertices)
+    }
+
+    func appendQuad(from a: CGPoint, to b: CGPoint, lastSupport: inout ChiselSupport?, to path: CGMutablePath) {
+        guard let corners = segmentCorners(from: a, to: b, lastSupport: &lastSupport, onTurn: {
+            appendCap(at: a, to: path)
+        }) else { return }
+        appendOriented(corners, to: path)
+    }
+
+    func appendQuadTriangles(from a: CGPoint, to b: CGPoint, lastSupport: inout ChiselSupport?, to vertices: inout [SIMD2<Float>]) {
+        guard let corners = segmentCorners(from: a, to: b, lastSupport: &lastSupport, onTurn: {
+            appendCapTriangles(at: a, to: &vertices)
+        }) else { return }
+        appendQuadTriangles(corners, to: &vertices)
+    }
+
+    private func capCorners(at center: CGPoint) -> (CGPoint, CGPoint, CGPoint, CGPoint) {
+        (
             CGPoint(x: center.x + offsets[0].x, y: center.y + offsets[0].y),
             CGPoint(x: center.x + offsets[1].x, y: center.y + offsets[1].y),
             CGPoint(x: center.x + offsets[2].x, y: center.y + offsets[2].y),
             CGPoint(x: center.x + offsets[3].x, y: center.y + offsets[3].y)
-        ], to: path)
+        )
     }
 
-    func appendQuad(from a: CGPoint, to b: CGPoint, to path: CGMutablePath) {
+    private func segmentCorners(
+        from a: CGPoint,
+        to b: CGPoint,
+        lastSupport: inout ChiselSupport?,
+        onTurn: () -> Void
+    ) -> (CGPoint, CGPoint, CGPoint, CGPoint)? {
         let dx = b.x - a.x
         let dy = b.y - a.y
-        guard dx * dx + dy * dy > 0.0001 else { return }
+        guard dx * dx + dy * dy > 0.0001 else { return nil }
         let perpX = -dy
         let perpY = dx
 
         var maxProj = -CGFloat.infinity
         var minProj = CGFloat.infinity
-        var maxOffset = offsets[0]
-        var minOffset = offsets[0]
-        for offset in offsets {
+        var maxIdx = 0
+        var minIdx = 0
+        for index in 0..<4 {
+            let offset = offsets[index]
             let proj = offset.x * perpX + offset.y * perpY
             if proj > maxProj {
                 maxProj = proj
-                maxOffset = offset
+                maxIdx = index
             }
             if proj < minProj {
                 minProj = proj
-                minOffset = offset
+                minIdx = index
             }
         }
 
-        appendOriented([
+        let support = ChiselSupport(maxIdx: maxIdx, minIdx: minIdx)
+        if lastSupport != support {
+            onTurn()
+            lastSupport = support
+        }
+
+        let maxOffset = offsets[maxIdx]
+        let minOffset = offsets[minIdx]
+        return (
             CGPoint(x: a.x + maxOffset.x, y: a.y + maxOffset.y),
             CGPoint(x: b.x + maxOffset.x, y: b.y + maxOffset.y),
             CGPoint(x: b.x + minOffset.x, y: b.y + minOffset.y),
             CGPoint(x: a.x + minOffset.x, y: a.y + minOffset.y)
-        ], to: path)
-        appendCap(at: b, to: path)
+        )
     }
 
-    private func appendOriented(_ pts: [CGPoint], to path: CGMutablePath) {
+    private func appendQuadTriangles(_ corners: (CGPoint, CGPoint, CGPoint, CGPoint), to vertices: inout [SIMD2<Float>]) {
+        let v0 = SIMD2<Float>(Float(corners.0.x), Float(corners.0.y))
+        let v1 = SIMD2<Float>(Float(corners.1.x), Float(corners.1.y))
+        let v2 = SIMD2<Float>(Float(corners.2.x), Float(corners.2.y))
+        let v3 = SIMD2<Float>(Float(corners.3.x), Float(corners.3.y))
+        vertices.append(contentsOf: [v0, v1, v2, v0, v2, v3])
+    }
+
+    private func appendOriented(_ corners: (CGPoint, CGPoint, CGPoint, CGPoint), to path: CGMutablePath) {
         // Guarantee consistent positive signed area so winding fill never cancels self-overlaps.
-        let p0 = pts[0], p1 = pts[1], p2 = pts[2], p3 = pts[3]
+        let p0 = corners.0, p1 = corners.1, p2 = corners.2, p3 = corners.3
         let area = (p0.x * p1.y - p1.x * p0.y)
             + (p1.x * p2.y - p2.x * p1.y)
             + (p2.x * p3.y - p3.x * p2.y)
@@ -227,11 +275,15 @@ nonisolated private struct ChiselNib {
     }
 }
 
-final class StrokeDraft {
+nonisolated final class StrokeDraft {
     private let path = CGMutablePath()
     private let chiselPath: CGMutablePath?
     private let nib: ChiselNib?
     private var spineAnchor: CGPoint
+    private var lastSupport: ChiselSupport?
+    private var liveVertices: [SIMD2<Float>] = []
+    private var liveSpinePoint: CGPoint
+    private var liveDir: CGPoint?
     private(set) var points: [CGPoint]
     let color: InkColor
     let width: CGFloat
@@ -250,37 +302,88 @@ final class StrokeDraft {
         self.highlighterColor = highlighterColor
         points = [point]
         spineAnchor = point
+        liveSpinePoint = point
         path.move(to: point)
         if highlighterColor != nil {
-            let built = CGMutablePath()
-            let builtNib = ChiselNib(width: width)
-            builtNib.appendCap(at: point, to: built)
-            chiselPath = built
-            nib = builtNib
+            chiselPath = CGMutablePath()
+            nib = ChiselNib(width: width)
         } else {
             chiselPath = nil
             nib = nil
         }
     }
 
-    func append(_ point: CGPoint) {
-        guard let last = points.last, point != last else { return }
+    @discardableResult
+    func append(_ point: CGPoint, minDistance: CGFloat = 0) -> CGRect? {
+        guard let last = points.last, point != last else { return nil }
+        if minDistance > 0 {
+            let dx = point.x - last.x
+            let dy = point.y - last.y
+            if dx * dx + dy * dy < minDistance * minDistance {
+                return nil
+            }
+        }
         let midpoint = CGPoint(x: (last.x + point.x) / 2, y: (last.y + point.y) / 2)
         path.addQuadCurve(to: midpoint, control: last)
         if let chiselPath, let nib {
             appendQuadChisel(from: spineAnchor, control: last, to: midpoint, nib: nib, path: chiselPath)
             spineAnchor = midpoint
+        } else {
+            StrokeTessellator.appendQuadraticPenCurve(
+                from: spineAnchor,
+                control: last,
+                to: midpoint,
+                radius: width * 0.5,
+                joinSegments: 6,
+                prevPoint: &liveSpinePoint,
+                prevDir: &liveDir,
+                into: &liveVertices
+            )
+            spineAnchor = midpoint
         }
+        let prev = points.count >= 3 ? points[points.count - 3] : last
         points.append(point)
+        let minX = min(prev.x, last.x, point.x)
+        let maxX = max(prev.x, last.x, point.x)
+        let minY = min(prev.y, last.y, point.y)
+        let maxY = max(prev.y, last.y, point.y)
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    func currentMetalVertices() -> [SIMD2<Float>] {
+        var result = liveVertices
+        let last = points[points.count - 1]
+        if let nib {
+            var support = lastSupport
+            if points.count > 1, spineAnchor != last {
+                nib.appendQuadTriangles(from: spineAnchor, to: last, lastSupport: &support, to: &result)
+            }
+            nib.appendCapTriangles(at: last, to: &result)
+            return result
+        }
+        let radius = width * 0.5
+        if points.count == 1 {
+            StrokeTessellator.appendDisc(at: last, radius: radius, segments: 12, into: &result)
+            return result
+        }
+        var currentEnd = liveSpinePoint
+        var currentDir = liveDir
+        StrokeTessellator.appendDisc(at: points[0], radius: radius, segments: 10, into: &result)
+        StrokeTessellator.appendSegment(from: currentEnd, to: last, radius: radius, joinSegments: 6, prevDir: &currentDir, into: &result)
+        currentEnd = last
+        StrokeTessellator.appendDisc(at: currentEnd, radius: radius, segments: 10, into: &result)
+        return result
     }
 
     func addLivePath(to context: CGContext) {
         if let chiselPath, let nib {
             let live = chiselPath.mutableCopy() ?? CGMutablePath()
+            var support = lastSupport
             let last = points[points.count - 1]
             if points.count > 1, spineAnchor != last {
-                nib.appendQuad(from: spineAnchor, to: last, to: live)
+                nib.appendQuad(from: spineAnchor, to: last, lastSupport: &support, to: live)
             }
+            nib.appendCap(at: last, to: live)
             context.addPath(live)
             return
         }
@@ -293,10 +396,12 @@ final class StrokeDraft {
     func completedPath() -> CGPath {
         if let chiselPath, let nib {
             let result = chiselPath.mutableCopy() ?? CGMutablePath()
+            var support = lastSupport
             let last = points[points.count - 1]
             if points.count > 1, spineAnchor != last {
-                nib.appendQuad(from: spineAnchor, to: last, to: result)
+                nib.appendQuad(from: spineAnchor, to: last, lastSupport: &support, to: result)
             }
+            nib.appendCap(at: last, to: result)
             return result
         }
         let result = path.mutableCopy() ?? CGMutablePath()
@@ -317,7 +422,7 @@ final class StrokeDraft {
         let midChord = CGPoint(x: (p0.x + p2.x) * 0.5, y: (p0.y + p2.y) * 0.5)
         let deviation = hypot(p1.x - midChord.x, p1.y - midChord.y)
         let length = hypot(p2.x - p0.x, p2.y - p0.y)
-        let steps = min(max(1, Int(ceil(max(deviation * 1.5, length / 6)))), 8)
+        let steps = min(max(1, Int(ceil(max(deviation * 0.9, length / 14)))), 5)
         var prev = p0
         for step in 1...steps {
             let t = CGFloat(step) / CGFloat(steps)
@@ -326,13 +431,167 @@ final class StrokeDraft {
                 x: mt * mt * p0.x + 2 * mt * t * p1.x + t * t * p2.x,
                 y: mt * mt * p0.y + 2 * mt * t * p1.y + t * t * p2.y
             )
-            nib.appendQuad(from: prev, to: pt, to: path)
+            var support = lastSupport
+            nib.appendQuad(from: prev, to: pt, lastSupport: &support, to: path)
+            nib.appendQuadTriangles(from: prev, to: pt, lastSupport: &lastSupport, to: &liveVertices)
             prev = pt
         }
     }
 }
 
-final class InkStroke {
+nonisolated enum StrokeTessellator {
+    static func appendDisc(at center: CGPoint, radius: CGFloat, segments: Int, into vertices: inout [SIMD2<Float>]) {
+        guard segments >= 3 else { return }
+        let cx = Float(center.x)
+        let cy = Float(center.y)
+        let r = Float(radius)
+        let c = SIMD2<Float>(cx, cy)
+        let step = (2 * Float.pi) / Float(segments)
+        var prev = SIMD2<Float>(cx + r, cy)
+        for index in 1...segments {
+            let angle = Float(index) * step
+            let next = SIMD2<Float>(cx + cos(angle) * r, cy + sin(angle) * r)
+            vertices.append(contentsOf: [c, prev, next])
+            prev = next
+        }
+    }
+
+    static func appendSegment(
+        from a: CGPoint,
+        to b: CGPoint,
+        radius: CGFloat,
+        joinSegments: Int,
+        prevDir: inout CGPoint?,
+        into vertices: inout [SIMD2<Float>]
+    ) {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let lenSq = dx * dx + dy * dy
+        guard lenSq > 0.0001 else { return }
+        let invLen = 1.0 / sqrt(lenSq)
+        let dir = CGPoint(x: dx * invLen, y: dy * invLen)
+        if let prev = prevDir, prev.x * dir.x + prev.y * dir.y < 0.96 {
+            appendDisc(at: a, radius: radius, segments: joinSegments, into: &vertices)
+        }
+        prevDir = dir
+
+        let nx = Float(-dir.y * radius)
+        let ny = Float(dir.x * radius)
+        let ax = Float(a.x), ay = Float(a.y)
+        let bx = Float(b.x), by = Float(b.y)
+        let p0 = SIMD2<Float>(ax + nx, ay + ny)
+        let p1 = SIMD2<Float>(bx + nx, by + ny)
+        let p2 = SIMD2<Float>(bx - nx, by - ny)
+        let p3 = SIMD2<Float>(ax - nx, ay - ny)
+        vertices.append(contentsOf: [p0, p1, p2, p0, p2, p3])
+    }
+
+    static func appendQuadraticPenCurve(
+        from p0: CGPoint,
+        control p1: CGPoint,
+        to p2: CGPoint,
+        radius: CGFloat,
+        joinSegments: Int,
+        prevPoint: inout CGPoint,
+        prevDir: inout CGPoint?,
+        into vertices: inout [SIMD2<Float>]
+    ) {
+        let midChord = CGPoint(x: (p0.x + p2.x) * 0.5, y: (p0.y + p2.y) * 0.5)
+        let deviation = hypot(p1.x - midChord.x, p1.y - midChord.y)
+        let length = hypot(p2.x - p0.x, p2.y - p0.y)
+        let steps = min(max(1, Int(ceil(max(deviation * 1.4, length / 8)))), 12)
+        for step in 1...steps {
+            let t = CGFloat(step) / CGFloat(steps)
+            let mt = 1 - t
+            let pt = CGPoint(
+                x: mt * mt * p0.x + 2 * mt * t * p1.x + t * t * p2.x,
+                y: mt * mt * p0.y + 2 * mt * t * p1.y + t * t * p2.y
+            )
+            appendSegment(from: prevPoint, to: pt, radius: radius, joinSegments: joinSegments, prevDir: &prevDir, into: &vertices)
+            prevPoint = pt
+        }
+    }
+
+    static func penTriangles(points: [CGPoint], width: CGFloat, smooth: Bool, capSegments: Int) -> [SIMD2<Float>] {
+        guard let first = points.first else { return [] }
+        let radius = width * 0.5
+        var vertices: [SIMD2<Float>] = []
+        if points.count == 1 {
+            appendDisc(at: first, radius: radius, segments: capSegments, into: &vertices)
+            return vertices
+        }
+        vertices.reserveCapacity(points.count * (smooth ? 18 : 8))
+        appendDisc(at: first, radius: radius, segments: capSegments, into: &vertices)
+        var prevPoint = first
+        var prevDir: CGPoint?
+        let joinSegments = max(4, capSegments - 2)
+        if smooth {
+            var anchor = first
+            var previous = first
+            for point in points.dropFirst() {
+                let midpoint = CGPoint(x: (previous.x + point.x) * 0.5, y: (previous.y + point.y) * 0.5)
+                appendQuadraticPenCurve(
+                    from: anchor,
+                    control: previous,
+                    to: midpoint,
+                    radius: radius,
+                    joinSegments: joinSegments,
+                    prevPoint: &prevPoint,
+                    prevDir: &prevDir,
+                    into: &vertices
+                )
+                anchor = midpoint
+                previous = point
+            }
+            appendSegment(from: prevPoint, to: points[points.count - 1], radius: radius, joinSegments: joinSegments, prevDir: &prevDir, into: &vertices)
+        } else {
+            for point in points.dropFirst() {
+                appendSegment(from: prevPoint, to: point, radius: radius, joinSegments: joinSegments, prevDir: &prevDir, into: &vertices)
+                prevPoint = point
+            }
+        }
+        appendDisc(at: points[points.count - 1], radius: radius, segments: capSegments, into: &vertices)
+        return vertices
+    }
+
+    static func chiselTriangles(points: [CGPoint], width: CGFloat) -> [SIMD2<Float>] {
+        guard let first = points.first else { return [] }
+        let nib = ChiselNib(width: width)
+        var vertices: [SIMD2<Float>] = []
+        vertices.reserveCapacity(points.count * 18)
+        var anchor = first
+        var previous = first
+        var lastSupport: ChiselSupport?
+        for point in points.dropFirst() {
+            let midpoint = CGPoint(x: (previous.x + point.x) * 0.5, y: (previous.y + point.y) * 0.5)
+            let midChord = CGPoint(x: (anchor.x + midpoint.x) * 0.5, y: (anchor.y + midpoint.y) * 0.5)
+            let deviation = hypot(previous.x - midChord.x, previous.y - midChord.y)
+            let length = hypot(midpoint.x - anchor.x, midpoint.y - anchor.y)
+            let steps = min(max(1, Int(ceil(max(deviation * 0.9, length / 14)))), 5)
+            var prev = anchor
+            for step in 1...steps {
+                let t = CGFloat(step) / CGFloat(steps)
+                let mt = 1 - t
+                let pt = CGPoint(
+                    x: mt * mt * anchor.x + 2 * mt * t * previous.x + t * t * midpoint.x,
+                    y: mt * mt * anchor.y + 2 * mt * t * previous.y + t * t * midpoint.y
+                )
+                nib.appendQuadTriangles(from: prev, to: pt, lastSupport: &lastSupport, to: &vertices)
+                prev = pt
+            }
+            anchor = midpoint
+            previous = point
+        }
+        let last = points[points.count - 1]
+        if points.count > 1, anchor != last {
+            nib.appendQuadTriangles(from: anchor, to: last, lastSupport: &lastSupport, to: &vertices)
+        }
+        nib.appendCapTriangles(at: last, to: &vertices)
+        return vertices
+    }
+}
+
+nonisolated final class InkStroke: @unchecked Sendable {
     nonisolated static let defaultWidth: CGFloat = 1.8
     static let widthPresets: [CGFloat] = [1.8, 3.2, 9.0]
     nonisolated static let defaultHighlighterWidth: CGFloat = 20
@@ -343,6 +602,10 @@ final class InkStroke {
     let width: CGFloat
     let highlighterColor: HighlighterColor?
     let path: CGPath
+    private let mediumPath: CGPath
+    private let coarsePath: CGPath
+    private let mediumPoints: [CGPoint]?
+    private let coarsePoints: [CGPoint]?
     let bounds: CGRect
     private var eraserTarget: (radius: CGFloat, path: CGPath)?
 
@@ -350,13 +613,164 @@ final class InkStroke {
 
     init(draft: StrokeDraft, id: UUID = UUID()) {
         self.id = id
-        points = draft.points
+        let pts = draft.points
+        points = pts
         color = draft.color
         width = draft.width
         highlighterColor = draft.highlighterColor
-        path = draft.completedPath()
+        let fullPath = draft.completedPath()
+        path = fullPath
+        if let hlColor = draft.highlighterColor {
+            if pts.count > 10 {
+                let simplified = Self.simplifyPoints(pts, tolerance: 2.5)
+                if simplified.count < pts.count {
+                    let coarseDraft = StrokeDraft(at: simplified[0], color: draft.color, width: draft.width, highlighterColor: hlColor)
+                    for point in simplified.dropFirst() {
+                        coarseDraft.append(point)
+                    }
+                    let cp = coarseDraft.completedPath()
+                    mediumPath = fullPath
+                    coarsePath = cp
+                    mediumPoints = nil
+                    coarsePoints = simplified
+                } else {
+                    mediumPath = fullPath
+                    coarsePath = fullPath
+                    mediumPoints = nil
+                    coarsePoints = nil
+                }
+            } else {
+                mediumPath = fullPath
+                coarsePath = fullPath
+                mediumPoints = nil
+                coarsePoints = nil
+            }
+        } else if pts.count > 8 {
+            let medPts = Self.simplifyPoints(pts, tolerance: 0.9)
+            let med = medPts.count < pts.count ? Self.makePenPath(from: medPts, smooth: true) : fullPath
+            mediumPath = med
+            mediumPoints = medPts.count < pts.count ? medPts : nil
+            if pts.count > 16 {
+                let coarsePts = Self.simplifyPoints(medPts, tolerance: 3.0)
+                coarsePath = coarsePts.count < medPts.count ? Self.makePenPath(from: coarsePts, smooth: false) : med
+                coarsePoints = coarsePts.count < medPts.count ? coarsePts : mediumPoints
+            } else {
+                coarsePath = med
+                coarsePoints = mediumPoints
+            }
+        } else {
+            mediumPath = fullPath
+            coarsePath = fullPath
+            mediumPoints = nil
+            coarsePoints = nil
+        }
         let inset: CGFloat = draft.isHighlighter ? -1 : -width / 2
-        bounds = path.boundingBoxOfPath.insetBy(dx: inset, dy: inset)
+        bounds = fullPath.boundingBoxOfPath.insetBy(dx: inset, dy: inset)
+    }
+
+    func metalVertices(forZoom zoom: CGFloat) -> [SIMD2<Float>] {
+        if isHighlighter {
+            let pts = zoom >= 0.35 ? points : (coarsePoints ?? points)
+            return StrokeTessellator.chiselTriangles(points: pts, width: width)
+        }
+        if zoom >= 0.42 {
+            return StrokeTessellator.penTriangles(points: points, width: width, smooth: true, capSegments: 10)
+        }
+        if zoom >= 0.16 {
+            return StrokeTessellator.penTriangles(points: mediumPoints ?? points, width: width, smooth: true, capSegments: 6)
+        }
+        return StrokeTessellator.penTriangles(points: coarsePoints ?? points, width: width, smooth: false, capSegments: 4)
+    }
+
+    func metalLODLevel(forZoom zoom: CGFloat) -> Int {
+        if isHighlighter {
+            return zoom >= 0.35 ? 0 : 2
+        }
+        if zoom >= 0.42 { return 0 }
+        if zoom >= 0.16 { return 1 }
+        return 2
+    }
+
+    func path(forZoom zoom: CGFloat) -> CGPath {
+        if isHighlighter {
+            return zoom >= 0.35 ? path : coarsePath
+        }
+        if zoom >= 0.42 { return path }
+        if zoom >= 0.16 { return mediumPath }
+        return coarsePath
+    }
+
+    private static func makePenPath(from pts: [CGPoint], smooth: Bool) -> CGPath {
+        let result = CGMutablePath()
+        guard let first = pts.first else { return result }
+        result.move(to: first)
+        if smooth {
+            var previous = first
+            for point in pts.dropFirst() {
+                let midpoint = CGPoint(x: (previous.x + point.x) / 2, y: (previous.y + point.y) / 2)
+                result.addQuadCurve(to: midpoint, control: previous)
+                previous = point
+            }
+        } else {
+            for point in pts.dropFirst() {
+                result.addLine(to: point)
+            }
+        }
+        let last = pts[pts.count - 1]
+        let end = pts.count > 1 ? last : CGPoint(x: last.x + 0.01, y: last.y)
+        result.addLine(to: end)
+        return result
+    }
+
+    private static func simplifyPoints(_ pts: [CGPoint], tolerance: CGFloat) -> [CGPoint] {
+        let count = pts.count
+        guard count > 2 else { return pts }
+        let tolSq = tolerance * tolerance
+        var keep = [Bool](repeating: false, count: count)
+        keep[0] = true
+        keep[count - 1] = true
+
+        var stack: [(Int, Int)] = [(0, count - 1)]
+        stack.reserveCapacity(32)
+        while let (start, end) = stack.popLast() {
+            guard end - start > 1 else { continue }
+            let a = pts[start]
+            let b = pts[end]
+            let abx = b.x - a.x
+            let aby = b.y - a.y
+            let lenSq = abx * abx + aby * aby
+
+            var maxDistSq: CGFloat = -1
+            var splitIndex = start
+            for index in (start + 1)..<end {
+                let p = pts[index]
+                let distSq: CGFloat
+                if lenSq == 0 {
+                    let dx = p.x - a.x
+                    let dy = p.y - a.y
+                    distSq = dx * dx + dy * dy
+                } else {
+                    let cross = abx * (a.y - p.y) - (a.x - p.x) * aby
+                    distSq = (cross * cross) / lenSq
+                }
+                if distSq > maxDistSq {
+                    maxDistSq = distSq
+                    splitIndex = index
+                }
+            }
+            if maxDistSq > tolSq {
+                keep[splitIndex] = true
+                stack.append((start, splitIndex))
+                stack.append((splitIndex, end))
+            }
+        }
+
+        var simplified: [CGPoint] = []
+        simplified.reserveCapacity(count / 2)
+        for index in 0..<count where keep[index] {
+            simplified.append(pts[index])
+        }
+        return simplified
     }
 
     convenience init?(
@@ -482,10 +896,36 @@ final class CanvasPDFPage: Identifiable {
 
 @Observable
 final class CanvasSession {
+    enum DirtyRegion: Equatable {
+        case none
+        case rect(CGRect)
+        case all
+    }
+
     private enum Edit {
         case insert(strokes: [InkStroke], pages: [CanvasPDFPage])
         case erase(strokes: [(index: Int, stroke: InkStroke)], pages: [(index: Int, page: CanvasPDFPage)])
         case replace(strokes: [(index: Int, before: InkStroke, after: InkStroke)], pages: [(index: Int, before: CanvasPDFPage, after: CanvasPDFPage)])
+
+        var dirtyBounds: CGRect {
+            var bounds = CGRect.null
+            switch self {
+            case .insert(let insertedStrokes, let insertedPages):
+                for s in insertedStrokes { bounds = bounds.union(s.bounds) }
+                for p in insertedPages { bounds = bounds.union(p.frame) }
+            case .erase(let removedStrokes, let removedPages):
+                for item in removedStrokes { bounds = bounds.union(item.stroke.bounds) }
+                for item in removedPages { bounds = bounds.union(item.page.frame) }
+            case .replace(let changedStrokes, let changedPages):
+                for item in changedStrokes {
+                    bounds = bounds.union(item.before.bounds).union(item.after.bounds)
+                }
+                for item in changedPages {
+                    bounds = bounds.union(item.before.frame).union(item.after.frame)
+                }
+            }
+            return bounds
+        }
     }
 
     private(set) var strokes: [InkStroke]
@@ -493,6 +933,9 @@ final class CanvasSession {
     private(set) var revision = 0
     private var past: [Edit] = []
     private var future: [Edit] = []
+    private var cachedInkBounds: CGRect?
+    private var cachedContentBounds: CGRect?
+    private var changeLog: [(revision: Int, rect: CGRect?)] = []
     @ObservationIgnored var viewport: CanvasViewport
     @ObservationIgnored private var committedViewport: CanvasViewport
     @ObservationIgnored var didEdit: (() -> Void)?
@@ -544,11 +987,46 @@ final class CanvasSession {
     }
 
     var inkBounds: CGRect {
-        strokes.reduce(CGRect.null) { $0.union($1.bounds) }
+        if let cachedInkBounds {
+            return cachedInkBounds
+        }
+        let result = strokes.reduce(CGRect.null) { $0.union($1.bounds) }
+        cachedInkBounds = result
+        return result
     }
 
     var contentBounds: CGRect {
-        pdfPages.reduce(inkBounds) { $0.union($1.frame) }
+        if let cachedContentBounds {
+            return cachedContentBounds
+        }
+        let result = pdfPages.reduce(inkBounds) { $0.union($1.frame) }
+        cachedContentBounds = result
+        return result
+    }
+
+    func dirtyRegion(since previousRevision: Int) -> DirtyRegion {
+        if previousRevision == revision { return .none }
+        guard let earliest = changeLog.first, previousRevision >= earliest.revision - 1 else {
+            return .all
+        }
+        var combined = CGRect.null
+        for entry in changeLog where entry.revision > previousRevision {
+            guard let rect = entry.rect else { return .all }
+            if !rect.isNull {
+                combined = combined.union(rect)
+            }
+        }
+        return combined.isNull ? .none : .rect(combined)
+    }
+
+    private func recordChange(dirtyRect: CGRect?) {
+        cachedInkBounds = nil
+        cachedContentBounds = nil
+        revision += 1
+        changeLog.append((revision, dirtyRect))
+        if changeLog.count > 32 {
+            changeLog.removeFirst(changeLog.count - 32)
+        }
     }
 
     var canUndo: Bool { !past.isEmpty }
@@ -571,7 +1049,7 @@ final class CanvasSession {
         pdfPages = Self.makePDFPages(from: snapshot)
         past.removeAll()
         future.removeAll()
-        revision += 1
+        recordChange(dirtyRect: nil)
     }
 
     @discardableResult
@@ -682,7 +1160,7 @@ final class CanvasSession {
         }
         future.append(edit)
         committedViewport = viewport
-        revision += 1
+        recordChange(dirtyRect: edit.dirtyBounds)
         didEdit?()
     }
 
@@ -716,7 +1194,7 @@ final class CanvasSession {
         }
         past.append(edit)
         committedViewport = viewport
-        revision += 1
+        recordChange(dirtyRect: edit.dirtyBounds)
         didEdit?()
     }
 }

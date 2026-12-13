@@ -1,3 +1,4 @@
+import Metal
 import UIKit
 
 final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
@@ -28,12 +29,14 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         case resize(anchor: CGPoint, initialHandle: CGPoint, grabOffset: CGPoint, initialBounds: CGRect, scale: CGFloat)
     }
 
-    private static let gridSpacing: CGFloat = 28
-    private static let gridDotDiameter: CGFloat = 1.6
     private static let minZoom: CGFloat = 0.05
     private static let maxZoom: CGFloat = 5
     private static let fitDuration: CFTimeInterval = 0.36
     private let session: CanvasSession
+    private var metalView: CanvasMetalView?
+    private let overlayView = CanvasOverlayView()
+    private var spatialGrid = SpatialGrid(strokes: [], pages: [])
+    private var spatialGridRevision = -1
     private var camera = CGPoint.zero
     private var zoom: CGFloat = 1
     private var drawingRevision = 0
@@ -42,8 +45,13 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var draft: StrokeDraft?
     private var erased: Set<UUID> = []
     private var lastEraserPoint: CGPoint?
-    private var selectedIDs: Set<UUID> = []
-    private var selectedPageIDs: Set<UUID> = []
+    private var selectedIDs: Set<UUID> = [] {
+        didSet { cachedSelectionBounds = nil }
+    }
+    private var selectedPageIDs: Set<UUID> = [] {
+        didSet { cachedSelectionBounds = nil }
+    }
+    private var cachedSelectionBounds: CGRect?
     private var selectionAction: SelectionAction?
     private var fitAnimation: FitAnimation?
     private var fitDisplayLink: CADisplayLink?
@@ -51,6 +59,13 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var pinchGesture: UIPinchGestureRecognizer?
     private var pasteLongPressGesture: UILongPressGestureRecognizer?
     private let feedback = UIImpactFeedbackGenerator(style: .light)
+
+    private var isTransformingSelection: Bool {
+        switch selectionAction {
+        case .move, .resize: true
+        case .lasso, .none: false
+        }
+    }
 
     var tool: WritingTool = .pencil {
         didSet {
@@ -79,6 +94,20 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         isMultipleTouchEnabled = true
         contentMode = .redraw
         accessibilityIdentifier = "writingCanvas"
+
+        if let device = MTLCreateSystemDefaultDevice(),
+           let metal = CanvasMetalView(frame: bounds, metalDevice: device) {
+            metal.frameProvider = { [weak self] in
+                self?.makeMetalFrame()
+            }
+            addSubview(metal)
+            metalView = metal
+        }
+        overlayView.canvas = self
+        overlayView.frame = bounds
+        overlayView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        overlayView.isHidden = true
+        addSubview(overlayView)
 
         let directType = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
 
@@ -119,13 +148,17 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         addGestureRecognizer(pasteLongPress)
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: WritingCanvas, _) in
-            view.setNeedsDisplay()
+            view.setCanvasNeedsDisplay()
+            view.invalidateOverlayIfActive()
         }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        metalView?.frame = bounds
+        overlayView.frame = bounds
         updateSelectionMenu()
+        invalidateOverlayIfActive()
     }
 
     @available(*, unavailable)
@@ -136,6 +169,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     func refreshDrawing(revision: Int) {
         guard drawingRevision != revision else { return }
         drawingRevision = revision
+        cachedSelectionBounds = nil
         hidePasteMenu()
         stopFitting()
         cancelEdit()
@@ -168,220 +202,48 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    override func draw(_ rect: CGRect) {
-        guard let context = UIGraphicsGetCurrentContext() else { return }
+    private func ensureGrid() -> SpatialGrid {
+        if session.revision != spatialGridRevision {
+            spatialGrid = SpatialGrid(strokes: session.strokes, pages: session.pdfPages)
+            spatialGridRevision = session.revision
+        }
+        return spatialGrid
+    }
+
+    private func setCanvasNeedsDisplay() {
+        metalView?.setNeedsDisplay()
+    }
+
+    private func makeMetalFrame() -> CanvasMetalFrame {
         let dark = traitCollection.userInterfaceStyle == .dark
-        context.setFillColor(Self.canvasBackgroundColor(dark: dark).cgColor)
-        context.fill(rect)
-
-        let visible = CGRect(
-            origin: worldPoint(at: rect.origin),
-            size: CGSize(width: rect.width / zoom, height: rect.height / zoom)
+        let hiddenStrokes = isTransformingSelection ? erased.union(selectedIDs) : erased
+        let hiddenPages = isTransformingSelection ? selectedPageIDs : []
+        let transform: CanvasSelectionTransform? = switch selectionAction {
+        case .move(_, let translation):
+            CanvasSelectionTransform(origin: .zero, scale: 1, offset: translation)
+        case .resize(let anchor, _, _, _, let scale):
+            CanvasSelectionTransform(origin: anchor, scale: scale, offset: .zero)
+        case .lasso, .none:
+            nil
+        }
+        return CanvasMetalFrame(
+            session: session,
+            grid: ensureGrid(),
+            camera: camera,
+            zoom: zoom,
+            dark: dark,
+            hiddenStrokeIDs: hiddenStrokes,
+            hiddenPageIDs: hiddenPages,
+            selectedStrokeIDs: selectedIDs,
+            selectedPageIDs: selectedPageIDs,
+            selectionTransform: transform,
+            draft: draft
         )
-        context.saveGState()
-        context.scaleBy(x: zoom, y: zoom)
-        context.translateBy(x: -camera.x, y: -camera.y)
-        drawGrid(in: context, visible: visible, dark: dark)
-        drawPDFPages(in: context, visible: visible, dark: dark)
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-        drawStrokes(in: context, visible: visible, dark: dark)
-        if let draft {
-            context.saveGState()
-            if let highlight = draft.highlighterColor {
-                context.setBlendMode(dark ? .screen : .multiply)
-                context.setFillColor(highlight.uiColor(dark: dark).cgColor)
-                draft.addLivePath(to: context)
-                context.fillPath(using: .winding)
-            } else {
-                context.setStrokeColor(draft.color.uiColor(dark: dark).cgColor)
-                context.setLineWidth(draft.width)
-                draft.addLivePath(to: context)
-                context.strokePath()
-            }
-            context.restoreGState()
-        }
-        context.restoreGState()
+    }
 
+    fileprivate func drawActiveOverlay(in context: CGContext, dirtyRect: CGRect) {
+        guard selectionAction != nil || !selectedIDs.isEmpty || !selectedPageIDs.isEmpty else { return }
         drawSelectionOverlay(in: context)
-    }
-
-    private static func canvasBackgroundColor(dark: Bool) -> UIColor {
-        dark ? UIColor(white: 0.10, alpha: 1) : UIColor(red: 0.985, green: 0.980, blue: 0.966, alpha: 1)
-    }
-
-    private func drawPDFPages(in context: CGContext, visible: CGRect, dark: Bool) {
-        guard !session.pdfPages.isEmpty else { return }
-        let pageBackground = Self.canvasBackgroundColor(dark: dark).cgColor
-        let pageInk = InkColor.adaptive.uiColor(dark: dark).cgColor
-        let borderColor = (dark ? UIColor(white: 1, alpha: 0.16) : UIColor(white: 0, alpha: 0.14)).cgColor
-        let borderWidth = max(0.75, 1 / zoom)
-        let isTransforming = switch selectionAction {
-        case .move, .resize: true
-        case .lasso, .none: false
-        }
-
-        for page in session.pdfPages where !(isTransforming && selectedPageIDs.contains(page.id)) {
-            guard page.frame.intersects(visible) else { continue }
-            drawPDFPage(page, in: page.frame, context: context, background: pageBackground, ink: pageInk, border: borderColor, borderWidth: borderWidth)
-        }
-
-        if isTransforming, !selectedPageIDs.isEmpty {
-            for page in session.pdfPages where selectedPageIDs.contains(page.id) {
-                let frame = livePageFrame(for: page)
-                guard frame.intersects(visible) else { continue }
-                drawPDFPage(page, in: frame, context: context, background: pageBackground, ink: pageInk, border: borderColor, borderWidth: borderWidth)
-            }
-        }
-    }
-
-    private func drawPDFPage(
-        _ page: CanvasPDFPage,
-        in frame: CGRect,
-        context: CGContext,
-        background: CGColor,
-        ink: CGColor,
-        border: CGColor,
-        borderWidth: CGFloat
-    ) {
-        context.setFillColor(background)
-        context.fill(frame)
-
-        if let mask = page.inkMask {
-            context.saveGState()
-            context.clip(to: frame)
-            context.translateBy(x: 0, y: frame.minY + frame.maxY)
-            context.scaleBy(x: 1, y: -1)
-            context.setFillColor(ink)
-            context.draw(mask, in: frame)
-            context.restoreGState()
-        }
-
-        context.setStrokeColor(border)
-        context.setLineWidth(borderWidth)
-        context.stroke(frame)
-    }
-
-    private func livePageFrame(for page: CanvasPDFPage) -> CGRect {
-        switch selectionAction {
-        case .move(_, let translation):
-            return page.frame.offsetBy(dx: translation.x, dy: translation.y)
-        case .resize(let anchor, _, _, _, let scale):
-            return page.transformed(scale: scale, anchor: anchor).frame
-        case .lasso, .none:
-            return page.frame
-        }
-    }
-
-    private func drawStrokes(in context: CGContext, visible: CGRect, dark: Bool) {
-        let isTransforming = switch selectionAction {
-        case .move, .resize: true
-        case .lasso, .none: false
-        }
-
-        // Render highlights first so pen ink stays crisp on top.
-        drawStrokeLayer(in: context, dark: dark, highlighterPass: true) { addStroke in
-            for stroke in session.strokes where stroke.isHighlighter && !erased.contains(stroke.id) {
-                if isTransforming && selectedIDs.contains(stroke.id) { continue }
-                guard stroke.bounds.intersects(visible) else { continue }
-                addStroke(stroke)
-            }
-        }
-        drawStrokeLayer(in: context, dark: dark, highlighterPass: false) { addStroke in
-            for stroke in session.strokes where !stroke.isHighlighter && !erased.contains(stroke.id) {
-                if isTransforming && selectedIDs.contains(stroke.id) { continue }
-                guard stroke.bounds.intersects(visible) else { continue }
-                addStroke(stroke)
-            }
-        }
-
-        switch selectionAction {
-        case .move(_, let translation):
-            context.saveGState()
-            context.translateBy(x: translation.x, y: translation.y)
-            let shiftedVisible = visible.offsetBy(dx: -translation.x, dy: -translation.y)
-            drawStrokeLayer(in: context, dark: dark, highlighterPass: true) { addStroke in
-                for stroke in session.strokes where stroke.isHighlighter && selectedIDs.contains(stroke.id) && stroke.bounds.intersects(shiftedVisible) {
-                    addStroke(stroke)
-                }
-            }
-            drawStrokeLayer(in: context, dark: dark, highlighterPass: false) { addStroke in
-                for stroke in session.strokes where !stroke.isHighlighter && selectedIDs.contains(stroke.id) && stroke.bounds.intersects(shiftedVisible) {
-                    addStroke(stroke)
-                }
-            }
-            context.restoreGState()
-        case .resize(let anchor, _, _, _, let scale):
-            context.saveGState()
-            context.translateBy(x: anchor.x, y: anchor.y)
-            context.scaleBy(x: scale, y: scale)
-            context.translateBy(x: -anchor.x, y: -anchor.y)
-            drawStrokeLayer(in: context, dark: dark, highlighterPass: true) { addStroke in
-                for stroke in session.strokes where stroke.isHighlighter && selectedIDs.contains(stroke.id) {
-                    addStroke(stroke)
-                }
-            }
-            drawStrokeLayer(in: context, dark: dark, highlighterPass: false) { addStroke in
-                for stroke in session.strokes where !stroke.isHighlighter && selectedIDs.contains(stroke.id) {
-                    addStroke(stroke)
-                }
-            }
-            context.restoreGState()
-        case .lasso, .none:
-            break
-        }
-    }
-
-    private struct BatchStyle: Equatable {
-        let color: InkColor
-        let highlighterColor: HighlighterColor?
-        let width: CGFloat
-    }
-
-    private func drawStrokeLayer(
-        in context: CGContext,
-        dark: Bool,
-        highlighterPass: Bool,
-        body: (_ addStroke: (InkStroke) -> Void) -> Void
-    ) {
-        context.saveGState()
-        if highlighterPass {
-            context.setBlendMode(dark ? .screen : .multiply)
-            var activeColor: HighlighterColor?
-            body { stroke in
-                guard let highlight = stroke.highlighterColor else { return }
-                if activeColor != highlight {
-                    context.setFillColor(highlight.uiColor(dark: dark).cgColor)
-                    activeColor = highlight
-                }
-                context.beginPath()
-                context.addPath(stroke.path)
-                context.fillPath(using: .winding)
-            }
-            context.restoreGState()
-            return
-        }
-
-        var activeStyle: BatchStyle?
-        var hasPendingPath = false
-        body { stroke in
-            let style = BatchStyle(color: stroke.color, highlighterColor: nil, width: stroke.width)
-            if activeStyle != style {
-                if hasPendingPath {
-                    context.strokePath()
-                    hasPendingPath = false
-                }
-                context.setStrokeColor(style.color.uiColor(dark: dark).cgColor)
-                context.setLineWidth(style.width)
-                activeStyle = style
-            }
-            context.addPath(stroke.path)
-            hasPendingPath = true
-        }
-        if hasPendingPath {
-            context.strokePath()
-        }
-        context.restoreGState()
     }
 
     private func drawSelectionOverlay(in context: CGContext) {
@@ -473,17 +335,27 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         for sample in event?.coalescedTouches(for: touch) ?? [touch] {
             updateEdit(sample)
         }
+        if let draft {
+            _ = draft.append(worldPoint(for: touch), minDistance: 0)
+        }
         let ink = draft.map { InkStroke(draft: $0) }
         let removed = erased
         let completedSelection = selectionAction
+        let wasTransforming = isTransformingSelection
         cancelEdit()
         session.updateViewport(CanvasViewport(origin: camera, zoom: zoom))
         if let ink {
             session.draw(ink)
+            setCanvasNeedsDisplay()
         } else if !removed.isEmpty {
             session.erase(removed)
+            setCanvasNeedsDisplay()
         } else if let completedSelection {
             finishSelection(completedSelection)
+            if wasTransforming {
+                cachedSelectionBounds = nil
+                setCanvasNeedsDisplay()
+            }
         } else {
             session.commitViewport()
         }
@@ -526,7 +398,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             camera.y -= movement.y / zoom
             session.updateViewport(CanvasViewport(origin: camera, zoom: zoom))
             updateSelectionMenu()
-            setNeedsDisplay()
+            setCanvasNeedsDisplay()
+            invalidateOverlayIfActive()
         case .ended, .cancelled:
             session.commitViewport()
         default:
@@ -685,7 +558,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         zoom = viewport.zoom
         session.updateViewport(viewport)
         updateSelectionMenu()
-        setNeedsDisplay()
+        setCanvasNeedsDisplay()
+        invalidateOverlayIfActive()
     }
 
     private func stopFitting() {
@@ -694,50 +568,78 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         fitAnimation = nil
     }
 
+    private func invalidateOverlayIfActive() {
+        let hasOverlay = selectionAction != nil || !selectedIDs.isEmpty || !selectedPageIDs.isEmpty
+        overlayView.isHidden = !hasOverlay
+        if hasOverlay {
+            overlayView.setNeedsDisplay()
+        }
+    }
+
     private func beginEdit(_ touch: UITouch) {
         stopFitting()
         activeTouch = touch
         let point = worldPoint(for: touch)
         if touch.type == .direct {
             beginSelection(at: point, screen: touch.preciseLocation(in: self))
+            if isTransformingSelection {
+                setCanvasNeedsDisplay()
+            }
+            invalidateOverlayIfActive()
         } else {
+            let hadSelection = !selectedIDs.isEmpty || !selectedPageIDs.isEmpty
             selectedIDs.removeAll()
             selectedPageIDs.removeAll()
+            if hadSelection {
+                invalidateOverlayIfActive()
+            }
             switch tool {
             case .pencil:
                 draft = StrokeDraft(at: point, color: inkColor, width: inkWidth)
+                setCanvasNeedsDisplay()
             case .highlighter:
                 draft = StrokeDraft(at: point, color: inkColor, width: highlighterWidth, highlighterColor: highlighterColor)
+                setCanvasNeedsDisplay()
             case .eraser:
                 erase(from: point, to: point)
             }
         }
         updateSelectionMenu()
-        setNeedsDisplay()
     }
 
     private func updateEdit(_ touch: UITouch) {
         let point = worldPoint(for: touch)
         if let draft {
-            draft.append(point)
+            let isFinal = touch.phase == .ended || touch.phase == .cancelled
+            let minDistance: CGFloat = isFinal ? 0 : 1.75 / max(zoom, 0.25)
+            if draft.append(point, minDistance: minDistance) != nil {
+                setCanvasNeedsDisplay()
+            }
         } else if let previous = lastEraserPoint {
             erase(from: previous, to: point)
         } else if selectionAction != nil {
             updateSelection(at: point, screen: touch.preciseLocation(in: self))
+            if isTransformingSelection {
+                setCanvasNeedsDisplay()
+            }
+            invalidateOverlayIfActive()
         }
-        setNeedsDisplay()
     }
 
     private func cancelEdit() {
         fingerTouches = fingerTouches.filter { $0.phase != .ended && $0.phase != .cancelled }
         guard activeTouch != nil else { return }
+        let needsCanvasRedraw = draft != nil || !erased.isEmpty || isTransformingSelection
         activeTouch = nil
         draft = nil
         erased.removeAll()
         lastEraserPoint = nil
         selectionAction = nil
         updateSelectionMenu()
-        setNeedsDisplay()
+        if needsCanvasRedraw {
+            setCanvasNeedsDisplay()
+        }
+        invalidateOverlayIfActive()
     }
 
     private func beginSelection(at point: CGPoint, screen: CGPoint) {
@@ -813,7 +715,9 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                 }
                 lassoPath.closeSubpath()
                 let lassoBounds = lassoPath.boundingBoxOfPath
-                selectedIDs = Set(session.strokes.compactMap { stroke in
+                let grid = ensureGrid()
+                selectedIDs = Set(grid.strokeIndices(in: lassoBounds).compactMap { index in
+                    let stroke = session.strokes[index]
                     guard stroke.bounds.intersects(lassoBounds) else { return nil }
                     let center = CGPoint(x: stroke.bounds.midX, y: stroke.bounds.midY)
                     if lassoPath.contains(center) {
@@ -822,7 +726,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                     let insideCount = stroke.points.reduce(0) { $0 + (lassoPath.contains($1) ? 1 : 0) }
                     return insideCount >= max(1, (stroke.points.count + 2) / 3) ? stroke.id : nil
                 })
-                selectedPageIDs = Set(session.pdfPages.compactMap { page in
+                selectedPageIDs = Set(grid.pageIndices(in: lassoBounds).compactMap { index in
+                    let page = session.pdfPages[index]
                     let pageBox = page.frame
                     guard pageBox.intersects(lassoBounds) else { return nil }
                     let containsCorner = corners(of: pageBox).contains { lassoPath.contains($0) }
@@ -839,7 +744,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             }
             session.commitViewport()
             updateSelectionMenu()
-            setNeedsDisplay()
+            invalidateOverlayIfActive()
         case .move(_, let translation):
             if hypot(translation.x * zoom, translation.y * zoom) >= 1.5 {
                 session.transform(strokeIDs: selectedIDs, pageIDs: selectedPageIDs, translation: translation)
@@ -875,7 +780,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         session.recolor(selectedIDs, to: color)
         drawingRevision = session.revision
         updateSelectionMenu()
-        setNeedsDisplay()
+        setCanvasNeedsDisplay()
+        invalidateOverlayIfActive()
     }
 
     func copySelection() {
@@ -887,7 +793,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         selectedPageIDs.removeAll()
         selectionAction = nil
         updateSelectionMenu()
-        setNeedsDisplay()
+        invalidateOverlayIfActive()
         feedback.impactOccurred()
     }
 
@@ -900,7 +806,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         selectedPageIDs = Set(duplicated.pages.map(\.id))
         selectionAction = nil
         updateSelectionMenu()
-        setNeedsDisplay()
+        setCanvasNeedsDisplay()
+        invalidateOverlayIfActive()
     }
 
     func pasteSelection() {
@@ -914,7 +821,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         selectedPageIDs = Set(pasted.pages.map(\.id))
         selectionAction = nil
         updateSelectionMenu()
-        setNeedsDisplay()
+        setCanvasNeedsDisplay()
+        invalidateOverlayIfActive()
     }
 
     func deleteSelection() {
@@ -927,7 +835,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         session.erase(strokeIDs: strokeIDs, pageIDs: pageIDs)
         drawingRevision = session.revision
         updateSelectionMenu()
-        setNeedsDisplay()
+        setCanvasNeedsDisplay()
+        invalidateOverlayIfActive()
     }
 
     private func updateSelectionMenu() {
@@ -951,12 +860,16 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     private func baseSelectionWorldBounds() -> CGRect? {
         guard !selectedIDs.isEmpty || !selectedPageIDs.isEmpty else { return nil }
+        if let cachedSelectionBounds {
+            return cachedSelectionBounds.isNull ? nil : cachedSelectionBounds
+        }
         var box = session.strokes.reduce(CGRect.null) { partial, stroke in
             selectedIDs.contains(stroke.id) ? partial.union(stroke.bounds) : partial
         }
         box = session.pdfPages.reduce(box) { partial, page in
             selectedPageIDs.contains(page.id) ? partial.union(page.frame) : partial
         }
+        cachedSelectionBounds = box
         return box.isNull ? nil : box
     }
 
@@ -1004,10 +917,23 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private func erase(from start: CGPoint, to end: CGPoint) {
         lastEraserPoint = end
         let radius = 11 / zoom
-        for stroke in session.strokes where !erased.contains(stroke.id) {
+        let sweepBounds = CGRect(
+            x: min(start.x, end.x) - radius,
+            y: min(start.y, end.y) - radius,
+            width: abs(end.x - start.x) + radius * 2,
+            height: abs(end.y - start.y) + radius * 2
+        )
+        var hitAny = false
+        for index in ensureGrid().strokeIndices(in: sweepBounds) {
+            let stroke = session.strokes[index]
+            guard !erased.contains(stroke.id) else { continue }
             if stroke.intersectsEraser(from: start, to: end, radius: radius) {
                 erased.insert(stroke.id)
+                hitAny = true
             }
+        }
+        if hitAny {
+            setCanvasNeedsDisplay()
         }
     }
 
@@ -1018,50 +944,26 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private func worldPoint(at point: CGPoint) -> CGPoint {
         CGPoint(x: point.x / zoom + camera.x, y: point.y / zoom + camera.y)
     }
+}
 
-    private func drawGrid(in context: CGContext, visible: CGRect, dark: Bool) {
-        let spacing = Self.gridSpacing
-        let screenSpacing = spacing * zoom
-        let fadeStart: CGFloat = 7
-        let fadeEnd: CGFloat = 3.5
-        guard screenSpacing > fadeEnd else { return }
+private final class CanvasOverlayView: UIView {
+    weak var canvas: WritingCanvas?
 
-        let alpha = min(1, max(0, (screenSpacing - fadeEnd) / (fadeStart - fadeEnd)))
-        let dotColor = dark ? UIColor(white: 0.23, alpha: alpha) : UIColor(red: 0.84, green: 0.83, blue: 0.80, alpha: alpha)
-        let halfSpacing = spacing / 2
-        let diameter = Self.gridDotDiameter
-        let radius = diameter / 2
-        let firstCol = Int(floor((visible.minX - radius - halfSpacing) / spacing))
-        let lastCol = Int(ceil((visible.maxX + radius - halfSpacing) / spacing))
-        let firstRow = Int(floor((visible.minY - radius - halfSpacing) / spacing))
-        let lastRow = Int(ceil((visible.maxY + radius - halfSpacing) / spacing))
-        guard firstCol <= lastCol, firstRow <= lastRow else { return }
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+    }
 
-        let useEllipses = screenSpacing >= 12
-        var rects: [CGRect] = []
-        if !useEllipses {
-            rects.reserveCapacity((lastRow - firstRow + 1) * (lastCol - firstCol + 1))
-        }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("Use init(frame:)")
+    }
 
-        for row in firstRow...lastRow {
-            let y = CGFloat(row) * spacing + halfSpacing - radius
-            for col in firstCol...lastCol {
-                let dotRect = CGRect(x: CGFloat(col) * spacing + halfSpacing - radius, y: y, width: diameter, height: diameter)
-                if useEllipses {
-                    context.addEllipse(in: dotRect)
-                } else {
-                    rects.append(dotRect)
-                }
-            }
-        }
-
-        context.saveGState()
-        context.setFillColor(dotColor.cgColor)
-        if useEllipses {
-            context.fillPath()
-        } else {
-            context.fill(rects)
-        }
-        context.restoreGState()
+    override func draw(_ rect: CGRect) {
+        guard let canvas, let context = UIGraphicsGetCurrentContext() else { return }
+        canvas.drawActiveOverlay(in: context, dirtyRect: rect)
     }
 }

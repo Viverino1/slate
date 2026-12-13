@@ -3,7 +3,47 @@ import UIKit
 
 @main
 final class SlateApp: UIResponder, UIApplicationDelegate {
+    static let showFPSKey = "Show FPS Counter"
     private var recoveredScenes: [String: SlateScene] = [:]
+
+    override func buildMenu(with builder: UIMenuBuilder) {
+        super.buildMenu(with: builder)
+        guard builder.system == .main else { return }
+
+        let fpsCommand = UICommand(
+            title: "Show FPS Counter",
+            image: UIImage(systemName: "speedometer"),
+            action: #selector(toggleFPSCounter(_:))
+        )
+        let fpsSection = UIMenu(title: "", options: .displayInline, children: [fpsCommand])
+        if builder.menu(for: .view) != nil {
+            builder.insertChild(fpsSection, atEndOfMenu: .view)
+        } else {
+            let viewMenu = UIMenu(title: "View", identifier: .view, children: [fpsSection])
+            builder.insertSibling(viewMenu, afterMenu: .edit)
+        }
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(toggleFPSCounter(_:)) {
+            return true
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func validate(_ command: UICommand) {
+        if command.action == #selector(toggleFPSCounter(_:)) {
+            command.state = UserDefaults.standard.bool(forKey: Self.showFPSKey) ? .on : .off
+        }
+        super.validate(command)
+    }
+
+    @objc private func toggleFPSCounter(_ sender: Any?) {
+        let next = !UserDefaults.standard.bool(forKey: Self.showFPSKey)
+        UserDefaults.standard.set(next, forKey: Self.showFPSKey)
+        UIMenuSystem.main.setNeedsRebuild()
+        UIMenuSystem.main.setNeedsRevalidate()
+    }
 
     func application(
         _ application: UIApplication,
