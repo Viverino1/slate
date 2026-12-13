@@ -25,7 +25,9 @@ final class HandwritingClipboard {
         box = pages.reduce(box) { $0.union($1.frame) }
         guard !box.isNull else { return }
 
-        let encodedStrokes = strokes.map { EncodedStroke(points: $0.points, color: $0.color, width: $0.width) }
+        let encodedStrokes = strokes.map {
+            EncodedStroke(points: $0.points, color: $0.color, width: $0.width, highlighterColor: $0.highlighterColor)
+        }
         copiedContent = CopiedContent(
             strokes: encodedStrokes,
             pages: pages,
@@ -33,11 +35,17 @@ final class HandwritingClipboard {
         )
 
         recognitionGeneration += 1
-        guard !encodedStrokes.isEmpty else { return }
+        let penStrokes = encodedStrokes.filter { $0.highlighterColor == nil }
+        guard !penStrokes.isEmpty else {
+            if !encodedStrokes.isEmpty {
+                UIPasteboard.general.items = []
+            }
+            return
+        }
         let generation = recognitionGeneration
-        let strokeBounds = strokes.reduce(CGRect.null) { $0.union($1.bounds) }
+        let strokeBounds = strokes.filter { !$0.isHighlighter }.reduce(CGRect.null) { $0.union($1.bounds) }
         Task.detached(priority: .userInitiated) {
-            let recognized = await Self.recognizeText(from: encodedStrokes, bounds: strokeBounds)
+            let recognized = await Self.recognizeText(from: penStrokes, bounds: strokeBounds)
             await MainActor.run {
                 guard self.recognitionGeneration == generation else { return }
                 if !recognized.isEmpty {
@@ -54,7 +62,12 @@ final class HandwritingClipboard {
         let offset = CGPoint(x: targetCenter.x - copiedContent.center.x, y: targetCenter.y - copiedContent.center.y)
         let strokes = copiedContent.strokes.compactMap { encoded in
             let shifted = encoded.points.map { CGPoint(x: $0.x + offset.x, y: $0.y + offset.y) }
-            return InkStroke(points: shifted, color: encoded.color, width: encoded.width)
+            return InkStroke(
+                points: shifted,
+                color: encoded.color,
+                width: encoded.width,
+                highlighterColor: encoded.highlighterColor
+            )
         }
         let pages = Self.clonePages(copiedContent.pages, offset: offset)
         return (strokes, pages)

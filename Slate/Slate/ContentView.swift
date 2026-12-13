@@ -7,6 +7,8 @@ struct ContentView: View {
     @State private var tool: WritingTool = .pencil
     @State private var inkColor: InkColor = .adaptive
     @State private var inkWidth: CGFloat = InkStroke.defaultWidth
+    @State private var highlighterColor: HighlighterColor = .green
+    @State private var highlighterWidth: CGFloat = InkStroke.defaultHighlighterWidth
     @State private var surface = CanvasReference()
     @State private var menuModel = CanvasMenuModel()
     @State private var showPDFImporter = false
@@ -19,6 +21,8 @@ struct ContentView: View {
             tool: tool,
             inkColor: inkColor,
             inkWidth: inkWidth,
+            highlighterColor: highlighterColor,
+            highlighterWidth: highlighterWidth,
             revision: session.revision,
             openFiles: openFiles,
             reference: surface,
@@ -43,6 +47,8 @@ struct ContentView: View {
                 tool: $tool,
                 inkColor: $inkColor,
                 inkWidth: $inkWidth,
+                highlighterColor: $highlighterColor,
+                highlighterWidth: $highlighterWidth,
                 session: session
             ) { viewport in
                 surface.fitViewport = viewport
@@ -132,13 +138,13 @@ private struct CanvasOverlaysView: View {
                 anchorRect: menuModel.selectionBox,
                 originPoint: nil,
                 preferAbove: false,
-                initialSize: CGSize(width: menuModel.hasSelectedStrokes ? 244 : 132, height: 46),
+                initialSize: CGSize(width: menuModel.hasSelectedInkStrokes ? 244 : 132, height: 46),
                 container: bounds,
                 safeArea: safe
             ) {
                 LassoSelectionMenu(
                     selectedColor: menuModel.selectionColor,
-                    showColorOptions: menuModel.hasSelectedStrokes,
+                    showColorOptions: menuModel.hasSelectedInkStrokes,
                     onSelectColor: { reference.canvas?.recolorSelection($0) },
                     onCopy: { reference.canvas?.copySelection() },
                     onDuplicate: { reference.canvas?.duplicateSelection() },
@@ -259,6 +265,8 @@ private struct WritingSurface: UIViewRepresentable {
     let tool: WritingTool
     let inkColor: InkColor
     let inkWidth: CGFloat
+    let highlighterColor: HighlighterColor
+    let highlighterWidth: CGFloat
     let revision: Int
     let openFiles: () -> Void
     let reference: CanvasReference
@@ -277,6 +285,8 @@ private struct WritingSurface: UIViewRepresentable {
         view.tool = tool
         view.inkColor = inkColor
         view.inkWidth = inkWidth
+        view.highlighterColor = highlighterColor
+        view.highlighterWidth = highlighterWidth
         view.onOpenFiles = openFiles
         view.fitViewport = reference.fitViewport
         view.menuModel = menuModel

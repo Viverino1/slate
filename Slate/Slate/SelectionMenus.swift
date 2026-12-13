@@ -4,8 +4,53 @@ import SwiftUI
 final class CanvasMenuModel {
     var selectionBox: CGRect?
     var selectionColor: InkColor?
-    var hasSelectedStrokes = false
+    var hasSelectedInkStrokes = false
     var pastePoint: CGPoint?
+}
+
+struct SwatchCirclesRow<Choice: Hashable>: View {
+    let choices: [Choice]
+    let selected: Choice?
+    let circleSize: CGFloat
+    let ringSize: CGFloat
+    let hitSize: CGFloat
+    let spacing: CGFloat
+    let colorForChoice: (Choice, Bool) -> UIColor
+    let labelForChoice: (Choice, Bool) -> String
+    let onSelect: (Choice) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        HStack(spacing: spacing) {
+            ForEach(choices, id: \.self) { choice in
+                let isSelected = selected == choice
+                Button {
+                    onSelect(choice)
+                } label: {
+                    ZStack {
+                        if isSelected {
+                            Circle()
+                                .strokeBorder(Color.primary.opacity(0.75), lineWidth: 2)
+                                .frame(width: ringSize, height: ringSize)
+                        }
+                        Circle()
+                            .fill(Color(uiColor: colorForChoice(choice, isDark)))
+                            .overlay {
+                                Circle().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                            }
+                            .frame(width: circleSize, height: circleSize)
+                    }
+                    .frame(width: hitSize, height: hitSize)
+                    .contentShape(.circle)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(labelForChoice(choice, isDark))
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+    }
 }
 
 struct InkColorCircles: View {
@@ -16,34 +61,43 @@ struct InkColorCircles: View {
     let spacing: CGFloat
     let onSelect: (InkColor) -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
+    var body: some View {
+        SwatchCirclesRow(
+            choices: InkColor.allCases,
+            selected: selectedColor,
+            circleSize: circleSize,
+            ringSize: ringSize,
+            hitSize: hitSize,
+            spacing: spacing,
+            colorForChoice: { $0.uiColor(dark: $1) },
+            labelForChoice: { choice, isDark in
+                choice == .adaptive ? (isDark ? "White" : "Black") : choice.title
+            },
+            onSelect: onSelect
+        )
+    }
+}
+
+struct HighlighterColorCircles: View {
+    let selectedColor: HighlighterColor?
+    let circleSize: CGFloat
+    let ringSize: CGFloat
+    let hitSize: CGFloat
+    let spacing: CGFloat
+    let onSelect: (HighlighterColor) -> Void
 
     var body: some View {
-        let isDark = colorScheme == .dark
-        HStack(spacing: spacing) {
-            ForEach(InkColor.allCases, id: \.self) { choice in
-                let selected = selectedColor == choice
-                Button {
-                    onSelect(choice)
-                } label: {
-                    ZStack {
-                        if selected {
-                            Circle()
-                                .strokeBorder(Color.primary.opacity(0.75), lineWidth: 2)
-                                .frame(width: ringSize, height: ringSize)
-                        }
-                        Circle()
-                            .fill(Color(uiColor: choice.uiColor(dark: isDark)))
-                            .frame(width: circleSize, height: circleSize)
-                    }
-                    .frame(width: hitSize, height: hitSize)
-                    .contentShape(.circle)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(choice == .adaptive ? (isDark ? "White" : "Black") : choice.title)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-        }
+        SwatchCirclesRow(
+            choices: HighlighterColor.allCases,
+            selected: selectedColor,
+            circleSize: circleSize,
+            ringSize: ringSize,
+            hitSize: hitSize,
+            spacing: spacing,
+            colorForChoice: { $0.swatchColor(dark: $1) },
+            labelForChoice: { choice, _ in choice.title },
+            onSelect: onSelect
+        )
     }
 }
 

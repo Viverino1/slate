@@ -63,7 +63,7 @@ private enum DockPosition: String, CaseIterable {
 }
 
 struct ToolDock: View {
-    fileprivate static let longSide: CGFloat = 252
+    fileprivate static let longSide: CGFloat = 298
     fileprivate static let shortSide: CGFloat = 60
     fileprivate static let edgeInset: CGFloat = 20
     private static let snap = Animation.easeOut(duration: 0.22)
@@ -71,6 +71,8 @@ struct ToolDock: View {
     @Binding var tool: WritingTool
     @Binding var inkColor: InkColor
     @Binding var inkWidth: CGFloat
+    @Binding var highlighterColor: HighlighterColor
+    @Binding var highlighterWidth: CGFloat
     let session: CanvasSession
     let onViewportChange: (CGRect) -> Void
 
@@ -78,6 +80,7 @@ struct ToolDock: View {
     @Namespace private var dragSpace
     @AppStorage("Toolbar Dock Position") private var dock: DockPosition = .top
     @State private var showPencilOptions = false
+    @State private var showHighlighterOptions = false
     @GestureState(resetTransaction: Transaction(animation: Self.snap)) private var translation: CGSize = .zero
 
     var body: some View {
@@ -103,6 +106,7 @@ struct ToolDock: View {
                     .padding(dock.isVertical ? .vertical : .horizontal, 2)
                     .accessibilityHidden(true)
                 pencilButton
+                highlighterButton
                 toolButton(.eraser, icon: "eraser", title: "Eraser")
             }
             .frame(width: toolbarSize.width, height: toolbarSize.height)
@@ -124,6 +128,9 @@ struct ToolDock: View {
         .onChange(of: tool) { _, newTool in
             if newTool != .pencil {
                 showPencilOptions = false
+            }
+            if newTool != .highlighter {
+                showHighlighterOptions = false
             }
         }
     }
@@ -173,14 +180,59 @@ struct ToolDock: View {
     }
 
     private var pencilButton: some View {
-        let isSelected = tool == .pencil
         let isDark = colorScheme == .dark
-        let inkSwatch = Color(uiColor: inkColor.uiColor(dark: isDark))
+        return pressableToolButton(
+            target: .pencil,
+            title: "Pencil",
+            valueDescription: inkColor.title,
+            swatch: Color(uiColor: inkColor.uiColor(dark: isDark)),
+            showSwatch: tool != .pencil || inkColor != .adaptive,
+            isShowingOptions: $showPencilOptions,
+            iconView: {
+                Image(systemName: "pencil")
+                    .font(.system(size: 19, weight: .medium))
+            },
+            popover: {
+                pencilOptionsPopover
+            }
+        )
+    }
+
+    private var highlighterButton: some View {
+        let isDark = colorScheme == .dark
+        let swatch = Color(uiColor: highlighterColor.swatchColor(dark: isDark))
+        return pressableToolButton(
+            target: .highlighter,
+            title: "Highlighter",
+            valueDescription: highlighterColor.title,
+            swatch: swatch,
+            showSwatch: true,
+            isShowingOptions: $showHighlighterOptions,
+            iconView: {
+                HighlighterMarkerIcon(tipColor: swatch)
+            },
+            popover: {
+                highlighterOptionsPopover
+            }
+        )
+    }
+
+    private func pressableToolButton<IconContent: View, PopoverContent: View>(
+        target: WritingTool,
+        title: String,
+        valueDescription: String,
+        swatch: Color,
+        showSwatch: Bool,
+        isShowingOptions: Binding<Bool>,
+        @ViewBuilder iconView: () -> IconContent,
+        @ViewBuilder popover: @escaping () -> PopoverContent
+    ) -> some View {
+        let isSelected = tool == target
+        let isDark = colorScheme == .dark
         let iconColor: Color = isSelected ? Color(white: 0.12) : .primary
 
         return ZStack {
-            Image(systemName: "pencil")
-                .font(.system(size: 19, weight: .medium))
+            iconView()
                 .foregroundStyle(iconColor)
                 .frame(width: 38, height: 38)
                 .background {
@@ -189,9 +241,9 @@ struct ToolDock: View {
                     }
                 }
                 .overlay(alignment: .bottomTrailing) {
-                    if !isSelected || inkColor != .adaptive {
+                    if showSwatch {
                         Circle()
-                            .fill(inkSwatch)
+                            .fill(swatch)
                             .overlay(Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.75))
                             .frame(width: 8, height: 8)
                             .padding(5)
@@ -200,37 +252,37 @@ struct ToolDock: View {
 
             PencilTriggerView(
                 onTap: {
-                    if tool == .pencil {
-                        showPencilOptions.toggle()
+                    if tool == target {
+                        isShowingOptions.wrappedValue.toggle()
                     } else {
-                        tool = .pencil
+                        tool = target
                     }
                 },
                 onForceOrLongPress: {
-                    tool = .pencil
-                    showPencilOptions = true
+                    tool = target
+                    isShowingOptions.wrappedValue = true
                 }
             )
         }
         .frame(width: 44, height: 44)
         .contentShape(.rect)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Pencil")
-        .accessibilityValue(inkColor.title)
+        .accessibilityLabel(title)
+        .accessibilityValue(valueDescription)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction {
-            if tool == .pencil {
-                showPencilOptions.toggle()
+            if tool == target {
+                isShowingOptions.wrappedValue.toggle()
             } else {
-                tool = .pencil
+                tool = target
             }
         }
-        .accessibilityAction(named: "Pencil options") {
-            tool = .pencil
-            showPencilOptions = true
+        .accessibilityAction(named: "\(title) options") {
+            tool = target
+            isShowingOptions.wrappedValue = true
         }
-        .popover(isPresented: $showPencilOptions, attachmentAnchor: .rect(.bounds), arrowEdge: dock.popoverEdge) {
-            pencilOptionsPopover
+        .popover(isPresented: isShowingOptions, attachmentAnchor: .rect(.bounds), arrowEdge: dock.popoverEdge) {
+            popover()
                 .presentationCompactAdaptation(.popover)
         }
     }
@@ -240,38 +292,12 @@ struct ToolDock: View {
         let activeColor = Color(uiColor: inkColor.uiColor(dark: isDark))
 
         return VStack(spacing: 12) {
-            HStack(spacing: 6) {
-                ForEach(Array(InkStroke.widthPresets.enumerated()), id: \.offset) { index, width in
-                    let selected = abs(inkWidth - width) < 0.01
-                    let dotSize: CGFloat = switch index {
-                    case 0: 6
-                    case 1: 10
-                    default: 16
-                    }
-                    let sizeLabel = switch index {
-                    case 0: "Small"
-                    case 1: "Medium"
-                    default: "Large"
-                    }
-                    Button {
-                        inkWidth = width
-                    } label: {
-                        Circle()
-                            .fill(activeColor)
-                            .frame(width: dotSize, height: dotSize)
-                            .frame(width: 34, height: 34)
-                            .background {
-                                if selected {
-                                    Circle().fill(Color.primary.opacity(0.12))
-                                }
-                            }
-                            .contentShape(.circle)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("\(sizeLabel) thickness")
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
-            }
+            thicknessPresetsRow(
+                presets: InkStroke.widthPresets,
+                dotSizes: [6, 10, 16],
+                selectedWidth: $inkWidth,
+                swatch: activeColor
+            )
 
             Divider()
 
@@ -286,6 +312,69 @@ struct ToolDock: View {
             }
         }
         .padding(12)
+    }
+
+    private var highlighterOptionsPopover: some View {
+        let isDark = colorScheme == .dark
+        let activeColor = Color(uiColor: highlighterColor.swatchColor(dark: isDark))
+
+        return VStack(spacing: 12) {
+            thicknessPresetsRow(
+                presets: InkStroke.highlighterWidthPresets,
+                dotSizes: [8, 12, 18],
+                selectedWidth: $highlighterWidth,
+                swatch: activeColor
+            )
+
+            Divider()
+
+            HighlighterColorCircles(
+                selectedColor: highlighterColor,
+                circleSize: 26,
+                ringSize: 34,
+                hitSize: 38,
+                spacing: 10
+            ) { choice in
+                highlighterColor = choice
+            }
+        }
+        .padding(12)
+    }
+
+    private func thicknessPresetsRow(
+        presets: [CGFloat],
+        dotSizes: [CGFloat],
+        selectedWidth: Binding<CGFloat>,
+        swatch: Color
+    ) -> some View {
+        HStack(spacing: 6) {
+            ForEach(Array(presets.enumerated()), id: \.offset) { index, width in
+                let selected = abs(selectedWidth.wrappedValue - width) < 0.01
+                let dotSize = dotSizes[index]
+                let sizeLabel = switch index {
+                case 0: "Small"
+                case 1: "Medium"
+                default: "Large"
+                }
+                Button {
+                    selectedWidth.wrappedValue = width
+                } label: {
+                    Circle()
+                        .fill(swatch)
+                        .frame(width: dotSize, height: dotSize)
+                        .frame(width: 34, height: 34)
+                        .background {
+                            if selected {
+                                Circle().fill(Color.primary.opacity(0.12))
+                            }
+                        }
+                        .contentShape(.circle)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(sizeLabel) thickness")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
     }
 
     private func toolButton(_ choice: WritingTool, icon: String, title: String) -> some View {
@@ -422,5 +511,60 @@ private final class PencilPressControl: UIView {
         didTriggerOptions = true
         feedback.impactOccurred()
         onForceOrLongPress?()
+    }
+}
+
+private struct HighlighterMarkerIcon: View {
+    let tipColor: Color
+
+    var body: some View {
+        ZStack {
+            HighlighterTipFillShape()
+                .fill(tipColor)
+            HighlighterOutlineShape()
+                .stroke(style: StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 19, height: 19)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct HighlighterTipFillShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = min(rect.width, rect.height) / 24
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX + 10.1 * s, y: rect.minY + 3.7 * s))
+        p.addLine(to: CGPoint(x: rect.minX + 14.0 * s, y: rect.minY + 2.4 * s))
+        p.addLine(to: CGPoint(x: rect.minX + 14.4 * s, y: rect.minY + 6.5 * s))
+        p.addLine(to: CGPoint(x: rect.minX + 9.6 * s, y: rect.minY + 6.5 * s))
+        p.closeSubpath()
+        return p
+    }
+}
+
+private struct HighlighterOutlineShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = min(rect.width, rect.height) / 24
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * s, y: rect.minY + y * s)
+        }
+        var p = Path()
+        p.move(to: pt(9.3, 8.8))
+        p.addLine(to: pt(10.0, 3.6))
+        p.addLine(to: pt(14.0, 2.3))
+        p.addLine(to: pt(14.7, 8.8))
+
+        p.move(to: pt(6.2, 13.8))
+        p.addLine(to: pt(8.4, 8.8))
+        p.addLine(to: pt(15.6, 8.8))
+        p.addLine(to: pt(17.8, 13.8))
+
+        p.move(to: pt(5.4, 20.8))
+        p.addLine(to: pt(5.4, 15.2))
+        p.addQuadCurve(to: pt(6.8, 13.8), control: pt(5.4, 13.8))
+        p.addLine(to: pt(17.2, 13.8))
+        p.addQuadCurve(to: pt(18.6, 15.2), control: pt(18.6, 13.8))
+        p.addLine(to: pt(18.6, 20.8))
+        return p
     }
 }

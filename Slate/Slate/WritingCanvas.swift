@@ -61,6 +61,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
     var inkColor: InkColor = .adaptive
     var inkWidth: CGFloat = InkStroke.defaultWidth
+    var highlighterColor: HighlighterColor = .green
+    var highlighterWidth: CGFloat = InkStroke.defaultHighlighterWidth
     var fitViewport: CGRect?
     var menuModel: CanvasMenuModel?
     var onOpenFiles: (() -> Void)?
@@ -185,10 +187,19 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         context.setLineJoin(.round)
         drawStrokes(in: context, visible: visible, dark: dark)
         if let draft {
-            context.setStrokeColor(draft.color.uiColor(dark: dark).cgColor)
-            context.setLineWidth(draft.width)
-            draft.addLivePath(to: context)
-            context.strokePath()
+            context.saveGState()
+            if let highlight = draft.highlighterColor {
+                context.setBlendMode(dark ? .screen : .multiply)
+                context.setFillColor(highlight.uiColor(dark: dark).cgColor)
+                draft.addLivePath(to: context)
+                context.fillPath(using: .winding)
+            } else {
+                context.setStrokeColor(draft.color.uiColor(dark: dark).cgColor)
+                context.setLineWidth(draft.width)
+                draft.addLivePath(to: context)
+                context.strokePath()
+            }
+            context.restoreGState()
         }
         context.restoreGState()
 
@@ -268,8 +279,16 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         case .lasso, .none: false
         }
 
-        strokeBatch(in: context, dark: dark) { addStroke in
-            for stroke in session.strokes where !erased.contains(stroke.id) {
+        // Render highlights first so pen ink stays crisp on top.
+        drawStrokeLayer(in: context, dark: dark, highlighterPass: true) { addStroke in
+            for stroke in session.strokes where stroke.isHighlighter && !erased.contains(stroke.id) {
+                if isTransforming && selectedIDs.contains(stroke.id) { continue }
+                guard stroke.bounds.intersects(visible) else { continue }
+                addStroke(stroke)
+            }
+        }
+        drawStrokeLayer(in: context, dark: dark, highlighterPass: false) { addStroke in
+            for stroke in session.strokes where !stroke.isHighlighter && !erased.contains(stroke.id) {
                 if isTransforming && selectedIDs.contains(stroke.id) { continue }
                 guard stroke.bounds.intersects(visible) else { continue }
                 addStroke(stroke)
@@ -281,8 +300,13 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             context.saveGState()
             context.translateBy(x: translation.x, y: translation.y)
             let shiftedVisible = visible.offsetBy(dx: -translation.x, dy: -translation.y)
-            strokeBatch(in: context, dark: dark) { addStroke in
-                for stroke in session.strokes where selectedIDs.contains(stroke.id) && stroke.bounds.intersects(shiftedVisible) {
+            drawStrokeLayer(in: context, dark: dark, highlighterPass: true) { addStroke in
+                for stroke in session.strokes where stroke.isHighlighter && selectedIDs.contains(stroke.id) && stroke.bounds.intersects(shiftedVisible) {
+                    addStroke(stroke)
+                }
+            }
+            drawStrokeLayer(in: context, dark: dark, highlighterPass: false) { addStroke in
+                for stroke in session.strokes where !stroke.isHighlighter && selectedIDs.contains(stroke.id) && stroke.bounds.intersects(shiftedVisible) {
                     addStroke(stroke)
                 }
             }
@@ -292,8 +316,13 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             context.translateBy(x: anchor.x, y: anchor.y)
             context.scaleBy(x: scale, y: scale)
             context.translateBy(x: -anchor.x, y: -anchor.y)
-            strokeBatch(in: context, dark: dark) { addStroke in
-                for stroke in session.strokes where selectedIDs.contains(stroke.id) {
+            drawStrokeLayer(in: context, dark: dark, highlighterPass: true) { addStroke in
+                for stroke in session.strokes where stroke.isHighlighter && selectedIDs.contains(stroke.id) {
+                    addStroke(stroke)
+                }
+            }
+            drawStrokeLayer(in: context, dark: dark, highlighterPass: false) { addStroke in
+                for stroke in session.strokes where !stroke.isHighlighter && selectedIDs.contains(stroke.id) {
                     addStroke(stroke)
                 }
             }
@@ -303,18 +332,48 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    private func strokeBatch(in context: CGContext, dark: Bool, body: (_ addStroke: (InkStroke) -> Void) -> Void) {
-        var activeStyle: (color: InkColor, width: CGFloat)?
+    private struct BatchStyle: Equatable {
+        let color: InkColor
+        let highlighterColor: HighlighterColor?
+        let width: CGFloat
+    }
+
+    private func drawStrokeLayer(
+        in context: CGContext,
+        dark: Bool,
+        highlighterPass: Bool,
+        body: (_ addStroke: (InkStroke) -> Void) -> Void
+    ) {
+        context.saveGState()
+        if highlighterPass {
+            context.setBlendMode(dark ? .screen : .multiply)
+            var activeColor: HighlighterColor?
+            body { stroke in
+                guard let highlight = stroke.highlighterColor else { return }
+                if activeColor != highlight {
+                    context.setFillColor(highlight.uiColor(dark: dark).cgColor)
+                    activeColor = highlight
+                }
+                context.beginPath()
+                context.addPath(stroke.path)
+                context.fillPath(using: .winding)
+            }
+            context.restoreGState()
+            return
+        }
+
+        var activeStyle: BatchStyle?
         var hasPendingPath = false
         body { stroke in
-            if activeStyle?.color != stroke.color || activeStyle?.width != stroke.width {
+            let style = BatchStyle(color: stroke.color, highlighterColor: nil, width: stroke.width)
+            if activeStyle != style {
                 if hasPendingPath {
                     context.strokePath()
                     hasPendingPath = false
                 }
-                context.setStrokeColor(stroke.color.uiColor(dark: dark).cgColor)
-                context.setLineWidth(stroke.width)
-                activeStyle = (stroke.color, stroke.width)
+                context.setStrokeColor(style.color.uiColor(dark: dark).cgColor)
+                context.setLineWidth(style.width)
+                activeStyle = style
             }
             context.addPath(stroke.path)
             hasPendingPath = true
@@ -322,6 +381,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         if hasPendingPath {
             context.strokePath()
         }
+        context.restoreGState()
     }
 
     private func drawSelectionOverlay(in context: CGContext) {
@@ -646,6 +706,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             switch tool {
             case .pencil:
                 draft = StrokeDraft(at: point, color: inkColor, width: inkWidth)
+            case .highlighter:
+                draft = StrokeDraft(at: point, color: inkColor, width: highlighterWidth, highlighterColor: highlighterColor)
             case .eraser:
                 erase(from: point, to: point)
             }
@@ -803,10 +865,9 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         session.pdfPages.filter { selectedPageIDs.contains($0.id) }
     }
 
-    private func commonSelectionColor() -> InkColor? {
-        let strokes = selectedStrokes()
-        guard let first = strokes.first else { return nil }
-        return strokes.allSatisfy { $0.color == first.color } ? first.color : nil
+    private func commonInkSelectionColor(_ penStrokes: [InkStroke]) -> InkColor? {
+        guard let first = penStrokes.first else { return nil }
+        return penStrokes.allSatisfy { $0.color == first.color } ? first.color : nil
     }
 
     func recolorSelection(_ color: InkColor) {
@@ -875,12 +936,13 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
               bounds.width > 0, bounds.height > 0 else {
             menuModel?.selectionBox = nil
             menuModel?.selectionColor = nil
-            menuModel?.hasSelectedStrokes = false
+            menuModel?.hasSelectedInkStrokes = false
             return
         }
+        let penStrokes = selectedStrokes().filter { !$0.isHighlighter }
         menuModel?.selectionBox = selectionScreenRect(for: worldBox)
-        menuModel?.selectionColor = commonSelectionColor()
-        menuModel?.hasSelectedStrokes = !selectedIDs.isEmpty
+        menuModel?.selectionColor = commonInkSelectionColor(penStrokes)
+        menuModel?.hasSelectedInkStrokes = !penStrokes.isEmpty
     }
 
     private func hidePasteMenu() {

@@ -25,9 +25,9 @@ nonisolated enum PDFImportError: LocalizedError {
 }
 
 nonisolated enum PDFImporter {
-    private static let minNaturalWidth: CGFloat = 680
-    private static let maxNaturalWidth: CGFloat = 760
-    private static let normalizedWidth: CGFloat = 720
+    private static let minNaturalWidth: CGFloat = 920
+    private static let maxNaturalWidth: CGFloat = 1040
+    private static let normalizedWidth: CGFloat = 980
     private static let maxRenderedDimension: CGFloat = 3600
     private static let maxRenderedPixels: CGFloat = 12_800_000
 
