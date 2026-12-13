@@ -797,17 +797,16 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         feedback.impactOccurred()
     }
 
-    func duplicateSelection() {
-        let duplicated = HandwritingClipboard.duplicate(strokes: selectedStrokes(), pages: selectedPages())
-        guard !duplicated.strokes.isEmpty || !duplicated.pages.isEmpty else { return }
-        session.insert(strokes: duplicated.strokes, pages: duplicated.pages)
+    func rotateSelection() {
+        guard let box = baseSelectionWorldBounds() else { return }
+        let anchor = CGPoint(x: box.midX, y: box.midY)
+        session.rotate(strokeIDs: selectedIDs, pageIDs: selectedPageIDs, quarterTurnsClockwise: 1, anchor: anchor)
         drawingRevision = session.revision
-        selectedIDs = Set(duplicated.strokes.map(\.id))
-        selectedPageIDs = Set(duplicated.pages.map(\.id))
-        selectionAction = nil
+        cachedSelectionBounds = nil
         updateSelectionMenu()
         setCanvasNeedsDisplay()
         invalidateOverlayIfActive()
+        feedback.impactOccurred()
     }
 
     func pasteSelection() {

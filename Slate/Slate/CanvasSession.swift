@@ -109,6 +109,7 @@ nonisolated struct EncodedPDFPage: Codable, Sendable {
     var id: UUID
     var documentID: UUID?
     var frame: CGRect
+    var rotation: Int?
     var pngData: Data
 }
 
@@ -806,6 +807,27 @@ nonisolated final class InkStroke: @unchecked Sendable {
         ) ?? self
     }
 
+    func rotatedQuarterTurnsClockwise(_ turns: Int = 1, anchor: CGPoint) -> InkStroke {
+        let normalized = ((turns % 4) + 4) % 4
+        guard normalized != 0 else { return self }
+        let rotatedPoints: [CGPoint] = points.map { point in
+            let dx = point.x - anchor.x
+            let dy = point.y - anchor.y
+            switch normalized {
+            case 1: return CGPoint(x: anchor.x - dy, y: anchor.y + dx)
+            case 2: return CGPoint(x: anchor.x - dx, y: anchor.y - dy)
+            default: return CGPoint(x: anchor.x + dy, y: anchor.y - dx)
+            }
+        }
+        return InkStroke(
+            points: rotatedPoints,
+            color: color,
+            width: width,
+            highlighterColor: highlighterColor,
+            id: id
+        ) ?? self
+    }
+
     func recolored(_ newColor: InkColor) -> InkStroke {
         guard !isHighlighter, newColor != color else { return self }
         return InkStroke(points: points, color: newColor, width: width, highlighterColor: nil, id: id) ?? self
@@ -853,22 +875,25 @@ final class CanvasPDFPage: Identifiable {
     let id: UUID
     let documentID: UUID
     let frame: CGRect
+    let rotation: Int
     let storage: MaskStorage
 
     var pngData: Data { storage.pngData }
     var inkMask: CGImage? { storage.mask }
 
-    init(id: UUID = UUID(), documentID: UUID = UUID(), frame: CGRect, pngData: Data) {
+    init(id: UUID = UUID(), documentID: UUID = UUID(), frame: CGRect, rotation: Int = 0, pngData: Data) {
         self.id = id
         self.documentID = documentID
         self.frame = frame
+        self.rotation = ((rotation % 4) + 4) % 4
         self.storage = MaskStorage(pngData: pngData)
     }
 
-    init(id: UUID, documentID: UUID, frame: CGRect, storage: MaskStorage) {
+    init(id: UUID, documentID: UUID, frame: CGRect, rotation: Int = 0, storage: MaskStorage) {
         self.id = id
         self.documentID = documentID
         self.frame = frame
+        self.rotation = ((rotation % 4) + 4) % 4
         self.storage = storage
     }
 
@@ -876,19 +901,41 @@ final class CanvasPDFPage: Identifiable {
         translation: CGPoint = .zero,
         scale: CGFloat = 1,
         anchor: CGPoint = .zero,
+        quarterTurnsClockwise: Int = 0,
         newID: UUID? = nil,
         newDocumentID: UUID? = nil
     ) -> CanvasPDFPage {
-        let transformedFrame = CGRect(
+        var transformedFrame = CGRect(
             x: anchor.x + (frame.minX - anchor.x) * scale + translation.x,
             y: anchor.y + (frame.minY - anchor.y) * scale + translation.y,
             width: max(frame.width * scale, 24),
             height: max(frame.height * scale, 24)
         ).standardized
+        let extraTurns = ((quarterTurnsClockwise % 4) + 4) % 4
+        if extraTurns != 0 {
+            let dx = transformedFrame.midX - anchor.x
+            let dy = transformedFrame.midY - anchor.y
+            let rotatedCenter: CGPoint
+            switch extraTurns {
+            case 1: rotatedCenter = CGPoint(x: anchor.x - dy, y: anchor.y + dx)
+            case 2: rotatedCenter = CGPoint(x: anchor.x - dx, y: anchor.y - dy)
+            default: rotatedCenter = CGPoint(x: anchor.x + dy, y: anchor.y - dx)
+            }
+            let newSize = extraTurns.isMultiple(of: 2)
+                ? transformedFrame.size
+                : CGSize(width: transformedFrame.height, height: transformedFrame.width)
+            transformedFrame = CGRect(
+                x: rotatedCenter.x - newSize.width / 2,
+                y: rotatedCenter.y - newSize.height / 2,
+                width: newSize.width,
+                height: newSize.height
+            )
+        }
         return CanvasPDFPage(
             id: newID ?? id,
             documentID: newDocumentID ?? documentID,
             frame: transformedFrame,
+            rotation: (rotation + extraTurns) % 4,
             storage: storage
         )
     }
@@ -949,7 +996,13 @@ final class CanvasSession {
 
     private static func makePDFPages(from snapshot: DrawingSnapshot) -> [CanvasPDFPage] {
         snapshot.pdfPages.map {
-            CanvasPDFPage(id: $0.id, documentID: $0.documentID ?? $0.id, frame: $0.frame, pngData: $0.pngData)
+            CanvasPDFPage(
+                id: $0.id,
+                documentID: $0.documentID ?? $0.id,
+                frame: $0.frame,
+                rotation: $0.rotation ?? 0,
+                pngData: $0.pngData
+            )
         }
     }
 
@@ -980,7 +1033,13 @@ final class CanvasSession {
                 )
             },
             pdfPages: pdfPages.map {
-                EncodedPDFPage(id: $0.id, documentID: $0.documentID, frame: $0.frame, pngData: $0.pngData)
+                EncodedPDFPage(
+                    id: $0.id,
+                    documentID: $0.documentID,
+                    frame: $0.frame,
+                    rotation: $0.rotation == 0 ? nil : $0.rotation,
+                    pngData: $0.pngData
+                )
             },
             viewport: viewport
         )
@@ -1120,6 +1179,26 @@ final class CanvasSession {
         let changedPages: [(index: Int, before: CanvasPDFPage, after: CanvasPDFPage)] = pageIDs.isEmpty ? [] : pdfPages.enumerated().compactMap { index, page in
             guard pageIDs.contains(page.id) else { return nil }
             return (index, page, page.transformed(translation: translation, scale: scale, anchor: anchor))
+        }
+        guard !changedStrokes.isEmpty || !changedPages.isEmpty else { return }
+        apply(.replace(strokes: changedStrokes, pages: changedPages))
+    }
+
+    func rotate(
+        strokeIDs: Set<UUID> = [],
+        pageIDs: Set<UUID> = [],
+        quarterTurnsClockwise: Int = 1,
+        anchor: CGPoint
+    ) {
+        let turns = ((quarterTurnsClockwise % 4) + 4) % 4
+        guard turns != 0 else { return }
+        let changedStrokes: [(index: Int, before: InkStroke, after: InkStroke)] = strokeIDs.isEmpty ? [] : strokes.enumerated().compactMap { index, stroke in
+            guard strokeIDs.contains(stroke.id) else { return nil }
+            return (index, stroke, stroke.rotatedQuarterTurnsClockwise(turns, anchor: anchor))
+        }
+        let changedPages: [(index: Int, before: CanvasPDFPage, after: CanvasPDFPage)] = pageIDs.isEmpty ? [] : pdfPages.enumerated().compactMap { index, page in
+            guard pageIDs.contains(page.id) else { return nil }
+            return (index, page, page.transformed(anchor: anchor, quarterTurnsClockwise: turns))
         }
         guard !changedStrokes.isEmpty || !changedPages.isEmpty else { return }
         apply(.replace(strokes: changedStrokes, pages: changedPages))

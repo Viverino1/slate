@@ -106,7 +106,7 @@ struct LassoSelectionMenu: View {
     let showColorOptions: Bool
     let onSelectColor: (InkColor) -> Void
     let onCopy: () -> Void
-    let onDuplicate: () -> Void
+    let onRotate: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -123,8 +123,8 @@ struct LassoSelectionMenu: View {
                 GlassMenuDivider()
             }
             GlassIconButton(icon: "doc.on.doc", label: "Copy", action: onCopy)
-            GlassIconButton(icon: "plus.square.on.square", label: "Duplicate", action: onDuplicate)
             GlassIconButton(icon: "trash", label: "Delete", action: onDelete)
+            GlassIconButton(icon: "rotate.right", label: "Rotate", action: onRotate)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)

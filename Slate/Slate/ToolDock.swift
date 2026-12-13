@@ -379,7 +379,11 @@ struct ToolDock: View {
 
     private func toolButton(_ choice: WritingTool, icon: String, title: String) -> some View {
         button(icon, title: title, selected: tool == choice) {
-            tool = choice
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                tool = choice
+            }
         }
         .accessibilityAddTraits(tool == choice ? .isSelected : [])
     }
@@ -399,8 +403,14 @@ struct ToolDock: View {
                 .frame(width: 44, height: 44)
                 .contentShape(.rect)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SnapButtonStyle())
         .accessibilityLabel(title)
+    }
+
+    private struct SnapButtonStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+        }
     }
 
     private func selectionHighlight(dark: Bool) -> some View {
@@ -411,6 +421,7 @@ struct ToolDock: View {
                     Circle().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
                 }
             }
+            .transaction { $0.animation = nil }
     }
 
     private func clamped(_ position: CGFloat, half: CGFloat, extent: CGFloat) -> CGFloat {

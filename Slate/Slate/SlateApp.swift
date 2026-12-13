@@ -10,6 +10,25 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
         super.buildMenu(with: builder)
         guard builder.system == .main else { return }
 
+        let saveCommand = UIKeyCommand(
+            title: "Save",
+            image: UIImage(systemName: "square.and.arrow.down"),
+            action: #selector(saveActiveNote(_:)),
+            input: "s",
+            modifierFlags: .command
+        )
+        let saveSection = UIMenu(title: "", options: .displayInline, children: [saveCommand])
+        if builder.menu(for: .file) != nil {
+            builder.insertChild(saveSection, atEndOfMenu: .file)
+        } else {
+            let fileMenu = UIMenu(title: "File", identifier: .file, children: [saveSection])
+            if builder.menu(for: .edit) != nil {
+                builder.insertSibling(fileMenu, beforeMenu: .edit)
+            } else {
+                builder.insertChild(fileMenu, atStartOfMenu: .root)
+            }
+        }
+
         let fpsCommand = UICommand(
             title: "Show FPS Counter",
             image: UIImage(systemName: "speedometer"),
@@ -28,14 +47,41 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
         if action == #selector(toggleFPSCounter(_:)) {
             return true
         }
+        if action == #selector(saveActiveNote(_:)) {
+            return activeBrowser?.canSaveActiveNote == true
+        }
         return super.canPerformAction(action, withSender: sender)
     }
 
     override func validate(_ command: UICommand) {
         if command.action == #selector(toggleFPSCounter(_:)) {
             command.state = UserDefaults.standard.bool(forKey: Self.showFPSKey) ? .on : .off
+        } else if command.action == #selector(saveActiveNote(_:)) {
+            command.attributes = activeBrowser?.canSaveActiveNote == true ? [] : [.disabled]
         }
         super.validate(command)
+    }
+
+    private var activeBrowser: SlateBrowser? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        if let active = scenes.first(where: { $0.activationState == .foregroundActive }),
+           let browser = browser(for: active) {
+            return browser
+        }
+        for scene in scenes {
+            if let browser = browser(for: scene), browser.canSaveActiveNote {
+                return browser
+            }
+        }
+        return scenes.compactMap { browser(for: $0) }.first
+    }
+
+    private func browser(for scene: UIWindowScene) -> SlateBrowser? {
+        (scene.delegate as? SlateScene)?.activeBrowser ?? recoveredScenes[scene.session.persistentIdentifier]?.activeBrowser
+    }
+
+    @objc private func saveActiveNote(_ sender: Any?) {
+        activeBrowser?.saveActiveNote()
     }
 
     @objc private func toggleFPSCounter(_ sender: Any?) {
@@ -92,6 +138,7 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
 final class SlateScene: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private var browser: SlateBrowser?
+    fileprivate var activeBrowser: SlateBrowser? { browser }
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
         guard let scene = scene as? UIWindowScene else { return }
@@ -207,6 +254,21 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
             splash.alpha = 0
         } completion: { _ in
             splash.removeFromSuperview()
+        }
+    }
+
+    var canSaveActiveNote: Bool {
+        activeDocument != nil && !isChangingDocument
+    }
+
+    func saveActiveNote() {
+        guard !isChangingDocument, let document = activeDocument, let session = activeSession else { return }
+        session.commitViewport()
+        document.update(with: session)
+        document.save(to: document.fileURL, for: .forOverwriting) { [weak self] success in
+            if !success {
+                self?.showError("Note Couldn’t Be Saved", "Try saving again.")
+            }
         }
     }
 
@@ -530,4 +592,5 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
 
 private final class NoteEditorController: UIHostingController<ContentView> {
     override var prefersStatusBarHidden: Bool { true }
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .bottom }
 }

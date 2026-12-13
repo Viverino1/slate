@@ -50,6 +50,10 @@ private struct PDFUniforms {
     var bgColor: SIMD4<Float>
     var inkColor: SIMD4<Float>
     var borderColor: SIMD4<Float>
+    var quarterTurns: UInt32
+    var _pad0: UInt32 = 0
+    var _pad1: UInt32 = 0
+    var _pad2: UInt32 = 0
 }
 
 private struct PenChunkKey: Hashable {
@@ -524,7 +528,8 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
                 ),
                 bgColor: bg,
                 inkColor: ink,
-                borderColor: border
+                borderColor: border,
+                quarterTurns: UInt32(page.rotation & 3)
             )
             let tex = textureCache.texture(forKey: ObjectIdentifier(page.storage), pngData: page.pngData)
             encoder.setVertexBytes(&pdfUniforms, length: MemoryLayout<PDFUniforms>.stride, index: 1)
@@ -682,7 +687,8 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
                     ),
                     bgColor: bg,
                     inkColor: ink,
-                    borderColor: border
+                    borderColor: border,
+                    quarterTurns: UInt32(page.rotation & 3)
                 )
                 let tex = textureCache.texture(forKey: ObjectIdentifier(page.storage), pngData: page.pngData)
                 encoder.setVertexBytes(&pdfUniforms, length: MemoryLayout<PDFUniforms>.stride, index: 1)
@@ -866,6 +872,10 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         float4 bgColor;
         float4 inkColor;
         float4 borderColor;
+        uint quarterTurns;
+        uint _pad0;
+        uint _pad1;
+        uint _pad2;
     };
 
     struct FullscreenOut {
@@ -875,7 +885,8 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
 
     struct PDFOut {
         float4 position [[position]];
-        float2 uv;
+        float2 texUV;
+        float2 boxUV;
     };
 
     struct StrokeOut {
@@ -943,7 +954,17 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         float2 worldPos = p.pageOriginAndSize.xy + c * p.pageOriginAndSize.zw;
         PDFOut out;
         out.position = float4(worldToNDC(worldPos, u), 0.0, 1.0);
-        out.uv = c;
+        out.boxUV = c;
+        uint turns = p.quarterTurns & 3;
+        if (turns == 1) {
+            out.texUV = float2(c.y, 1.0 - c.x);
+        } else if (turns == 2) {
+            out.texUV = float2(1.0 - c.x, 1.0 - c.y);
+        } else if (turns == 3) {
+            out.texUV = float2(1.0 - c.y, c.x);
+        } else {
+            out.texUV = c;
+        }
         return out;
     }
 
@@ -954,11 +975,11 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         texture2d<float> pdfTex [[texture(0)]]
     ) {
         constexpr sampler pdfSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
-        float inkAlpha = pdfTex.sample(pdfSampler, in.uv).r;
+        float inkAlpha = pdfTex.sample(pdfSampler, in.texUV).r;
         float3 pageRGB = mix(p.bgColor.rgb, p.inkColor.rgb, inkAlpha);
 
         float2 pageSizeScreen = p.pageOriginAndSize.zw * u.zoom * u.transformScale;
-        float2 distFromEdge = min(in.uv, 1.0 - in.uv) * pageSizeScreen;
+        float2 distFromEdge = min(in.boxUV, 1.0 - in.boxUV) * pageSizeScreen;
         float minEdge = min(distFromEdge.x, distFromEdge.y);
         float borderPt = max(0.75 * u.zoom * u.transformScale, 1.0);
         float borderAA = 0.75 / max(u.displayScale, 1.0);

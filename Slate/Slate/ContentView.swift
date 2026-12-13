@@ -156,7 +156,7 @@ private struct CanvasOverlaysView: View {
                     showColorOptions: menuModel.hasSelectedInkStrokes,
                     onSelectColor: { reference.canvas?.recolorSelection($0) },
                     onCopy: { reference.canvas?.copySelection() },
-                    onDuplicate: { reference.canvas?.duplicateSelection() },
+                    onRotate: { reference.canvas?.rotateSelection() },
                     onDelete: { reference.canvas?.deleteSelection() }
                 )
             }
