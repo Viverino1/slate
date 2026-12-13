@@ -78,21 +78,24 @@ nonisolated struct EncodedStroke: Codable, Sendable {
     var color: InkColor
     var width: CGFloat
     var highlighterColor: HighlighterColor?
+    var smooth: Bool?
 
     private enum CodingKeys: String, CodingKey {
-        case points, color, width, highlighterColor
+        case points, color, width, highlighterColor, smooth
     }
 
     init(
         points: [CGPoint],
         color: InkColor = .adaptive,
         width: CGFloat = InkStroke.defaultWidth,
-        highlighterColor: HighlighterColor? = nil
+        highlighterColor: HighlighterColor? = nil,
+        smooth: Bool? = nil
     ) {
         self.points = points
         self.color = color
         self.width = (width.isFinite && width > 0) ? width : InkStroke.defaultWidth
         self.highlighterColor = highlighterColor
+        self.smooth = smooth
     }
 
     init(from decoder: Decoder) throws {
@@ -102,6 +105,7 @@ nonisolated struct EncodedStroke: Codable, Sendable {
         let decodedWidth = try container.decodeIfPresent(CGFloat.self, forKey: .width) ?? InkStroke.defaultWidth
         width = (decodedWidth.isFinite && decodedWidth > 0) ? decodedWidth : InkStroke.defaultWidth
         highlighterColor = try container.decodeIfPresent(HighlighterColor.self, forKey: .highlighterColor)
+        smooth = try container.decodeIfPresent(Bool.self, forKey: .smooth)
     }
 }
 
@@ -277,14 +281,15 @@ nonisolated struct ChiselNib {
 }
 
 nonisolated final class StrokeDraft {
-    private let path = CGMutablePath()
-    private let chiselPath: CGMutablePath?
+    private var path = CGMutablePath()
+    private var chiselPath: CGMutablePath?
     private let nib: ChiselNib?
     private var spineAnchor: CGPoint
     private var lastSupport: ChiselSupport?
     private var liveVertices: [SIMD2<Float>] = []
     private var liveSpinePoint: CGPoint
     private var liveDir: CGPoint?
+    private(set) var smooth = true
     private(set) var points: [CGPoint]
     let color: InkColor
     let width: CGFloat
@@ -351,7 +356,46 @@ nonisolated final class StrokeDraft {
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
+    func applyGeometricPoints(_ snappedPoints: [CGPoint]) {
+        guard let first = snappedPoints.first else { return }
+        smooth = false
+        points = snappedPoints
+        spineAnchor = first
+        liveSpinePoint = first
+        liveDir = nil
+        lastSupport = nil
+        path = CGMutablePath()
+
+        if let nib {
+            let builtChisel = CGMutablePath()
+            var support: ChiselSupport?
+            if snappedPoints.count > 1 {
+                var prev = first
+                for pt in snappedPoints.dropFirst() {
+                    nib.appendQuad(from: prev, to: pt, lastSupport: &support, to: builtChisel)
+                    prev = pt
+                }
+            }
+            nib.appendCap(at: snappedPoints[snappedPoints.count - 1], to: builtChisel)
+            chiselPath = builtChisel
+            liveVertices = StrokeTessellator.chiselTriangles(points: snappedPoints, width: width, smooth: false)
+        } else {
+            path.move(to: first)
+            for pt in snappedPoints.dropFirst() {
+                path.addLine(to: pt)
+            }
+            let last = snappedPoints[snappedPoints.count - 1]
+            if snappedPoints.count == 1 {
+                path.addLine(to: CGPoint(x: last.x + 0.01, y: last.y))
+            }
+            liveVertices = StrokeTessellator.penTriangles(points: snappedPoints, width: width, smooth: false, capSegments: 10)
+        }
+    }
+
     func currentMetalVertices() -> [SIMD2<Float>] {
+        if !smooth {
+            return liveVertices
+        }
         var result = liveVertices
         let last = points[points.count - 1]
         if let nib {
@@ -377,6 +421,10 @@ nonisolated final class StrokeDraft {
     }
 
     func addLivePath(to context: CGContext) {
+        if !smooth {
+            context.addPath(chiselPath ?? path)
+            return
+        }
         if let chiselPath, let nib {
             let live = chiselPath.mutableCopy() ?? CGMutablePath()
             var support = lastSupport
@@ -395,6 +443,9 @@ nonisolated final class StrokeDraft {
     }
 
     func completedPath() -> CGPath {
+        if !smooth {
+            return (chiselPath ?? path).mutableCopy() ?? (chiselPath ?? path)
+        }
         if let chiselPath, let nib {
             let result = chiselPath.mutableCopy() ?? CGMutablePath()
             var support = lastSupport
@@ -555,39 +606,48 @@ nonisolated enum StrokeTessellator {
         return vertices
     }
 
-    static func chiselTriangles(points: [CGPoint], width: CGFloat) -> [SIMD2<Float>] {
+    static func chiselTriangles(points: [CGPoint], width: CGFloat, smooth: Bool = true) -> [SIMD2<Float>] {
         guard let first = points.first else { return [] }
         let nib = ChiselNib(width: width)
         var vertices: [SIMD2<Float>] = []
-        vertices.reserveCapacity(points.count * 18)
-        var anchor = first
-        var previous = first
+        vertices.reserveCapacity(points.count * (smooth ? 18 : 8))
         var lastSupport: ChiselSupport?
-        for point in points.dropFirst() {
-            let midpoint = CGPoint(x: (previous.x + point.x) * 0.5, y: (previous.y + point.y) * 0.5)
-            let midChord = CGPoint(x: (anchor.x + midpoint.x) * 0.5, y: (anchor.y + midpoint.y) * 0.5)
-            let deviation = hypot(previous.x - midChord.x, previous.y - midChord.y)
-            let length = hypot(midpoint.x - anchor.x, midpoint.y - anchor.y)
-            let steps = min(max(1, Int(ceil(max(deviation * 0.9, length / 14)))), 5)
-            var prev = anchor
-            for step in 1...steps {
-                let t = CGFloat(step) / CGFloat(steps)
-                let mt = 1 - t
-                let pt = CGPoint(
-                    x: mt * mt * anchor.x + 2 * mt * t * previous.x + t * t * midpoint.x,
-                    y: mt * mt * anchor.y + 2 * mt * t * previous.y + t * t * midpoint.y
-                )
-                nib.appendQuadTriangles(from: prev, to: pt, lastSupport: &lastSupport, to: &vertices)
-                prev = pt
+        if smooth {
+            var anchor = first
+            var previous = first
+            for point in points.dropFirst() {
+                let midpoint = CGPoint(x: (previous.x + point.x) * 0.5, y: (previous.y + point.y) * 0.5)
+                let midChord = CGPoint(x: (anchor.x + midpoint.x) * 0.5, y: (anchor.y + midpoint.y) * 0.5)
+                let deviation = hypot(previous.x - midChord.x, previous.y - midChord.y)
+                let length = hypot(midpoint.x - anchor.x, midpoint.y - anchor.y)
+                let steps = min(max(1, Int(ceil(max(deviation * 0.9, length / 14)))), 5)
+                var prev = anchor
+                for step in 1...steps {
+                    let t = CGFloat(step) / CGFloat(steps)
+                    let mt = 1 - t
+                    let pt = CGPoint(
+                        x: mt * mt * anchor.x + 2 * mt * t * previous.x + t * t * midpoint.x,
+                        y: mt * mt * anchor.y + 2 * mt * t * previous.y + t * t * midpoint.y
+                    )
+                    nib.appendQuadTriangles(from: prev, to: pt, lastSupport: &lastSupport, to: &vertices)
+                    prev = pt
+                }
+                anchor = midpoint
+                previous = point
             }
-            anchor = midpoint
-            previous = point
+            let last = points[points.count - 1]
+            if points.count > 1, anchor != last {
+                nib.appendQuadTriangles(from: anchor, to: last, lastSupport: &lastSupport, to: &vertices)
+            }
+            nib.appendCapTriangles(at: last, to: &vertices)
+        } else {
+            var prev = first
+            for point in points.dropFirst() {
+                nib.appendQuadTriangles(from: prev, to: point, lastSupport: &lastSupport, to: &vertices)
+                prev = point
+            }
+            nib.appendCapTriangles(at: points[points.count - 1], to: &vertices)
         }
-        let last = points[points.count - 1]
-        if points.count > 1, anchor != last {
-            nib.appendQuadTriangles(from: anchor, to: last, lastSupport: &lastSupport, to: &vertices)
-        }
-        nib.appendCapTriangles(at: last, to: &vertices)
         return vertices
     }
 }
@@ -602,6 +662,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
     let color: InkColor
     let width: CGFloat
     let highlighterColor: HighlighterColor?
+    let smooth: Bool
     let path: CGPath
     private let mediumPath: CGPath
     private let coarsePath: CGPath
@@ -619,6 +680,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
         color = draft.color
         width = draft.width
         highlighterColor = draft.highlighterColor
+        smooth = draft.smooth
         let fullPath = draft.completedPath()
         path = fullPath
         if let hlColor = draft.highlighterColor {
@@ -626,8 +688,12 @@ nonisolated final class InkStroke: @unchecked Sendable {
                 let simplified = Self.simplifyPoints(pts, tolerance: 2.5)
                 if simplified.count < pts.count {
                     let coarseDraft = StrokeDraft(at: simplified[0], color: draft.color, width: draft.width, highlighterColor: hlColor)
-                    for point in simplified.dropFirst() {
-                        coarseDraft.append(point)
+                    if draft.smooth {
+                        for point in simplified.dropFirst() {
+                            coarseDraft.append(point)
+                        }
+                    } else {
+                        coarseDraft.applyGeometricPoints(simplified)
                     }
                     let cp = coarseDraft.completedPath()
                     mediumPath = fullPath
@@ -648,7 +714,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
             }
         } else if pts.count > 8 {
             let medPts = Self.simplifyPoints(pts, tolerance: 0.9)
-            let med = medPts.count < pts.count ? Self.makePenPath(from: medPts, smooth: true) : fullPath
+            let med = medPts.count < pts.count ? Self.makePenPath(from: medPts, smooth: draft.smooth) : fullPath
             mediumPath = med
             mediumPoints = medPts.count < pts.count ? medPts : nil
             if pts.count > 16 {
@@ -672,13 +738,13 @@ nonisolated final class InkStroke: @unchecked Sendable {
     func metalVertices(forZoom zoom: CGFloat) -> [SIMD2<Float>] {
         if isHighlighter {
             let pts = zoom >= 0.35 ? points : (coarsePoints ?? points)
-            return StrokeTessellator.chiselTriangles(points: pts, width: width)
+            return StrokeTessellator.chiselTriangles(points: pts, width: width, smooth: smooth)
         }
         if zoom >= 0.42 {
-            return StrokeTessellator.penTriangles(points: points, width: width, smooth: true, capSegments: 10)
+            return StrokeTessellator.penTriangles(points: points, width: width, smooth: smooth, capSegments: 10)
         }
         if zoom >= 0.16 {
-            return StrokeTessellator.penTriangles(points: mediumPoints ?? points, width: width, smooth: true, capSegments: 6)
+            return StrokeTessellator.penTriangles(points: mediumPoints ?? points, width: width, smooth: smooth, capSegments: 6)
         }
         return StrokeTessellator.penTriangles(points: coarsePoints ?? points, width: width, smooth: false, capSegments: 4)
     }
@@ -779,12 +845,17 @@ nonisolated final class InkStroke: @unchecked Sendable {
         color: InkColor,
         width: CGFloat,
         highlighterColor: HighlighterColor? = nil,
+        smooth: Bool = true,
         id: UUID = UUID()
     ) {
         guard let first = points.first else { return nil }
         let draft = StrokeDraft(at: first, color: color, width: width, highlighterColor: highlighterColor)
-        for point in points.dropFirst() {
-            draft.append(point)
+        if smooth {
+            for point in points.dropFirst() {
+                draft.append(point)
+            }
+        } else {
+            draft.applyGeometricPoints(points)
         }
         self.init(draft: draft, id: id)
     }
@@ -803,6 +874,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
             color: color,
             width: newWidth,
             highlighterColor: highlighterColor,
+            smooth: smooth,
             id: newID ?? id
         ) ?? self
     }
@@ -824,13 +896,14 @@ nonisolated final class InkStroke: @unchecked Sendable {
             color: color,
             width: width,
             highlighterColor: highlighterColor,
+            smooth: smooth,
             id: id
         ) ?? self
     }
 
     func recolored(_ newColor: InkColor) -> InkStroke {
         guard !isHighlighter, newColor != color else { return self }
-        return InkStroke(points: points, color: newColor, width: width, highlighterColor: nil, id: id) ?? self
+        return InkStroke(points: points, color: newColor, width: width, highlighterColor: nil, smooth: smooth, id: id) ?? self
     }
 
     func intersectsEraser(from start: CGPoint, to end: CGPoint, radius: CGFloat) -> Bool {
@@ -1008,17 +1081,13 @@ final class CanvasSession {
 
     private static func makeStrokes(from snapshot: DrawingSnapshot) -> [InkStroke] {
         snapshot.strokes.compactMap { encoded in
-            guard let first = encoded.points.first else { return nil }
-            let draft = StrokeDraft(
-                at: first,
+            InkStroke(
+                points: encoded.points,
                 color: encoded.color,
                 width: encoded.width,
-                highlighterColor: encoded.highlighterColor
+                highlighterColor: encoded.highlighterColor,
+                smooth: encoded.smooth ?? true
             )
-            for point in encoded.points.dropFirst() {
-                draft.append(point)
-            }
-            return InkStroke(draft: draft)
         }
     }
 
@@ -1029,7 +1098,8 @@ final class CanvasSession {
                     points: $0.points,
                     color: $0.color,
                     width: $0.width,
-                    highlighterColor: $0.highlighterColor
+                    highlighterColor: $0.highlighterColor,
+                    smooth: $0.smooth ? nil : false
                 )
             },
             pdfPages: pdfPages.map {

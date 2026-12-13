@@ -26,7 +26,13 @@ final class HandwritingClipboard {
         guard !box.isNull else { return }
 
         let encodedStrokes = strokes.map {
-            EncodedStroke(points: $0.points, color: $0.color, width: $0.width, highlighterColor: $0.highlighterColor)
+            EncodedStroke(
+                points: $0.points,
+                color: $0.color,
+                width: $0.width,
+                highlighterColor: $0.highlighterColor,
+                smooth: $0.smooth ? nil : false
+            )
         }
         copiedContent = CopiedContent(
             strokes: encodedStrokes,
@@ -66,7 +72,8 @@ final class HandwritingClipboard {
                 points: shifted,
                 color: encoded.color,
                 width: encoded.width,
-                highlighterColor: encoded.highlighterColor
+                highlighterColor: encoded.highlighterColor,
+                smooth: encoded.smooth ?? true
             )
         }
         let pages = Self.clonePages(copiedContent.pages, offset: offset)

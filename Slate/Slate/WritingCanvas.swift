@@ -32,6 +32,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private static let minZoom: CGFloat = 0.05
     private static let maxZoom: CGFloat = 5
     private static let fitDuration: CFTimeInterval = 0.36
+    private static let shapeHoldDelay: TimeInterval = 0.36
+    private static let shapeHoldMoveTolerance: CGFloat = 7
     private let session: CanvasSession
     private var metalView: CanvasMetalView?
     private let overlayView = CanvasOverlayView()
@@ -43,6 +45,9 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var fingerTouches: Set<UITouch> = []
     private var activeTouch: UITouch?
     private var draft: StrokeDraft?
+    private var shapeHoldTimer: Timer?
+    private var holdAnchorScreen: CGPoint?
+    private var snappedShape: SnapShapeKind?
     private var erased: Set<UUID> = []
     private var lastEraserPoint: CGPoint?
     private var selectedIDs: Set<UUID> = [] {
@@ -199,6 +204,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         super.didMoveToWindow()
         if window == nil {
             stopFitting()
+            cancelShapeHold()
         }
     }
 
@@ -332,11 +338,13 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         _ = activeFingerCount(event: event, removing: touches)
         guard let touch = activeTouch, touches.contains(touch) else { return }
-        for sample in event?.coalescedTouches(for: touch) ?? [touch] {
-            updateEdit(sample)
-        }
-        if let draft {
-            _ = draft.append(worldPoint(for: touch), minDistance: 0)
+        if snappedShape == nil {
+            for sample in event?.coalescedTouches(for: touch) ?? [touch] {
+                updateEdit(sample)
+            }
+            if let draft {
+                _ = draft.append(worldPoint(for: touch), minDistance: 0)
+            }
         }
         let ink = draft.map { InkStroke(draft: $0) }
         let removed = erased
@@ -578,6 +586,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     private func beginEdit(_ touch: UITouch) {
         stopFitting()
+        cancelShapeHold()
         activeTouch = touch
         let point = worldPoint(for: touch)
         if touch.type == .direct {
@@ -596,9 +605,11 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             switch tool {
             case .pencil:
                 draft = StrokeDraft(at: point, color: inkColor, width: inkWidth)
+                holdAnchorScreen = touch.preciseLocation(in: self)
                 setCanvasNeedsDisplay()
             case .highlighter:
                 draft = StrokeDraft(at: point, color: inkColor, width: highlighterWidth, highlighterColor: highlighterColor)
+                holdAnchorScreen = touch.preciseLocation(in: self)
                 setCanvasNeedsDisplay()
             case .eraser:
                 erase(from: point, to: point)
@@ -610,10 +621,35 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private func updateEdit(_ touch: UITouch) {
         let point = worldPoint(for: touch)
         if let draft {
+            if let snappedShape {
+                let adjusted = snappedShape.adjusted(toCurrentPoint: point, zoom: zoom)
+                if adjusted != snappedShape {
+                    self.snappedShape = adjusted
+                    draft.applyGeometricPoints(adjusted.strokePoints(zoom: zoom))
+                    setCanvasNeedsDisplay()
+                }
+                return
+            }
+
             let isFinal = touch.phase == .ended || touch.phase == .cancelled
             let minDistance: CGFloat = isFinal ? 0 : 1.75 / max(zoom, 0.25)
             if draft.append(point, minDistance: minDistance) != nil {
                 setCanvasNeedsDisplay()
+            }
+
+            if !isFinal {
+                let screenPt = touch.preciseLocation(in: self)
+                if let anchor = holdAnchorScreen {
+                    if hypot(screenPt.x - anchor.x, screenPt.y - anchor.y) > Self.shapeHoldMoveTolerance {
+                        holdAnchorScreen = screenPt
+                        scheduleShapeHoldTimer()
+                    } else if shapeHoldTimer == nil, draft.points.count >= 4 {
+                        scheduleShapeHoldTimer()
+                    }
+                } else {
+                    holdAnchorScreen = screenPt
+                    scheduleShapeHoldTimer()
+                }
             }
         } else if let previous = lastEraserPoint {
             erase(from: previous, to: point)
@@ -626,7 +662,43 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    private func scheduleShapeHoldTimer() {
+        shapeHoldTimer?.invalidate()
+        shapeHoldTimer = Timer.scheduledTimer(withTimeInterval: Self.shapeHoldDelay, repeats: false) { [weak self] _ in
+            self?.attemptShapeSnap()
+        }
+    }
+
+    private func cancelShapeHold() {
+        shapeHoldTimer?.invalidate()
+        shapeHoldTimer = nil
+        holdAnchorScreen = nil
+        snappedShape = nil
+    }
+
+    private func attemptShapeSnap() {
+        shapeHoldTimer = nil
+        guard snappedShape == nil,
+              let touch = activeTouch,
+              touch.type != .direct,
+              let draft else {
+            return
+        }
+        guard let recognized = ShapeSnapper.recognize(
+            points: draft.points,
+            zoom: zoom,
+            highlighterOnly: draft.isHighlighter
+        ) else {
+            return
+        }
+        snappedShape = recognized
+        draft.applyGeometricPoints(recognized.strokePoints(zoom: zoom))
+        setCanvasNeedsDisplay()
+        feedback.impactOccurred()
+    }
+
     private func cancelEdit() {
+        cancelShapeHold()
         fingerTouches = fingerTouches.filter { $0.phase != .ended && $0.phase != .cancelled }
         guard activeTouch != nil else { return }
         let needsCanvasRedraw = draft != nil || !erased.isEmpty || isTransformingSelection
