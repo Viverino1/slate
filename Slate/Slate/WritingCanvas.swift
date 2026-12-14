@@ -52,7 +52,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var holdAnchorScreen: CGPoint?
     private var snappedShape: SnapShapeKind?
     private var erased: Set<UUID> = []
-    private var erasedPageIDs: Set<UUID> = []
+    private var pendingPDFErasePatches: [UUID: PDFImporter.LivePDFErasePatch] = [:]
     private var pdfEraseBuffers: [UUID: PDFImporter.PDFObjectEraseBuffer] = [:]
     private var lastEraserPoint: CGPoint?
     private var selectedIDs: Set<UUID> = [] {
@@ -247,7 +247,13 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private func makeMetalFrame() -> CanvasMetalFrame {
         let dark = traitCollection.userInterfaceStyle == .dark
         let hiddenStrokes = isTransformingSelection ? erased.union(selectedIDs) : erased
-        let hiddenPages = isTransformingSelection ? selectedPageIDs.union(erasedPageIDs) : erasedPageIDs
+        // Coalesced Pencil samples can touch the same texture before the next frame.
+        for (pageID, patch) in pendingPDFErasePatches {
+            guard let buffer = pdfEraseBuffers[pageID] else { continue }
+            metalView?.applyLivePDFErase(patch: patch, bytes: buffer.bytes)
+        }
+        pendingPDFErasePatches.removeAll(keepingCapacity: true)
+        let hiddenPages = isTransformingSelection ? selectedPageIDs : []
         var overriddenPages: [UUID: CanvasPDFPage] = [:]
         if isTransformingSelection && !selectedCutouts.isEmpty {
             for item in selectedCutouts {
@@ -402,13 +408,14 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         }
         let ink = draft.map { InkStroke(draft: $0) }
         let removed = erased
-        let removedPages = erasedPageIDs
+        var removedPages: Set<UUID> = []
         let finalizedPDFErases: [(sourceID: UUID, erasedSource: CanvasPDFPage, bytes: [UInt8], width: Int, height: Int)] = pdfEraseBuffers.compactMap { id, buffer in
-            guard !removedPages.contains(id),
-                  buffer.didModify,
-                  let finalized = buffer.finalizeErasedPage() else {
+            guard buffer.didModify else { return nil }
+            if buffer.isCompletelyEmpty {
+                removedPages.insert(id)
                 return nil
             }
+            guard let finalized = buffer.finalizeErasedPage() else { return nil }
             return (sourceID: id, erasedSource: finalized, bytes: buffer.bytes, width: buffer.width, height: buffer.height)
         }
         pdfEraseBuffers.removeAll()
@@ -777,18 +784,17 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         cancelShapeHold()
         fingerTouches = fingerTouches.filter { $0.phase != .ended && $0.phase != .cancelled }
         guard activeTouch != nil else { return }
-        let cancelledPDFIDs = Set(pdfEraseBuffers.keys)
+        let cancelledPDFErase = !pdfEraseBuffers.isEmpty
         let needsCanvasRedraw = draft != nil
             || !erased.isEmpty
-            || !erasedPageIDs.isEmpty
-            || !cancelledPDFIDs.isEmpty
+            || cancelledPDFErase
             || isTransformingSelection
         activeTouch = nil
         draft = nil
         erased.removeAll()
-        erasedPageIDs.removeAll()
+        pendingPDFErasePatches.removeAll(keepingCapacity: true)
         pdfEraseBuffers.removeAll()
-        metalView?.clearLivePDFErases(cancellingPageIDs: cancelledPDFIDs)
+        metalView?.clearLivePDFErases()
         lastEraserPoint = nil
         updateEraserCursorLayer()
         selectionAction = nil
@@ -880,27 +886,14 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                     let page = session.pdfPages[index]
                     let pageBox = page.frame
                     guard pageBox.intersects(lassoBounds) else { continue }
-                    let containsCorner = corners(of: pageBox).contains { lassoPath.contains($0) }
-                    let containsCenter = lassoPath.contains(CGPoint(x: pageBox.midX, y: pageBox.midY))
-                    if page.isCutout {
-                        if containsCorner || containsCenter {
-                            selectedPageIDs.insert(page.id)
-                            continue
-                        }
-                    } else {
-                        let coversMajorSpan = containsCenter && (
-                            lassoBounds.width >= pageBox.width * 0.45 || lassoBounds.height >= pageBox.height * 0.45
-                        )
-                        if containsCorner || coversMajorSpan {
-                            selectedPageIDs.insert(page.id)
-                            continue
-                        }
-                    }
-                    let sourcePDFData = page.sourcePageIndex != nil ? session.pdfDocuments[page.sourceDocumentID ?? page.documentID] : nil
-                    if let extracted = PDFImporter.extractCutout(from: page, lassoWorldPoints: points, pdfData: sourcePDFData) {
-                        selectedCutouts.append((sourceID: page.id, erasedSource: extracted.erasedPage, cutout: extracted.cutout))
-                    } else if !page.isCutout, selectedIDs.isEmpty, containsCenter {
+                    if !page.isCutout, corners(of: pageBox).allSatisfy({ lassoPath.contains($0) }) {
                         selectedPageIDs.insert(page.id)
+                    } else if let extracted = PDFImporter.extractCutout(from: page, lassoWorldPoints: points) {
+                        if let erasedPage = extracted.erasedPage {
+                            selectedCutouts.append((sourceID: page.id, erasedSource: erasedPage, cutout: extracted.cutout))
+                        } else {
+                            selectedPageIDs.insert(page.id)
+                        }
                     }
                 }
             } else {
@@ -1306,7 +1299,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
         for index in grid.pageIndices(in: sweepBounds) {
             let page = session.pdfPages[index]
-            guard !erasedPageIDs.contains(page.id), page.frame.intersects(sweepBounds) else { continue }
+            guard page.frame.intersects(sweepBounds) else { continue }
             let buffer = pdfEraseBuffers[page.id] ?? {
                 guard let created = PDFImporter.PDFObjectEraseBuffer(page: page) else { return nil }
                 pdfEraseBuffers[page.id] = created
@@ -1316,10 +1309,10 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                   let patch = buffer.eraseCapsule(from: start, to: end, radius: radius) else {
                 continue
             }
-            if buffer.isCompletelyEmpty {
-                erasedPageIDs.insert(page.id)
+            if let previous = pendingPDFErasePatches[page.id] {
+                pendingPDFErasePatches[page.id]?.dirtyRect = previous.dirtyRect.union(patch.dirtyRect)
             } else {
-                metalView?.applyLivePDFErase(patch: patch) { buffer.bytes }
+                pendingPDFErasePatches[page.id] = patch
             }
             hitAny = true
         }

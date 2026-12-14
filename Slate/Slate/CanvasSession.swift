@@ -132,6 +132,7 @@ nonisolated struct EncodedPDFPage: Codable, Sendable {
     var cleanupProfile: PDFCleanupProfile?
     var erasedPolygons: [[CGPoint]]?
     var erasedCutouts: [PDFErasedCutout]?
+    var erasedInkRegions: [CGRect]?
     var sourceUVRect: CGRect?
 }
 
@@ -1021,6 +1022,7 @@ final class CanvasPDFPage: Identifiable {
     let cleanupProfile: PDFCleanupProfile?
     let erasedPolygons: [[CGPoint]]
     let erasedCutouts: [PDFErasedCutout]
+    let erasedInkRegions: [CGRect]
     let sourceUVRect: CGRect?
 
     var pngData: Data { storage.pngData }
@@ -1039,6 +1041,7 @@ final class CanvasPDFPage: Identifiable {
         cleanupProfile: PDFCleanupProfile? = nil,
         erasedPolygons: [[CGPoint]] = [],
         erasedCutouts: [PDFErasedCutout] = [],
+        erasedInkRegions: [CGRect] = [],
         sourceUVRect: CGRect? = nil
     ) {
         self.id = id
@@ -1053,6 +1056,7 @@ final class CanvasPDFPage: Identifiable {
         self.cleanupProfile = cleanupProfile
         self.erasedPolygons = erasedPolygons
         self.erasedCutouts = erasedCutouts
+        self.erasedInkRegions = erasedInkRegions
         self.sourceUVRect = sourceUVRect
     }
 
@@ -1069,6 +1073,7 @@ final class CanvasPDFPage: Identifiable {
         cleanupProfile: PDFCleanupProfile? = nil,
         erasedPolygons: [[CGPoint]] = [],
         erasedCutouts: [PDFErasedCutout] = [],
+        erasedInkRegions: [CGRect] = [],
         sourceUVRect: CGRect? = nil
     ) {
         self.id = id
@@ -1083,6 +1088,7 @@ final class CanvasPDFPage: Identifiable {
         self.cleanupProfile = cleanupProfile
         self.erasedPolygons = erasedPolygons
         self.erasedCutouts = erasedCutouts
+        self.erasedInkRegions = erasedInkRegions
         self.sourceUVRect = sourceUVRect
     }
 
@@ -1100,6 +1106,7 @@ final class CanvasPDFPage: Identifiable {
             cleanupProfile: cleanupProfile,
             erasedPolygons: erasedPolygons,
             erasedCutouts: erasedCutouts,
+            erasedInkRegions: erasedInkRegions,
             sourceUVRect: sourceUVRect
         )
     }
@@ -1115,8 +1122,8 @@ final class CanvasPDFPage: Identifiable {
         var transformedFrame = CGRect(
             x: anchor.x + (frame.minX - anchor.x) * scale + translation.x,
             y: anchor.y + (frame.minY - anchor.y) * scale + translation.y,
-            width: max(frame.width * scale, 4),
-            height: max(frame.height * scale, 4)
+            width: isCutout ? frame.width * scale : max(frame.width * scale, 4),
+            height: isCutout ? frame.height * scale : max(frame.height * scale, 4)
         ).standardized
         let extraTurns = ((quarterTurnsClockwise % 4) + 4) % 4
         if extraTurns != 0 {
@@ -1151,6 +1158,7 @@ final class CanvasPDFPage: Identifiable {
             cleanupProfile: cleanupProfile,
             erasedPolygons: erasedPolygons,
             erasedCutouts: erasedCutouts,
+            erasedInkRegions: erasedInkRegions,
             sourceUVRect: sourceUVRect
         )
     }
@@ -1233,6 +1241,7 @@ final class CanvasSession {
                 cleanupProfile: $0.cleanupProfile,
                 erasedPolygons: $0.erasedPolygons ?? [],
                 erasedCutouts: $0.erasedCutouts ?? [],
+                erasedInkRegions: $0.erasedInkRegions ?? [],
                 sourceUVRect: $0.sourceUVRect
             )
         }
@@ -1281,6 +1290,7 @@ final class CanvasSession {
                     cleanupProfile: $0.cleanupProfile,
                     erasedPolygons: $0.erasedPolygons.isEmpty ? nil : $0.erasedPolygons,
                     erasedCutouts: $0.erasedCutouts.isEmpty ? nil : $0.erasedCutouts,
+                    erasedInkRegions: $0.erasedInkRegions.isEmpty ? nil : $0.erasedInkRegions,
                     sourceUVRect: $0.sourceUVRect
                 )
             },
