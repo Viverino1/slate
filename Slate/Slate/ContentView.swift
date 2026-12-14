@@ -14,6 +14,7 @@ struct ContentView: View {
     @State private var surface = CanvasReference()
     @State private var menuModel = CanvasMenuModel()
     @State private var showPDFImporter = false
+    @State private var pendingImportWorldPoint: CGPoint?
     @State private var importProgress: (completed: Int, total: Int)?
     @State private var importErrorMessage: String?
     @AppStorage(SlateApp.showFPSKey) private var showFPSCounter = false
@@ -42,6 +43,8 @@ struct ContentView: View {
                 isImportingPDF: importProgress != nil,
                 canFit: !session.inkBounds.isNull,
                 onImportPDF: {
+                    let screenAnchor = menuModel.pastePoint
+                    pendingImportWorldPoint = screenAnchor.flatMap { surface.canvas?.worldPoint(at: $0) }
                     menuModel.pastePoint = nil
                     showPDFImporter = true
                 }
@@ -93,9 +96,12 @@ struct ContentView: View {
         ) { result in
             switch result {
             case .success(let urls):
+                let importAnchor = pendingImportWorldPoint
+                pendingImportWorldPoint = nil
                 guard let url = urls.first else { return }
-                startPDFImport(from: url)
+                startPDFImport(from: url, anchorWorldPoint: importAnchor)
             case .failure(let error):
+                pendingImportWorldPoint = nil
                 importErrorMessage = error.localizedDescription
             }
         }
@@ -120,12 +126,12 @@ struct ContentView: View {
         )
     }
 
-    private func startPDFImport(from url: URL) {
+    private func startPDFImport(from url: URL, anchorWorldPoint: CGPoint?) {
         guard importProgress == nil else { return }
         importProgress = (0, 0)
         Task {
             do {
-                let pages = try await PDFImporter.importPDF(at: url) { completed, total in
+                let importedDocument = try await PDFImporter.importPDF(at: url) { completed, total in
                     Task { @MainActor in
                         if importProgress != nil {
                             importProgress = (completed, total)
@@ -135,7 +141,11 @@ struct ContentView: View {
                 importProgress = nil
                 let visibleRect = surface.canvas?.visibleWritingWorldRect
                     ?? CGRect(origin: session.viewport.origin, size: CGSize(width: 760 / session.viewport.zoom, height: 900 / session.viewport.zoom))
-                if let firstPage = session.importPDFPages(pages, visibleWorldRect: visibleRect) {
+                if let firstPage = session.importPDFPages(
+                    importedDocument,
+                    visibleWorldRect: visibleRect,
+                    anchorWorldPoint: anchorWorldPoint
+                ) {
                     surface.canvas?.revealImportedPage(firstPage)
                 }
             } catch {

@@ -854,16 +854,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                 lassoPath.closeSubpath()
                 let lassoBounds = lassoPath.boundingBoxOfPath
                 let grid = ensureGrid()
-                selectedIDs = Set(grid.strokeIndices(in: lassoBounds).compactMap { index in
-                    let stroke = session.strokes[index]
-                    guard stroke.bounds.intersects(lassoBounds) else { return nil }
-                    let center = CGPoint(x: stroke.bounds.midX, y: stroke.bounds.midY)
-                    if lassoPath.contains(center) {
-                        return stroke.id
-                    }
-                    let insideCount = stroke.points.reduce(0) { $0 + (lassoPath.contains($1) ? 1 : 0) }
-                    return insideCount >= max(1, (stroke.points.count + 2) / 3) ? stroke.id : nil
-                })
+                selectedIDs = selectInkObjects(forLasso: lassoPath, bounds: lassoBounds, grid: grid)
                 selectedPageIDs = []
                 selectedCutouts = []
                 for index in grid.pageIndices(in: lassoBounds) {
@@ -886,7 +877,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                             continue
                         }
                     }
-                    if let extracted = PDFImporter.extractCutout(from: page, lassoWorldPoints: points) {
+                    let sourcePDFData = page.sourcePageIndex != nil ? session.pdfDocuments[page.sourceDocumentID ?? page.documentID] : nil
+                    if let extracted = PDFImporter.extractCutout(from: page, lassoWorldPoints: points, pdfData: sourcePDFData) {
                         selectedCutouts.append((sourceID: page.id, erasedSource: extracted.erasedPage, cutout: extracted.cutout))
                     } else if !page.isCutout, selectedIDs.isEmpty, containsCenter {
                         selectedPageIDs.insert(page.id)
@@ -940,6 +932,134 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    func selectInkObjects(
+        forLasso lassoPath: CGPath,
+        bounds lassoBounds: CGRect,
+        grid: SpatialGrid
+    ) -> Set<UUID> {
+        var seedIndices = Set<Int>()
+        for index in grid.strokeIndices(in: lassoBounds) {
+            let stroke = session.strokes[index]
+            guard stroke.bounds.intersects(lassoBounds) else { continue }
+            let center = CGPoint(x: stroke.bounds.midX, y: stroke.bounds.midY)
+            if lassoPath.contains(center) {
+                seedIndices.insert(index)
+                continue
+            }
+            let points = stroke.points
+            var insideCount = 0
+            var insideArcLength: CGFloat = 0
+            for idx in 0..<points.count {
+                let p = points[idx]
+                let inside = lassoPath.contains(p)
+                if inside {
+                    insideCount += 1
+                }
+                if idx > 0 {
+                    let prev = points[idx - 1]
+                    let mid = CGPoint(x: (prev.x + p.x) * 0.5, y: (prev.y + p.y) * 0.5)
+                    if inside || lassoPath.contains(mid) {
+                        insideArcLength += hypot(p.x - prev.x, p.y - prev.y)
+                    }
+                }
+            }
+            let isLongLine = max(stroke.bounds.width, stroke.bounds.height) >= 180
+            if insideCount >= max(1, (points.count + 2) / 3)
+                || (isLongLine && insideCount >= 4 && insideArcLength >= 36) {
+                seedIndices.insert(index)
+            }
+        }
+
+        // Only add directly touching / basically touching strokes (1-hop from lassoed strokes)
+        // so letters (t, x, +, H) stay whole without chaining across an entire body of strokes.
+        var selectedIndices = seedIndices
+        for idx in seedIndices {
+            let a = session.strokes[idx]
+            guard !a.isHighlighter else { continue }
+            let queryPad = a.width * 0.5 + 8
+            for candIdx in grid.strokeIndices(in: a.bounds.insetBy(dx: -queryPad, dy: -queryPad)) {
+                guard !selectedIndices.contains(candIdx) else { continue }
+                let b = session.strokes[candIdx]
+                guard !b.isHighlighter else { continue }
+                let tol = (a.width + b.width) * 0.5 + 1.2
+                if a.bounds.insetBy(dx: -tol, dy: -tol).intersects(b.bounds),
+                   Self.strokesIntersect(a, b, tolerance: tol) {
+                    selectedIndices.insert(candIdx)
+                }
+            }
+        }
+
+        return Set(selectedIndices.map { session.strokes[$0].id })
+    }
+
+    private static func strokesIntersect(_ a: InkStroke, _ b: InkStroke, tolerance: CGFloat) -> Bool {
+        let ptsA = a.points
+        let ptsB = b.points
+        guard !ptsA.isEmpty, !ptsB.isEmpty else { return false }
+        let tolSq = tolerance * tolerance
+
+        let segACount = max(1, ptsA.count - 1)
+        let segBCount = max(1, ptsB.count - 1)
+        for i in 0..<segACount {
+            let a0 = ptsA[i]
+            let a1 = i + 1 < ptsA.count ? ptsA[i + 1] : a0
+            let aMinX = min(a0.x, a1.x) - tolerance
+            let aMaxX = max(a0.x, a1.x) + tolerance
+            let aMinY = min(a0.y, a1.y) - tolerance
+            let aMaxY = max(a0.y, a1.y) + tolerance
+            for j in 0..<segBCount {
+                let b0 = ptsB[j]
+                let b1 = j + 1 < ptsB.count ? ptsB[j + 1] : b0
+                if max(b0.x, b1.x) < aMinX || min(b0.x, b1.x) > aMaxX
+                    || max(b0.y, b1.y) < aMinY || min(b0.y, b1.y) > aMaxY {
+                    continue
+                }
+                if segmentDistanceSquared(a0, a1, b0, b1) <= tolSq {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func segmentDistanceSquared(_ p1: CGPoint, _ q1: CGPoint, _ p2: CGPoint, _ q2: CGPoint) -> CGFloat {
+        let d1x = q1.x - p1.x, d1y = q1.y - p1.y
+        let d2x = q2.x - p2.x, d2y = q2.y - p2.y
+        let rx = p1.x - p2.x, ry = p1.y - p2.y
+        let a = d1x * d1x + d1y * d1y
+        let e = d2x * d2x + d2y * d2y
+        let f = d2x * rx + d2y * ry
+        var s: CGFloat = 0
+        var t: CGFloat = 0
+        if a <= 1e-9 && e <= 1e-9 {
+            return rx * rx + ry * ry
+        } else if a <= 1e-9 {
+            t = max(0, min(1, f / e))
+        } else {
+            let c = d1x * rx + d1y * ry
+            if e <= 1e-9 {
+                s = max(0, min(1, -c / a))
+            } else {
+                let b = d1x * d2x + d1y * d2y
+                let denom = a * e - b * b
+                if abs(denom) > 1e-9 {
+                    s = max(0, min(1, (b * f - c * e) / denom))
+                }
+                t = (b * s + f) / e
+                if t < 0 {
+                    t = 0
+                    s = max(0, min(1, -c / a))
+                } else if t > 1 {
+                    t = 1
+                    s = max(0, min(1, (b - c) / a))
+                }
+            }
+        }
+        let cx = rx + d1x * s - d2x * t
+        let cy = ry + d1y * s - d2y * t
+        return cx * cx + cy * cy
+    }
+
     private func selectedStrokes() -> [InkStroke] {
         session.strokes.filter { selectedIDs.contains($0.id) }
     }
@@ -977,7 +1097,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         let strokes = selectedStrokes()
         let pages = selectedPages() + selectedCutouts.map(\.cutout)
         guard !strokes.isEmpty || !pages.isEmpty else { return }
-        HandwritingClipboard.shared.copy(strokes: strokes, pages: pages)
+        HandwritingClipboard.shared.copy(strokes: strokes, pages: pages, pdfDocuments: session.pdfDocuments)
         selectedIDs.removeAll()
         selectedPageIDs.removeAll()
         selectedCutouts.removeAll()
@@ -1016,7 +1136,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         hidePasteMenu()
         let pasted = HandwritingClipboard.shared.pasteContent(centeredAt: worldPoint(at: anchor))
         guard !pasted.strokes.isEmpty || !pasted.pages.isEmpty else { return }
-        session.insert(strokes: pasted.strokes, pages: pasted.pages)
+        session.insert(strokes: pasted.strokes, pages: pasted.pages, pdfDocuments: pasted.pdfDocuments)
         drawingRevision = session.revision
         selectedIDs = Set(pasted.strokes.map(\.id))
         selectedPageIDs = Set(pasted.pages.map(\.id))
@@ -1197,7 +1317,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         worldPoint(at: touch.preciseLocation(in: self))
     }
 
-    private func worldPoint(at point: CGPoint) -> CGPoint {
+    func worldPoint(at point: CGPoint) -> CGPoint {
         CGPoint(x: point.x / zoom + camera.x, y: point.y / zoom + camera.y)
     }
 }

@@ -251,6 +251,11 @@ struct ToolDock: View {
                         guard activePopover == .picker else { return nil }
                         return hitPickerTool(at: globalPoint)
                     },
+                    isGlobalPointOverTool: { globalPoint, choice in
+                        guard activePopover == .picker,
+                              let rect = pickerButtonFrames[choice] else { return false }
+                        return rect.insetBy(dx: -8, dy: -20).contains(globalPoint)
+                    },
                     onHoverToolChange: { next in
                         withAnimation(.spring(response: 0.22, dampingFraction: 0.7)) {
                             hoveredTool = next
@@ -314,9 +319,7 @@ struct ToolDock: View {
     private func hitPickerTool(at globalPoint: CGPoint) -> WritingTool? {
         var bestTool: WritingTool?
         var bestDistSq = CGFloat.greatestFiniteMagnitude
-        for (choice, rect) in pickerButtonFrames {
-            let expanded = rect.insetBy(dx: -8, dy: -20)
-            guard expanded.contains(globalPoint) else { continue }
+        for (choice, rect) in pickerButtonFrames where !rect.isEmpty {
             let dx = globalPoint.x - rect.midX
             let dy = globalPoint.y - rect.midY
             let distSq = dx * dx + dy * dy
@@ -357,16 +360,19 @@ struct ToolDock: View {
             toolModeOptionButton(choice: .highlighter, label: "Highlighter") {
                 HighlighterMarkerIcon(tipColor: activeHighlighterColor)
             }
-            toolModeOptionButton(choice: .eraser, label: "Eraser") {
-                Image(systemName: eraserMode == .stroke ? "scribble.variable" : "eraser.fill")
-                    .font(.system(size: 18, weight: .medium))
-            }
             toolModeOptionButton(choice: .lasso, label: "Lasso") {
                 Image(systemName: "lasso")
                     .font(.system(size: 18, weight: .medium))
             }
+            toolModeOptionButton(choice: .eraser, label: "Eraser") {
+                Image(systemName: eraserMode == .stroke ? "scribble.variable" : "eraser.fill")
+                    .font(.system(size: 18, weight: .medium))
+            }
         }
         .padding(10)
+        .onDisappear {
+            pickerButtonFrames.removeAll()
+        }
     }
 
     @ViewBuilder
@@ -458,7 +464,7 @@ struct ToolDock: View {
         @ViewBuilder icon: () -> IconContent
     ) -> some View {
         let isHovered = hoveredTool == choice
-        let selected = tool == choice
+        let selected = (hoveredTool ?? tool) == choice
         let fillOpacity: CGFloat = isHovered ? 0.22 : (selected ? 0.12 : 0)
         return ZStack {
             icon()
@@ -646,6 +652,7 @@ private struct PencilTriggerView: UIViewRepresentable {
     var enableForcePress = true
     var onTouchDown: (() -> Void)? = nil
     var toolForGlobalPoint: ((CGPoint) -> WritingTool?)? = nil
+    var isGlobalPointOverTool: ((CGPoint, WritingTool) -> Bool)? = nil
     var onHoverToolChange: ((WritingTool?) -> Void)? = nil
     var onHoverHoldTool: ((WritingTool) -> Void)? = nil
     var onSlideEnd: ((CGPoint, Bool) -> Void)? = nil
@@ -667,6 +674,7 @@ private struct PencilTriggerView: UIViewRepresentable {
         view.enableForcePress = enableForcePress
         view.onTouchDown = onTouchDown
         view.toolForGlobalPoint = toolForGlobalPoint
+        view.isGlobalPointOverTool = isGlobalPointOverTool
         view.onHoverToolChange = onHoverToolChange
         view.onHoverHoldTool = onHoverHoldTool
         view.onSlideEnd = onSlideEnd
@@ -680,6 +688,7 @@ final class PencilPressControl: UIView {
     var enableForcePress = true
     var onTouchDown: (() -> Void)?
     var toolForGlobalPoint: ((CGPoint) -> WritingTool?)?
+    var isGlobalPointOverTool: ((CGPoint, WritingTool) -> Bool)?
     var onHoverToolChange: ((WritingTool?) -> Void)?
     var onHoverHoldTool: ((WritingTool) -> Void)?
     var onSlideEnd: ((CGPoint, Bool) -> Void)?
@@ -765,28 +774,38 @@ final class PencilPressControl: UIView {
         if didSlideOut, let toolForGlobalPoint {
             let global = convert(local, to: nil)
             let nextHover = toolForGlobalPoint(global)
+            let overToolButton = nextHover.map { isGlobalPointOverTool?(global, $0) ?? true } ?? false
             if nextHover != currentHoverTool {
                 currentHoverTool = nextHover
                 cancelHoverHold()
                 onHoverToolChange?(nextHover)
-                if let hovered = nextHover, hovered != .lasso, onHoverHoldTool != nil {
-                    hoverHoldTask = Task { @MainActor [weak self] in
-                        try? await Task.sleep(for: .milliseconds(420))
-                        guard let self,
-                              !Task.isCancelled,
-                              self.touchStart != nil,
-                              !self.didTriggerOptions,
-                              self.currentHoverTool == hovered else { return }
-                        self.hoverHoldTask = nil
-                        self.holdTask?.cancel()
-                        self.holdTask = nil
-                        self.didTriggerOptions = true
-                        self.currentHoverTool = nil
-                        self.feedback.impactOccurred()
-                        self.onHoverHoldTool?(hovered)
-                    }
+                if let hovered = nextHover, hovered != .lasso, overToolButton {
+                    scheduleHoverHold(for: hovered)
                 }
+            } else if !overToolButton {
+                cancelHoverHold()
+            } else if let hovered = nextHover, hovered != .lasso, hoverHoldTask == nil {
+                scheduleHoverHold(for: hovered)
             }
+        }
+    }
+
+    private func scheduleHoverHold(for hovered: WritingTool) {
+        guard onHoverHoldTool != nil else { return }
+        hoverHoldTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(420))
+            guard let self,
+                  !Task.isCancelled,
+                  self.touchStart != nil,
+                  !self.didTriggerOptions,
+                  self.currentHoverTool == hovered else { return }
+            self.hoverHoldTask = nil
+            self.holdTask?.cancel()
+            self.holdTask = nil
+            self.didTriggerOptions = true
+            self.currentHoverTool = nil
+            self.feedback.impactOccurred()
+            self.onHoverHoldTool?(hovered)
         }
     }
 

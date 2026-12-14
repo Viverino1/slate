@@ -9,6 +9,7 @@ final class HandwritingClipboard {
     private struct CopiedContent {
         let strokes: [EncodedStroke]
         let pages: [CanvasPDFPage]
+        let pdfDocuments: [UUID: Data]
         let center: CGPoint
     }
 
@@ -19,7 +20,7 @@ final class HandwritingClipboard {
 
     var hasInk: Bool { copiedContent != nil }
 
-    func copy(strokes: [InkStroke], pages: [CanvasPDFPage] = []) {
+    func copy(strokes: [InkStroke], pages: [CanvasPDFPage] = [], pdfDocuments: [UUID: Data] = [:]) {
         guard !strokes.isEmpty || !pages.isEmpty else { return }
         var box = strokes.reduce(CGRect.null) { $0.union($1.bounds) }
         box = pages.reduce(box) { $0.union($1.frame) }
@@ -34,9 +35,16 @@ final class HandwritingClipboard {
                 smooth: $0.smooth ? nil : false
             )
         }
+        var referencedDocs: [UUID: Data] = [:]
+        for page in pages {
+            if let docID = page.sourceDocumentID, let data = pdfDocuments[docID] {
+                referencedDocs[docID] = data
+            }
+        }
         copiedContent = CopiedContent(
             strokes: encodedStrokes,
             pages: pages,
+            pdfDocuments: referencedDocs,
             center: CGPoint(x: box.midX, y: box.midY)
         )
 
@@ -63,8 +71,8 @@ final class HandwritingClipboard {
         }
     }
 
-    func pasteContent(centeredAt targetCenter: CGPoint) -> (strokes: [InkStroke], pages: [CanvasPDFPage]) {
-        guard let copiedContent else { return ([], []) }
+    func pasteContent(centeredAt targetCenter: CGPoint) -> (strokes: [InkStroke], pages: [CanvasPDFPage], pdfDocuments: [UUID: Data]) {
+        guard let copiedContent else { return ([], [], [:]) }
         let offset = CGPoint(x: targetCenter.x - copiedContent.center.x, y: targetCenter.y - copiedContent.center.y)
         let strokes = copiedContent.strokes.compactMap { encoded in
             let shifted = encoded.points.map { CGPoint(x: $0.x + offset.x, y: $0.y + offset.y) }
@@ -77,7 +85,7 @@ final class HandwritingClipboard {
             )
         }
         let pages = Self.clonePages(copiedContent.pages, offset: offset)
-        return (strokes, pages)
+        return (strokes, pages, copiedContent.pdfDocuments)
     }
 
     static func duplicate(

@@ -114,6 +114,16 @@ nonisolated struct EncodedStroke: Codable, Sendable {
     }
 }
 
+nonisolated struct EncodedPDFDocument: Codable, Sendable {
+    var id: UUID
+    var pdfData: Data
+}
+
+nonisolated struct PDFErasedCutout: Codable, Sendable, Equatable {
+    var uvRect: CGRect
+    var maskPNGData: Data
+}
+
 nonisolated struct EncodedPDFPage: Codable, Sendable {
     var id: UUID
     var documentID: UUID?
@@ -122,20 +132,33 @@ nonisolated struct EncodedPDFPage: Codable, Sendable {
     var isCutout: Bool?
     var color: InkColor?
     var pngData: Data
+    var sourceDocumentID: UUID?
+    var sourcePageIndex: Int?
+    var cleanupProfile: PDFCleanupProfile?
+    var erasedPolygons: [[CGPoint]]?
+    var erasedCutouts: [PDFErasedCutout]?
+    var sourceUVRect: CGRect?
 }
 
 nonisolated struct DrawingSnapshot: Codable, Sendable {
     var strokes: [EncodedStroke] = []
     var pdfPages: [EncodedPDFPage] = []
+    var pdfDocuments: [EncodedPDFDocument] = []
     var viewport = CanvasViewport()
 
     private enum CodingKeys: String, CodingKey {
-        case strokes, pdfPages, viewport
+        case strokes, pdfPages, pdfDocuments, viewport
     }
 
-    init(strokes: [EncodedStroke] = [], pdfPages: [EncodedPDFPage] = [], viewport: CanvasViewport = CanvasViewport()) {
+    init(
+        strokes: [EncodedStroke] = [],
+        pdfPages: [EncodedPDFPage] = [],
+        pdfDocuments: [EncodedPDFDocument] = [],
+        viewport: CanvasViewport = CanvasViewport()
+    ) {
         self.strokes = strokes
         self.pdfPages = pdfPages
+        self.pdfDocuments = pdfDocuments
         self.viewport = viewport
     }
 
@@ -143,6 +166,7 @@ nonisolated struct DrawingSnapshot: Codable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         viewport = try container.decodeIfPresent(CanvasViewport.self, forKey: .viewport) ?? CanvasViewport()
         pdfPages = try container.decodeIfPresent([EncodedPDFPage].self, forKey: .pdfPages) ?? []
+        pdfDocuments = try container.decodeIfPresent([EncodedPDFDocument].self, forKey: .pdfDocuments) ?? []
         if let styled = try? container.decodeIfPresent([EncodedStroke].self, forKey: .strokes) {
             strokes = styled
         } else {
@@ -347,7 +371,7 @@ nonisolated final class StrokeDraft {
                 control: last,
                 to: midpoint,
                 radius: width * 0.5,
-                joinSegments: 6,
+                joinSegments: 10,
                 prevPoint: &liveSpinePoint,
                 prevDir: &liveDir,
                 into: &liveVertices
@@ -395,7 +419,7 @@ nonisolated final class StrokeDraft {
             if snappedPoints.count == 1 {
                 path.addLine(to: CGPoint(x: last.x + 0.01, y: last.y))
             }
-            liveVertices = StrokeTessellator.penTriangles(points: snappedPoints, width: width, smooth: false, capSegments: 10)
+            liveVertices = StrokeTessellator.penTriangles(points: snappedPoints, width: width, smooth: false, capSegments: 16)
         }
     }
 
@@ -415,15 +439,15 @@ nonisolated final class StrokeDraft {
         }
         let radius = width * 0.5
         if points.count == 1 {
-            StrokeTessellator.appendDisc(at: last, radius: radius, segments: 12, into: &result)
+            StrokeTessellator.appendDisc(at: last, radius: radius, segments: 16, into: &result)
             return result
         }
         var currentEnd = liveSpinePoint
         var currentDir = liveDir
-        StrokeTessellator.appendDisc(at: points[0], radius: radius, segments: 10, into: &result)
-        StrokeTessellator.appendSegment(from: currentEnd, to: last, radius: radius, joinSegments: 6, prevDir: &currentDir, into: &result)
+        StrokeTessellator.appendDisc(at: points[0], radius: radius, segments: 14, into: &result)
+        StrokeTessellator.appendSegment(from: currentEnd, to: last, radius: radius, joinSegments: 10, prevDir: &currentDir, into: &result)
         currentEnd = last
-        StrokeTessellator.appendDisc(at: currentEnd, radius: radius, segments: 10, into: &result)
+        StrokeTessellator.appendDisc(at: currentEnd, radius: radius, segments: 14, into: &result)
         return result
     }
 
@@ -515,6 +539,7 @@ nonisolated enum StrokeTessellator {
         }
     }
 
+    @discardableResult
     static func appendSegment(
         from a: CGPoint,
         to b: CGPoint,
@@ -522,27 +547,63 @@ nonisolated enum StrokeTessellator {
         joinSegments: Int,
         prevDir: inout CGPoint?,
         into vertices: inout [SIMD2<Float>]
-    ) {
+    ) -> Bool {
         let dx = b.x - a.x
         let dy = b.y - a.y
         let lenSq = dx * dx + dy * dy
-        guard lenSq > 0.0001 else { return }
+        guard lenSq > 0.0001 else { return false }
         let invLen = 1.0 / sqrt(lenSq)
         let dir = CGPoint(x: dx * invLen, y: dy * invLen)
-        if let prev = prevDir, prev.x * dir.x + prev.y * dir.y < 0.96 {
-            appendDisc(at: a, radius: radius, segments: joinSegments, into: &vertices)
-        }
-        prevDir = dir
-
         let nx = Float(-dir.y * radius)
         let ny = Float(dir.x * radius)
         let ax = Float(a.x), ay = Float(a.y)
         let bx = Float(b.x), by = Float(b.y)
+
+        // Fill the exterior wedge between consecutive segments so curved strokes never open radial V-notches.
+        if let prev = prevDir {
+            let dot = prev.x * dir.x + prev.y * dir.y
+            if dot < 0.99999 {
+                if dot < -0.9999 {
+                    appendDisc(at: a, radius: radius, segments: max(joinSegments, 8), into: &vertices)
+                } else {
+                    let cross = prev.x * dir.y - prev.y * dir.x
+                    let sign: Float = cross >= 0 ? -1 : 1
+                    let prevNx = Float(-prev.y * radius) * sign
+                    let prevNy = Float(prev.x * radius) * sign
+                    let nextNx = nx * sign
+                    let nextNy = ny * sign
+                    let center = SIMD2<Float>(ax, ay)
+                    let startPt = SIMD2<Float>(ax + prevNx, ay + prevNy)
+                    let endPt = SIMD2<Float>(ax + nextNx, ay + nextNy)
+                    let angle = Float(acos(min(max(dot, -1.0), 1.0)))
+                    let maxAnglePerStep = Float.pi / Float(max(joinSegments, 4))
+                    let arcSteps = max(1, Int(ceil(angle / maxAnglePerStep)))
+                    if arcSteps == 1 {
+                        vertices.append(contentsOf: [center, startPt, endPt])
+                    } else {
+                        let startAngle = atan2(prevNy, prevNx)
+                        let signedAngle = cross >= 0 ? angle : -angle
+                        let r = Float(radius)
+                        var prevArcPt = startPt
+                        for step in 1..<arcSteps {
+                            let theta = startAngle + signedAngle * (Float(step) / Float(arcSteps))
+                            let nextArcPt = SIMD2<Float>(ax + cos(theta) * r, ay + sin(theta) * r)
+                            vertices.append(contentsOf: [center, prevArcPt, nextArcPt])
+                            prevArcPt = nextArcPt
+                        }
+                        vertices.append(contentsOf: [center, prevArcPt, endPt])
+                    }
+                }
+            }
+        }
+        prevDir = dir
+
         let p0 = SIMD2<Float>(ax + nx, ay + ny)
         let p1 = SIMD2<Float>(bx + nx, by + ny)
         let p2 = SIMD2<Float>(bx - nx, by - ny)
         let p3 = SIMD2<Float>(ax - nx, ay - ny)
         vertices.append(contentsOf: [p0, p1, p2, p0, p2, p3])
+        return true
     }
 
     static func appendQuadraticPenCurve(
@@ -558,7 +619,7 @@ nonisolated enum StrokeTessellator {
         let midChord = CGPoint(x: (p0.x + p2.x) * 0.5, y: (p0.y + p2.y) * 0.5)
         let deviation = hypot(p1.x - midChord.x, p1.y - midChord.y)
         let length = hypot(p2.x - p0.x, p2.y - p0.y)
-        let steps = min(max(1, Int(ceil(max(deviation * 1.4, length / 8)))), 12)
+        let steps = min(max(1, Int(ceil(max(deviation * 1.8, length / 6)))), 16)
         for step in 1...steps {
             let t = CGFloat(step) / CGFloat(steps)
             let mt = 1 - t
@@ -566,8 +627,9 @@ nonisolated enum StrokeTessellator {
                 x: mt * mt * p0.x + 2 * mt * t * p1.x + t * t * p2.x,
                 y: mt * mt * p0.y + 2 * mt * t * p1.y + t * t * p2.y
             )
-            appendSegment(from: prevPoint, to: pt, radius: radius, joinSegments: joinSegments, prevDir: &prevDir, into: &vertices)
-            prevPoint = pt
+            if appendSegment(from: prevPoint, to: pt, radius: radius, joinSegments: joinSegments, prevDir: &prevDir, into: &vertices) {
+                prevPoint = pt
+            }
         }
     }
 
@@ -750,7 +812,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
             return StrokeTessellator.chiselTriangles(points: pts, width: width, smooth: smooth)
         }
         if zoom >= 0.42 {
-            return StrokeTessellator.penTriangles(points: points, width: width, smooth: smooth, capSegments: 10)
+            return StrokeTessellator.penTriangles(points: points, width: width, smooth: smooth, capSegments: 16)
         }
         if zoom >= 0.16 {
             return StrokeTessellator.penTriangles(points: mediumPoints ?? points, width: width, smooth: smooth, capSegments: 6)
@@ -1068,6 +1130,12 @@ final class CanvasPDFPage: Identifiable {
     let isCutout: Bool
     let color: InkColor
     let storage: MaskStorage
+    let sourceDocumentID: UUID?
+    let sourcePageIndex: Int?
+    let cleanupProfile: PDFCleanupProfile?
+    let erasedPolygons: [[CGPoint]]
+    let erasedCutouts: [PDFErasedCutout]
+    let sourceUVRect: CGRect?
 
     var pngData: Data { storage.pngData }
     var inkMask: CGImage? { storage.mask }
@@ -1079,7 +1147,13 @@ final class CanvasPDFPage: Identifiable {
         rotation: Int = 0,
         isCutout: Bool = false,
         color: InkColor = .adaptive,
-        pngData: Data
+        pngData: Data,
+        sourceDocumentID: UUID? = nil,
+        sourcePageIndex: Int? = nil,
+        cleanupProfile: PDFCleanupProfile? = nil,
+        erasedPolygons: [[CGPoint]] = [],
+        erasedCutouts: [PDFErasedCutout] = [],
+        sourceUVRect: CGRect? = nil
     ) {
         self.id = id
         self.documentID = documentID
@@ -1088,6 +1162,12 @@ final class CanvasPDFPage: Identifiable {
         self.isCutout = isCutout
         self.color = color
         self.storage = MaskStorage(pngData: pngData)
+        self.sourceDocumentID = sourceDocumentID
+        self.sourcePageIndex = sourcePageIndex
+        self.cleanupProfile = cleanupProfile
+        self.erasedPolygons = erasedPolygons
+        self.erasedCutouts = erasedCutouts
+        self.sourceUVRect = sourceUVRect
     }
 
     init(
@@ -1097,7 +1177,13 @@ final class CanvasPDFPage: Identifiable {
         rotation: Int = 0,
         isCutout: Bool = false,
         color: InkColor = .adaptive,
-        storage: MaskStorage
+        storage: MaskStorage,
+        sourceDocumentID: UUID? = nil,
+        sourcePageIndex: Int? = nil,
+        cleanupProfile: PDFCleanupProfile? = nil,
+        erasedPolygons: [[CGPoint]] = [],
+        erasedCutouts: [PDFErasedCutout] = [],
+        sourceUVRect: CGRect? = nil
     ) {
         self.id = id
         self.documentID = documentID
@@ -1106,6 +1192,12 @@ final class CanvasPDFPage: Identifiable {
         self.isCutout = isCutout
         self.color = color
         self.storage = storage
+        self.sourceDocumentID = sourceDocumentID
+        self.sourcePageIndex = sourcePageIndex
+        self.cleanupProfile = cleanupProfile
+        self.erasedPolygons = erasedPolygons
+        self.erasedCutouts = erasedCutouts
+        self.sourceUVRect = sourceUVRect
     }
 
     func recolored(_ color: InkColor) -> CanvasPDFPage {
@@ -1116,7 +1208,13 @@ final class CanvasPDFPage: Identifiable {
             rotation: rotation,
             isCutout: isCutout,
             color: color,
-            storage: storage
+            storage: storage,
+            sourceDocumentID: sourceDocumentID,
+            sourcePageIndex: sourcePageIndex,
+            cleanupProfile: cleanupProfile,
+            erasedPolygons: erasedPolygons,
+            erasedCutouts: erasedCutouts,
+            sourceUVRect: sourceUVRect
         )
     }
 
@@ -1161,7 +1259,13 @@ final class CanvasPDFPage: Identifiable {
             rotation: (rotation + extraTurns) % 4,
             isCutout: isCutout,
             color: color,
-            storage: storage
+            storage: storage,
+            sourceDocumentID: sourceDocumentID,
+            sourcePageIndex: sourcePageIndex,
+            cleanupProfile: cleanupProfile,
+            erasedPolygons: erasedPolygons,
+            erasedCutouts: erasedCutouts,
+            sourceUVRect: sourceUVRect
         )
     }
 }
@@ -1214,6 +1318,7 @@ final class CanvasSession {
 
     private(set) var strokes: [InkStroke]
     private(set) var pdfPages: [CanvasPDFPage]
+    private(set) var pdfDocuments: [UUID: Data]
     private(set) var revision = 0
     private var past: [Edit] = []
     private var future: [Edit] = []
@@ -1229,18 +1334,26 @@ final class CanvasSession {
         committedViewport = snapshot.viewport
         strokes = Self.makeStrokes(from: snapshot)
         pdfPages = Self.makePDFPages(from: snapshot)
+        pdfDocuments = Dictionary(uniqueKeysWithValues: snapshot.pdfDocuments.map { ($0.id, $0.pdfData) })
     }
 
     private static func makePDFPages(from snapshot: DrawingSnapshot) -> [CanvasPDFPage] {
         snapshot.pdfPages.map {
-            CanvasPDFPage(
+            let docID = $0.documentID ?? $0.id
+            return CanvasPDFPage(
                 id: $0.id,
-                documentID: $0.documentID ?? $0.id,
+                documentID: docID,
                 frame: $0.frame,
                 rotation: $0.rotation ?? 0,
                 isCutout: $0.isCutout ?? false,
                 color: $0.color ?? .adaptive,
-                pngData: $0.pngData
+                pngData: $0.pngData,
+                sourceDocumentID: $0.sourceDocumentID,
+                sourcePageIndex: $0.sourcePageIndex,
+                cleanupProfile: $0.cleanupProfile,
+                erasedPolygons: $0.erasedPolygons ?? [],
+                erasedCutouts: $0.erasedCutouts ?? [],
+                sourceUVRect: $0.sourceUVRect
             )
         }
     }
@@ -1258,7 +1371,13 @@ final class CanvasSession {
     }
 
     var snapshot: DrawingSnapshot {
-        DrawingSnapshot(
+        let activeSourceIDs = Set(pdfPages.compactMap { page in
+            page.sourcePageIndex != nil ? (page.sourceDocumentID ?? page.documentID) : nil
+        })
+        let encodedDocs = activeSourceIDs.compactMap { id in
+            pdfDocuments[id].map { EncodedPDFDocument(id: id, pdfData: $0) }
+        }
+        return DrawingSnapshot(
             strokes: strokes.map {
                 EncodedStroke(
                     points: $0.points,
@@ -1276,9 +1395,16 @@ final class CanvasSession {
                     rotation: $0.rotation == 0 ? nil : $0.rotation,
                     isCutout: $0.isCutout ? true : nil,
                     color: $0.color == .adaptive ? nil : $0.color,
-                    pngData: $0.pngData
+                    pngData: $0.pngData,
+                    sourceDocumentID: $0.sourceDocumentID,
+                    sourcePageIndex: $0.sourcePageIndex,
+                    cleanupProfile: $0.cleanupProfile,
+                    erasedPolygons: $0.erasedPolygons.isEmpty ? nil : $0.erasedPolygons,
+                    erasedCutouts: $0.erasedCutouts.isEmpty ? nil : $0.erasedCutouts,
+                    sourceUVRect: $0.sourceUVRect
                 )
             },
+            pdfDocuments: encodedDocs,
             viewport: viewport
         )
     }
@@ -1344,25 +1470,41 @@ final class CanvasSession {
         committedViewport = snapshot.viewport
         strokes = Self.makeStrokes(from: snapshot)
         pdfPages = Self.makePDFPages(from: snapshot)
+        pdfDocuments = Dictionary(uniqueKeysWithValues: snapshot.pdfDocuments.map { ($0.id, $0.pdfData) })
         past.removeAll()
         future.removeAll()
         recordChange(dirtyRect: nil)
     }
 
     @discardableResult
-    func importPDFPages(_ imported: [ImportedPDFPage], visibleWorldRect: CGRect) -> CGRect? {
-        guard !imported.isEmpty else { return nil }
+    func importPDFPages(
+        _ importedDocument: ImportedPDFDocument,
+        visibleWorldRect: CGRect,
+        anchorWorldPoint: CGPoint? = nil
+    ) -> CGRect? {
+        let imported = importedDocument.pages
+        guard let firstImported = imported.first else { return nil }
         let pageGap: CGFloat = 28
         let anchorGap: CGFloat = 56
-        let existing = contentBounds
-        let maxPageWidth = imported.map(\.size.width).max() ?? 0
-        let centerX = existing.isNull
-            ? visibleWorldRect.midX
-            : (existing.maxX + anchorGap + maxPageWidth / 2)
-        var cursorY = existing.isNull
-            ? (visibleWorldRect.minY + pageGap)
-            : (pdfPages.first(where: { !$0.isCutout })?.frame.minY ?? existing.minY)
+        let clearance: CGFloat = 28
+        let maxPageWidth = imported.map(\.size.width).max() ?? firstImported.size.width
+        let stackHeight = imported.reduce(CGFloat(0)) { $0 + $1.size.height }
+            + pageGap * CGFloat(max(0, imported.count - 1))
+
+        let origin = resolvePDFImportOrigin(
+            firstPageSize: firstImported.size,
+            stackSize: CGSize(width: maxPageWidth, height: stackHeight),
+            pageGap: pageGap,
+            anchorGap: anchorGap,
+            clearance: clearance,
+            visibleWorldRect: visibleWorldRect,
+            anchorWorldPoint: anchorWorldPoint
+        )
+
+        let centerX = origin.x + maxPageWidth / 2
+        var cursorY = origin.y
         let documentID = UUID()
+        pdfDocuments[documentID] = importedDocument.pdfData
 
         var placed: [CanvasPDFPage] = []
         placed.reserveCapacity(imported.count)
@@ -1373,19 +1515,159 @@ final class CanvasSession {
                 width: page.size.width,
                 height: page.size.height
             )
-            placed.append(CanvasPDFPage(documentID: documentID, frame: frame, pngData: page.pngData))
+            placed.append(
+                CanvasPDFPage(
+                    documentID: documentID,
+                    frame: frame,
+                    pngData: page.pngData,
+                    sourceDocumentID: documentID,
+                    sourcePageIndex: page.pageIndex,
+                    cleanupProfile: page.cleanupProfile
+                )
+            )
             cursorY = frame.maxY + pageGap
         }
         apply(.insert(strokes: [], pages: placed))
         return placed.first?.frame
     }
 
+    private func resolvePDFImportOrigin(
+        firstPageSize: CGSize,
+        stackSize: CGSize,
+        pageGap: CGFloat,
+        anchorGap: CGFloat,
+        clearance: CGFloat,
+        visibleWorldRect: CGRect,
+        anchorWorldPoint: CGPoint?
+    ) -> CGPoint {
+        let existing = contentBounds
+        let alignedTopY = existing.isNull
+            ? (visibleWorldRect.minY + pageGap)
+            : (pdfPages.first(where: { !$0.isCutout })?.frame.minY ?? existing.minY)
+        let fallbackOrigin = existing.isNull
+            ? CGPoint(x: visibleWorldRect.midX - stackSize.width / 2, y: alignedTopY)
+            : CGPoint(x: existing.maxX + anchorGap, y: alignedTopY)
+
+        guard let anchor = anchorWorldPoint,
+              anchor.x.isFinite, anchor.y.isFinite else {
+            return fallbackOrigin
+        }
+
+        let prefStackX = anchor.x - stackSize.width / 2
+        let prefStackY = anchor.y - min(firstPageSize.height * 0.22, 140)
+        if existing.isNull {
+            return CGPoint(x: prefStackX, y: prefStackY)
+        }
+
+        let rawObstacles: [CGRect] = strokes.map { $0.bounds.insetBy(dx: -clearance, dy: -clearance) }
+            + pdfPages.map { $0.frame.insetBy(dx: -clearance, dy: -clearance) }
+        guard !rawObstacles.isEmpty else {
+            return CGPoint(x: prefStackX, y: prefStackY)
+        }
+
+        // Build compact edge boxes from PDF pages + low-waste merged ink clusters
+        // (we always test final collision against rawObstacles so concavities stay open).
+        var edgeBoxes = pdfPages.map { $0.frame.insetBy(dx: -clearance, dy: -clearance) }
+        for stroke in strokes {
+            let box = stroke.bounds.insetBy(dx: -clearance, dy: -clearance)
+            var mergedIntoCluster = false
+            for i in 0..<edgeBoxes.count {
+                let cur = edgeBoxes[i]
+                guard cur.intersects(box) else { continue }
+                let united = cur.union(box)
+                let curArea = cur.width * cur.height
+                let boxArea = box.width * box.height
+                if united.width * united.height <= (curArea + boxArea) * 1.45 {
+                    edgeBoxes[i] = united
+                    mergedIntoCluster = true
+                    break
+                }
+            }
+            if !mergedIntoCluster {
+                edgeBoxes.append(box)
+            }
+        }
+        edgeBoxes.append(existing.insetBy(dx: -anchorGap, dy: -anchorGap))
+
+        var rawXs: [CGFloat] = [
+            prefStackX,
+            anchor.x,
+            anchor.x - stackSize.width,
+            fallbackOrigin.x
+        ]
+        var rawYs: [CGFloat] = [
+            prefStackY,
+            anchor.y,
+            anchor.y - firstPageSize.height,
+            anchor.y - stackSize.height,
+            alignedTopY
+        ]
+        for box in edgeBoxes {
+            rawXs.append(box.maxX)
+            rawXs.append(box.minX - stackSize.width)
+            rawYs.append(box.maxY)
+            rawYs.append(box.minY - stackSize.height)
+        }
+
+        func deduplicatedClosest(_ values: [CGFloat], target: CGFloat, limit: Int) -> [CGFloat] {
+            let sortedByValue = values.filter(\.isFinite).sorted()
+            var deduped: [CGFloat] = []
+            for v in sortedByValue {
+                if let last = deduped.last, abs(v - last) < 2.0 { continue }
+                deduped.append(v)
+            }
+            deduped.sort { abs($0 - target) < abs($1 - target) }
+            return Array(deduped.prefix(limit))
+        }
+
+        let xs = deduplicatedClosest(rawXs, target: prefStackX, limit: 72)
+        let ys = deduplicatedClosest(rawYs, target: prefStackY, limit: 72)
+
+        func isFree(_ rect: CGRect) -> Bool {
+            for obstacle in rawObstacles where obstacle.intersects(rect) {
+                return false
+            }
+            return true
+        }
+
+        var bestOrigin = fallbackOrigin
+        var bestScore = CGFloat.greatestFiniteMagnitude
+        let firstOffsetX = (stackSize.width - firstPageSize.width) * 0.5
+
+        for x in xs {
+            for y in ys {
+                let candidate = CGRect(x: x, y: y, width: stackSize.width, height: stackSize.height)
+                guard isFree(candidate) else { continue }
+                let firstRect = CGRect(
+                    x: x + firstOffsetX,
+                    y: y,
+                    width: firstPageSize.width,
+                    height: firstPageSize.height
+                )
+                let dx = max(0, max(firstRect.minX - anchor.x, anchor.x - firstRect.maxX))
+                let dy = max(0, max(firstRect.minY - anchor.y, anchor.y - firstRect.maxY))
+                let dist = hypot(dx, dy)
+                let prefTie = hypot(x - prefStackX, y - prefStackY) * 0.005
+                let score = dist + prefTie
+                if score < bestScore {
+                    bestScore = score
+                    bestOrigin = CGPoint(x: x, y: y)
+                }
+            }
+        }
+
+        return bestOrigin
+    }
+
     func draw(_ stroke: InkStroke) {
         apply(.insert(strokes: [stroke], pages: []))
     }
 
-    func insert(strokes newStrokes: [InkStroke] = [], pages newPages: [CanvasPDFPage] = []) {
+    func insert(strokes newStrokes: [InkStroke] = [], pages newPages: [CanvasPDFPage] = [], pdfDocuments extraDocs: [UUID: Data] = [:]) {
         guard !newStrokes.isEmpty || !newPages.isEmpty else { return }
+        for (id, data) in extraDocs where pdfDocuments[id] == nil {
+            pdfDocuments[id] = data
+        }
         apply(.insert(strokes: newStrokes, pages: newPages))
     }
 

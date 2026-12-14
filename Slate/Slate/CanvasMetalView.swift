@@ -1,5 +1,6 @@
 import Metal
 import MetalKit
+import PDFKit
 import UIKit
 import simd
 
@@ -53,10 +54,10 @@ private struct PDFUniforms {
     var bgColor: SIMD4<Float>
     var inkColor: SIMD4<Float>
     var borderColor: SIMD4<Float>
+    var detailUVRect: SIMD4<Float>
+    var detailTexSize: SIMD2<Float>
     var quarterTurns: UInt32
     var _pad0: UInt32 = 0
-    var _pad1: UInt32 = 0
-    var _pad2: UInt32 = 0
 }
 
 private struct PenMetalVertex {
@@ -134,6 +135,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
     private let stencilClearState: MTLDepthStencilState
 
     private let textureCache: PDFTextureCache
+    private let detailTileCache: PDFDetailTileCache
     private var prewarmedRevision = -1
 
     private var syncedRevision = -1
@@ -155,6 +157,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         let device = metalDevice
         self.commandQueue = queue
         self.textureCache = PDFTextureCache(device: device, commandQueue: queue)
+        self.detailTileCache = PDFDetailTileCache(device: device)
 
         let preferredSamples = device.supportsTextureSampleCount(4) ? 4 : 1
 
@@ -354,8 +357,11 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             encoder: encoder,
             uniforms: &baseUniforms,
             pages: frame.session.pdfPages,
+            pdfDocuments: frame.session.pdfDocuments,
             grid: frame.grid,
             visible: visible,
+            zoom: frame.zoom,
+            displayScale: CGFloat(scale),
             hiddenPageIDs: frame.hiddenPageIDs,
             overriddenPages: frame.overriddenPages,
             dark: frame.dark
@@ -550,8 +556,11 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         encoder: MTLRenderCommandEncoder,
         uniforms: inout CanvasUniforms,
         pages: [CanvasPDFPage],
+        pdfDocuments: [UUID: Data],
         grid: SpatialGrid,
         visible: CGRect,
+        zoom: CGFloat,
+        displayScale: CGFloat,
         hiddenPageIDs: Set<UUID>,
         overriddenPages: [UUID: CanvasPDFPage],
         dark: Bool
@@ -588,7 +597,12 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             uniforms: &uniforms,
             bg: bg,
             inkPalette: palette,
-            border: border
+            border: border,
+            pdfDocuments: pdfDocuments,
+            visibleWorld: visible,
+            zoom: zoom,
+            displayScale: displayScale,
+            allowDetailTiles: true
         )
         drawPDFPageList(
             visibleCutouts,
@@ -597,7 +611,12 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             uniforms: &uniforms,
             bg: bg,
             inkPalette: palette,
-            border: border
+            border: border,
+            pdfDocuments: pdfDocuments,
+            visibleWorld: visible,
+            zoom: zoom,
+            displayScale: displayScale,
+            allowDetailTiles: true
         )
     }
 
@@ -608,7 +627,12 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         uniforms: inout CanvasUniforms,
         bg: SIMD4<Float>,
         inkPalette: (adaptive: SIMD4<Float>, red: SIMD4<Float>, blue: SIMD4<Float>),
-        border: SIMD4<Float>
+        border: SIMD4<Float>,
+        pdfDocuments: [UUID: Data] = [:],
+        visibleWorld: CGRect = .null,
+        zoom: CGFloat = 1,
+        displayScale: CGFloat = 2,
+        allowDetailTiles: Bool = false
     ) {
         guard !list.isEmpty else { return }
         encoder.setRenderPipelineState(pipeline)
@@ -622,6 +646,22 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             case .red: inkPalette.red
             case .blue: inkPalette.blue
             }
+            let tex = textureCache.texture(forKey: ObjectIdentifier(page.storage), pngData: page.pngData)
+            let detail: (texture: MTLTexture, uvRect: CGRect)? = allowDetailTiles
+                ? detailTileCache.detailTile(
+                    for: page,
+                    visibleWorldRect: visibleWorld,
+                    zoom: zoom,
+                    displayScale: displayScale,
+                    baseTexSize: (tex.width, tex.height),
+                    pdfDocuments: pdfDocuments
+                ) { [weak self] in
+                    self?.setNeedsDisplay()
+                }
+                : nil
+
+            let uvRect = detail?.uvRect ?? .zero
+            let detailTex = detail?.texture ?? textureCache.fallback
             var pdfUniforms = PDFUniforms(
                 pageOriginAndSize: SIMD4<Float>(
                     Float(page.frame.minX),
@@ -632,12 +672,19 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
                 bgColor: bg,
                 inkColor: ink,
                 borderColor: border,
+                detailUVRect: SIMD4<Float>(
+                    Float(uvRect.minX),
+                    Float(uvRect.minY),
+                    Float(uvRect.width),
+                    Float(uvRect.height)
+                ),
+                detailTexSize: SIMD2<Float>(Float(detailTex.width), Float(detailTex.height)),
                 quarterTurns: UInt32(page.rotation & 3)
             )
-            let tex = textureCache.texture(forKey: ObjectIdentifier(page.storage), pngData: page.pngData)
             encoder.setVertexBytes(&pdfUniforms, length: MemoryLayout<PDFUniforms>.stride, index: 1)
             encoder.setFragmentBytes(&pdfUniforms, length: MemoryLayout<PDFUniforms>.stride, index: 1)
             encoder.setFragmentTexture(tex, index: 0)
+            encoder.setFragmentTexture(detailTex, index: 1)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
     }
@@ -1030,10 +1077,10 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         float4 bgColor;
         float4 inkColor;
         float4 borderColor;
+        float4 detailUVRect;
+        float2 detailTexSize;
         uint quarterTurns;
         uint _pad0;
-        uint _pad1;
-        uint _pad2;
     };
 
     struct FullscreenOut {
@@ -1145,10 +1192,18 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         PDFOut in [[stage_in]],
         constant CanvasUniforms &u [[buffer(0)]],
         constant PDFUniforms &p [[buffer(1)]],
-        texture2d<float> pdfTex [[texture(0)]]
+        texture2d<float> pdfTex [[texture(0)]],
+        texture2d<float> detailTex [[texture(1)]]
     ) {
         constexpr sampler pdfSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
         float inkAlpha = pdfTex.sample(pdfSampler, in.texUV).r;
+        if (p.detailUVRect.z > 0.0 && p.detailUVRect.w > 0.0) {
+            float2 tileUV = (in.texUV - p.detailUVRect.xy) / p.detailUVRect.zw;
+            float2 margin = 0.5 / max(p.detailTexSize, float2(1.0));
+            if (all(tileUV >= margin) && all(tileUV <= 1.0 - margin)) {
+                inkAlpha = detailTex.sample(pdfSampler, tileUV).r;
+            }
+        }
         float3 pageRGB = mix(p.bgColor.rgb, p.inkColor.rgb, inkAlpha);
 
         float2 pageSizeScreen = p.pageOriginAndSize.zw * u.zoom * u.transformScale;
@@ -1164,10 +1219,18 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
     fragment float4 pdfCutoutFragment(
         PDFOut in [[stage_in]],
         constant PDFUniforms &p [[buffer(1)]],
-        texture2d<float> pdfTex [[texture(0)]]
+        texture2d<float> pdfTex [[texture(0)]],
+        texture2d<float> detailTex [[texture(1)]]
     ) {
         constexpr sampler pdfSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
         float inkAlpha = pdfTex.sample(pdfSampler, in.texUV).r;
+        if (p.detailUVRect.z > 0.0 && p.detailUVRect.w > 0.0) {
+            float2 tileUV = (in.texUV - p.detailUVRect.xy) / p.detailUVRect.zw;
+            float2 margin = 0.5 / max(p.detailTexSize, float2(1.0));
+            if (all(tileUV >= margin) && all(tileUV <= 1.0 - margin)) {
+                inkAlpha = detailTex.sample(pdfSampler, tileUV).r;
+            }
+        }
         return float4(p.inkColor.rgb * inkAlpha, inkAlpha);
     }
 
@@ -1228,6 +1291,8 @@ private nonisolated final class PDFTextureCache: @unchecked Sendable {
         tex.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zero, bytesPerRow: 1)
         self.fallbackTexture = tex
     }
+
+    var fallback: MTLTexture { fallbackTexture }
 
     func texture(forKey key: ObjectIdentifier, pngData: Data) -> MTLTexture {
         if let cached = lock.withLock({ textures[key] }) {
@@ -1352,6 +1417,269 @@ private nonisolated final class PDFTextureCache: @unchecked Sendable {
             cmd.commit()
         }
 
+        return texture
+    }
+}
+
+private nonisolated final class PDFDetailTileCache: @unchecked Sendable {
+    private static let maxTileDimension: CGFloat = 4096
+    private static let maxTilePixels: CGFloat = 12_000_000
+    private static let maxCachedPages = 10
+    private static let vectorSupersample: CGFloat = 1.40
+
+    private struct CachedEntry {
+        let texture: MTLTexture
+        let uvRect: CGRect
+        let texelsPerUnitU: CGFloat
+        let erasedCount: Int
+        var stamp: UInt64
+    }
+
+    private struct RenderRequest {
+        let pageID: UUID
+        let sourceDocID: UUID
+        let pdfData: Data
+        let pageIndex: Int
+        let uvRect: CGRect
+        let renderUVRect: CGRect
+        let silhouettePNGData: Data?
+        let pixelSize: (width: Int, height: Int)
+        let texelsPerUnitU: CGFloat
+        let profile: PDFCleanupProfile
+        let erasedPolygons: [[CGPoint]]
+        let erasedCutouts: [PDFErasedCutout]
+        let onReady: @Sendable () -> Void
+    }
+
+    private let device: MTLDevice
+    private let renderQueue = DispatchQueue(label: "com.slate.pdf-detail", qos: .userInitiated)
+    private let lock = NSLock()
+    private var entries: [UUID: CachedEntry] = [:]
+    private var pendingRequests: [UUID: RenderRequest] = [:]
+    private var activeWorkers: Set<UUID> = []
+    private var parsedDocuments: [UUID: (byteCount: Int, doc: PDFDocument)] = [:]
+    private var stampCounter: UInt64 = 0
+
+    init(device: MTLDevice) {
+        self.device = device
+    }
+
+    func detailTile(
+        for page: CanvasPDFPage,
+        visibleWorldRect: CGRect,
+        zoom: CGFloat,
+        displayScale: CGFloat,
+        baseTexSize: (width: Int, height: Int),
+        pdfDocuments: [UUID: Data],
+        onReady: @escaping @Sendable () -> Void
+    ) -> (texture: MTLTexture, uvRect: CGRect)? {
+        let sourceUV: CGRect? = page.isCutout ? page.sourceUVRect : CGRect(x: 0, y: 0, width: 1, height: 1)
+        guard let sourceUV,
+              sourceUV.width > 0.0001, sourceUV.height > 0.0001,
+              let pageIndex = page.sourcePageIndex,
+              let profile = page.cleanupProfile,
+              page.frame.width > 1, page.frame.height > 1,
+              baseTexSize.width > 0, baseTexSize.height > 0,
+              let pdfData = pdfDocuments[page.sourceDocumentID ?? page.documentID] else {
+            return nil
+        }
+
+        let turns = page.rotation & 3
+        let fullTexelsU = (turns.isMultiple(of: 2) ? page.frame.width : page.frame.height) * zoom * displayScale
+        let fullTexelsV = (turns.isMultiple(of: 2) ? page.frame.height : page.frame.width) * zoom * displayScale
+
+        guard fullTexelsU > CGFloat(baseTexSize.width) * 1.01
+                || fullTexelsV > CGFloat(baseTexSize.height) * 1.01 else {
+            return nil
+        }
+
+        let intersection = page.frame.intersection(visibleWorldRect)
+        guard !intersection.isNull, !intersection.isEmpty else { return nil }
+
+        let bx0 = (intersection.minX - page.frame.minX) / page.frame.width
+        let bx1 = (intersection.maxX - page.frame.minX) / page.frame.width
+        let by0 = (intersection.minY - page.frame.minY) / page.frame.height
+        let by1 = (intersection.maxY - page.frame.minY) / page.frame.height
+
+        let visibleUV: CGRect = switch turns {
+        case 1: CGRect(x: by0, y: 1 - bx1, width: by1 - by0, height: bx1 - bx0)
+        case 2: CGRect(x: 1 - bx1, y: 1 - by1, width: bx1 - bx0, height: by1 - by0)
+        case 3: CGRect(x: 1 - by1, y: bx0, width: by1 - by0, height: bx1 - bx0)
+        default: CGRect(x: bx0, y: by0, width: bx1 - bx0, height: by1 - by0)
+        }
+
+        let clippedVisibleUV = visibleUV.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard !clippedVisibleUV.isNull,
+              clippedVisibleUV.width > 0.002,
+              clippedVisibleUV.height > 0.002 else {
+            return nil
+        }
+
+        let padU = clippedVisibleUV.width * 0.16
+        let padV = clippedVisibleUV.height * 0.16
+        let minU = max(0, clippedVisibleUV.minX - padU)
+        let maxU = min(1, clippedVisibleUV.maxX + padU)
+        let minV = max(0, clippedVisibleUV.minY - padV)
+        let maxV = min(1, clippedVisibleUV.maxY + padV)
+        let paddedUV = CGRect(x: minU, y: minV, width: maxU - minU, height: maxV - minV)
+        let renderUV = CGRect(
+            x: sourceUV.minX + paddedUV.minX * sourceUV.width,
+            y: sourceUV.minY + paddedUV.minY * sourceUV.height,
+            width: paddedUV.width * sourceUV.width,
+            height: paddedUV.height * sourceUV.height
+        )
+
+        let isPureScanTile = (profile.scannedRegions?.contains(where: {
+            !$0.hasOverlappingVectors && $0.uvRect.insetBy(dx: -0.001, dy: -0.001).contains(renderUV)
+        }) ?? false)
+        let densityFactor: CGFloat = isPureScanTile ? 1.0 : Self.vectorSupersample
+        let rawW = paddedUV.width * fullTexelsU * densityFactor
+        let rawH = paddedUV.height * fullTexelsV * densityFactor
+        let maxSideScale = Self.maxTileDimension / max(rawW, rawH)
+        let pixelBudgetScale = sqrt(Self.maxTilePixels / max(rawW * rawH, 1))
+        let capScale = min(1.0, min(maxSideScale, pixelBudgetScale))
+        let tileW = max(1, Int((rawW * capScale).rounded()))
+        let tileH = max(1, Int((rawH * capScale).rounded()))
+        let targetDensityU = CGFloat(tileW) / paddedUV.width
+        let erasedCount = page.erasedPolygons.count + page.erasedCutouts.count
+
+        var currentResult: (MTLTexture, CGRect)?
+        var shouldDispatchWorker = false
+
+        lock.lock()
+        stampCounter += 1
+        let nowStamp = stampCounter
+        var needsRender = false
+        if var cached = entries[page.id] {
+            cached.stamp = nowStamp
+            entries[page.id] = cached
+            let sameEdits = cached.erasedCount == erasedCount
+            if sameEdits, cached.uvRect.intersects(clippedVisibleUV) {
+                currentResult = (cached.texture, cached.uvRect)
+            }
+            if !sameEdits
+                || !cached.uvRect.insetBy(dx: -0.0005, dy: -0.0005).contains(clippedVisibleUV)
+                || targetDensityU > cached.texelsPerUnitU * 1.12
+                || targetDensityU < cached.texelsPerUnitU * 0.65 {
+                needsRender = true
+            }
+        } else {
+            needsRender = true
+        }
+
+        if needsRender {
+            pendingRequests[page.id] = RenderRequest(
+                pageID: page.id,
+                sourceDocID: page.sourceDocumentID ?? page.documentID,
+                pdfData: pdfData,
+                pageIndex: pageIndex,
+                uvRect: paddedUV,
+                renderUVRect: renderUV,
+                silhouettePNGData: page.isCutout ? page.pngData : nil,
+                pixelSize: (tileW, tileH),
+                texelsPerUnitU: targetDensityU,
+                profile: profile,
+                erasedPolygons: page.erasedPolygons,
+                erasedCutouts: page.erasedCutouts,
+                onReady: onReady
+            )
+            if !activeWorkers.contains(page.id) {
+                activeWorkers.insert(page.id)
+                shouldDispatchWorker = true
+            }
+        }
+        lock.unlock()
+
+        if shouldDispatchWorker {
+            let pageID = page.id
+            renderQueue.async { [weak self] in
+                self?.processPendingRequests(for: pageID)
+            }
+        }
+
+        return currentResult
+    }
+
+    private func processPendingRequests(for pageID: UUID) {
+        while true {
+            let request: RenderRequest? = lock.withLock {
+                if let next = pendingRequests.removeValue(forKey: pageID) {
+                    return next
+                }
+                activeWorkers.remove(pageID)
+                return nil
+            }
+            guard let request else { return }
+
+            guard let pdfDoc = document(for: request.sourceDocID, data: request.pdfData),
+                  let pdfPage = pdfDoc.page(at: request.pageIndex),
+                  let bytes = PDFImporter.renderDetailTile(
+                      page: pdfPage,
+                      uvRect: request.renderUVRect,
+                      pixelSize: request.pixelSize,
+                      profile: request.profile,
+                      erasedPolygons: request.erasedPolygons,
+                      erasedCutouts: request.erasedCutouts,
+                      silhouetteMask: request.silhouettePNGData.map { (pngData: $0, uvRect: request.uvRect) }
+                  ),
+                  let texture = makeGrayscaleTexture(bytes: bytes, width: request.pixelSize.width, height: request.pixelSize.height) else {
+                continue
+            }
+
+            lock.lock()
+            stampCounter += 1
+            entries[request.pageID] = CachedEntry(
+                texture: texture,
+                uvRect: request.uvRect,
+                texelsPerUnitU: request.texelsPerUnitU,
+                erasedCount: request.erasedPolygons.count + request.erasedCutouts.count,
+                stamp: stampCounter
+            )
+            if entries.count > Self.maxCachedPages,
+               let oldestKey = entries.min(by: { $0.value.stamp < $1.value.stamp })?.key {
+                entries.removeValue(forKey: oldestKey)
+            }
+            lock.unlock()
+
+            DispatchQueue.main.async {
+                request.onReady()
+            }
+        }
+    }
+
+    private func document(for id: UUID, data: Data) -> PDFDocument? {
+        if let cached = parsedDocuments[id], cached.byteCount == data.count {
+            return cached.doc
+        }
+        guard let doc = PDFDocument(data: data) else { return nil }
+        parsedDocuments[id] = (data.count, doc)
+        if parsedDocuments.count > 8, let firstKey = parsedDocuments.keys.first(where: { $0 != id }) {
+            parsedDocuments.removeValue(forKey: firstKey)
+        }
+        return doc
+    }
+
+    private func makeGrayscaleTexture(bytes: [UInt8], width: Int, height: Int) -> MTLTexture? {
+        guard width > 0, height > 0, bytes.count >= width * height else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        desc.usage = .shaderRead
+        desc.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: desc) else { return nil }
+        bytes.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                texture.replace(
+                    region: MTLRegionMake2D(0, 0, width, height),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: width
+                )
+            }
+        }
         return texture
     }
 }
