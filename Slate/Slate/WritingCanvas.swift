@@ -37,6 +37,9 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private let session: CanvasSession
     private var metalView: CanvasMetalView?
     private let overlayView = CanvasOverlayView()
+    private let eraserCursorLayer = CALayer()
+    private let eraserHaloLayer = CAShapeLayer()
+    private let eraserRingLayer = CAShapeLayer()
     private var spatialGrid = SpatialGrid(strokes: [], pages: [])
     private var spatialGridRevision = -1
     private var camera = CGPoint.zero
@@ -49,7 +52,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var holdAnchorScreen: CGPoint?
     private var snappedShape: SnapShapeKind?
     private var erased: Set<UUID> = []
-    private var regularErasedReplacements: [UUID: [InkStroke]] = [:]
+    private var erasedPageIDs: Set<UUID> = []
+    private var pdfEraseBuffers: [UUID: PDFImporter.PDFObjectEraseBuffer] = [:]
     private var lastEraserPoint: CGPoint?
     private var selectedIDs: Set<UUID> = [] {
         didSet { cachedSelectionBounds = nil }
@@ -87,14 +91,6 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     var inkWidth: CGFloat = InkStroke.defaultWidth
     var highlighterColor: HighlighterColor = .green
     var highlighterWidth: CGFloat = InkStroke.defaultHighlighterWidth
-    var eraserMode: EraserMode = .stroke {
-        didSet {
-            if eraserMode != oldValue {
-                cancelEdit()
-            }
-        }
-    }
-    var eraserWidth: CGFloat = InkStroke.defaultEraserWidth
     var fitViewport: CGRect?
     var menuModel: CanvasMenuModel?
     var onOpenFiles: (() -> Void)?
@@ -125,6 +121,20 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         overlayView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         overlayView.isHidden = true
         addSubview(overlayView)
+
+        let cursorRect = CGRect(x: 0, y: 0, width: 22, height: 22)
+        let cursorPath = CGPath(ellipseIn: cursorRect, transform: nil)
+        eraserCursorLayer.bounds = cursorRect
+        eraserCursorLayer.isHidden = true
+        eraserHaloLayer.frame = cursorRect
+        eraserHaloLayer.path = cursorPath
+        eraserHaloLayer.lineWidth = 2.5
+        eraserRingLayer.frame = cursorRect
+        eraserRingLayer.path = cursorPath
+        eraserRingLayer.lineWidth = 1.25
+        eraserCursorLayer.addSublayer(eraserHaloLayer)
+        eraserCursorLayer.addSublayer(eraserRingLayer)
+        layer.addSublayer(eraserCursorLayer)
 
         let directType = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
 
@@ -167,6 +177,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: WritingCanvas, _) in
             view.setCanvasNeedsDisplay()
             view.invalidateOverlayIfActive()
+            view.updateEraserCursorLayer()
         }
     }
 
@@ -236,12 +247,14 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private func makeMetalFrame() -> CanvasMetalFrame {
         let dark = traitCollection.userInterfaceStyle == .dark
         let hiddenStrokes = isTransformingSelection ? erased.union(selectedIDs) : erased
-        let hiddenPages = isTransformingSelection ? selectedPageIDs : []
-        let overriddenPages: [UUID: CanvasPDFPage] = isTransformingSelection && !selectedCutouts.isEmpty
-            ? Dictionary(selectedCutouts.map { ($0.sourceID, $0.erasedSource) }, uniquingKeysWith: { first, _ in first })
-            : [:]
+        let hiddenPages = isTransformingSelection ? selectedPageIDs.union(erasedPageIDs) : erasedPageIDs
+        var overriddenPages: [UUID: CanvasPDFPage] = [:]
+        if isTransformingSelection && !selectedCutouts.isEmpty {
+            for item in selectedCutouts {
+                overriddenPages[item.sourceID] = item.erasedSource
+            }
+        }
         let floatingCutouts = isTransformingSelection ? selectedCutouts.map(\.cutout) : []
-        let previewReplacements = regularErasedReplacements.isEmpty ? [] : regularErasedReplacements.values.flatMap { $0 }
         let transform: CanvasSelectionTransform? = switch selectionAction {
         case .move(_, let translation):
             CanvasSelectionTransform(origin: .zero, scale: 1, offset: translation)
@@ -260,7 +273,6 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             hiddenPageIDs: hiddenPages,
             overriddenPages: overriddenPages,
             floatingCutoutPages: floatingCutouts,
-            previewReplacementStrokes: previewReplacements,
             selectedStrokeIDs: selectedIDs,
             selectedPageIDs: selectedPageIDs,
             selectionTransform: transform,
@@ -272,37 +284,26 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         if selectionAction != nil || !selectedIDs.isEmpty || !selectedPageIDs.isEmpty || !selectedCutouts.isEmpty {
             drawSelectionOverlay(in: context)
         }
-        if lastEraserPoint != nil {
-            drawEraserCursor(in: context)
-        }
     }
 
-    private func drawEraserCursor(in context: CGContext) {
-        guard let eraserPoint = lastEraserPoint else { return }
-        let center = screenPoint(at: eraserPoint)
-        let screenRadius = eraserMode == .regular
-            ? max(eraserWidth / 2, 2) * zoom
-            : 11
-        let r = max(screenRadius, 2)
-        let rect = CGRect(
-            x: center.x - r,
-            y: center.y - r,
-            width: r * 2,
-            height: r * 2
-        )
+    private func updateEraserCursorLayer() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        guard let eraserPoint = lastEraserPoint else {
+            eraserCursorLayer.isHidden = true
+            CATransaction.commit()
+            return
+        }
         let dark = traitCollection.userInterfaceStyle == .dark
         let ringColor = dark ? UIColor.white : UIColor(white: 0.15, alpha: 1)
         let haloColor = dark ? UIColor(white: 0, alpha: 0.35) : UIColor(white: 1, alpha: 0.65)
-        context.saveGState()
-        context.setFillColor(ringColor.withAlphaComponent(0.06).cgColor)
-        context.fillEllipse(in: rect)
-        context.setStrokeColor(haloColor.cgColor)
-        context.setLineWidth(2.5)
-        context.strokeEllipse(in: rect)
-        context.setStrokeColor(ringColor.withAlphaComponent(0.85).cgColor)
-        context.setLineWidth(1.25)
-        context.strokeEllipse(in: rect)
-        context.restoreGState()
+        eraserRingLayer.fillColor = ringColor.withAlphaComponent(0.06).cgColor
+        eraserHaloLayer.fillColor = nil
+        eraserHaloLayer.strokeColor = haloColor.cgColor
+        eraserRingLayer.strokeColor = ringColor.withAlphaComponent(0.85).cgColor
+        eraserCursorLayer.position = screenPoint(at: eraserPoint)
+        eraserCursorLayer.isHidden = false
+        CATransaction.commit()
     }
 
     private func drawSelectionOverlay(in context: CGContext) {
@@ -401,7 +402,16 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         }
         let ink = draft.map { InkStroke(draft: $0) }
         let removed = erased
-        let replacements = regularErasedReplacements
+        let removedPages = erasedPageIDs
+        let finalizedPDFErases: [(sourceID: UUID, erasedSource: CanvasPDFPage, bytes: [UInt8], width: Int, height: Int)] = pdfEraseBuffers.compactMap { id, buffer in
+            guard !removedPages.contains(id),
+                  buffer.didModify,
+                  let finalized = buffer.finalizeErasedPage() else {
+                return nil
+            }
+            return (sourceID: id, erasedSource: finalized, bytes: buffer.bytes, width: buffer.width, height: buffer.height)
+        }
+        pdfEraseBuffers.removeAll()
         let completedSelection = selectionAction
         let wasTransforming = isTransformingSelection
         cancelEdit()
@@ -409,11 +419,15 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         if let ink {
             session.draw(ink)
             setCanvasNeedsDisplay()
-        } else if !replacements.isEmpty {
-            session.replaceErasedStrokes(replacements)
-            setCanvasNeedsDisplay()
-        } else if !removed.isEmpty {
-            session.erase(removed)
+        } else if !removed.isEmpty || !removedPages.isEmpty || !finalizedPDFErases.isEmpty {
+            session.commitPDFCutoutsDelete(
+                cutouts: finalizedPDFErases.map { ($0.sourceID, $0.erasedSource) },
+                extraStrokeIDs: removed,
+                extraPageIDs: removedPages
+            )
+            for item in finalizedPDFErases {
+                metalView?.commitLivePDFErase(for: item.erasedSource, bytes: item.bytes, width: item.width, height: item.height)
+            }
             setCanvasNeedsDisplay()
         } else if let completedSelection {
             finishSelection(completedSelection)
@@ -639,7 +653,6 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             || !selectedIDs.isEmpty
             || !selectedPageIDs.isEmpty
             || !selectedCutouts.isEmpty
-            || lastEraserPoint != nil
         overlayView.isHidden = !hasOverlay
         if hasOverlay {
             overlayView.setNeedsDisplay()
@@ -651,7 +664,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         cancelShapeHold()
         activeTouch = touch
         let point = worldPoint(for: touch)
-        if touch.type == .direct || tool == .lasso {
+        if touch.type == .direct {
             beginSelection(at: point, screen: touch.preciseLocation(in: self))
             if isTransformingSelection {
                 setCanvasNeedsDisplay()
@@ -674,8 +687,6 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                 draft = StrokeDraft(at: point, color: inkColor, width: highlighterWidth, highlighterColor: highlighterColor)
                 holdAnchorScreen = touch.preciseLocation(in: self)
                 setCanvasNeedsDisplay()
-            case .lasso:
-                break
             case .eraser:
                 erase(from: point, to: point)
             }
@@ -766,12 +777,20 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         cancelShapeHold()
         fingerTouches = fingerTouches.filter { $0.phase != .ended && $0.phase != .cancelled }
         guard activeTouch != nil else { return }
-        let needsCanvasRedraw = draft != nil || !erased.isEmpty || !regularErasedReplacements.isEmpty || isTransformingSelection
+        let cancelledPDFIDs = Set(pdfEraseBuffers.keys)
+        let needsCanvasRedraw = draft != nil
+            || !erased.isEmpty
+            || !erasedPageIDs.isEmpty
+            || !cancelledPDFIDs.isEmpty
+            || isTransformingSelection
         activeTouch = nil
         draft = nil
         erased.removeAll()
-        regularErasedReplacements.removeAll()
+        erasedPageIDs.removeAll()
+        pdfEraseBuffers.removeAll()
+        metalView?.clearLivePDFErases(cancellingPageIDs: cancelledPDFIDs)
         lastEraserPoint = nil
+        updateEraserCursorLayer()
         selectionAction = nil
         updateSelectionMenu()
         if needsCanvasRedraw {
@@ -909,6 +928,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             } else {
                 session.commitViewport()
             }
+            cachedSelectionBounds = nil
             updateSelectionMenu()
         case .resize(let anchor, _, _, _, let scale):
             if abs(scale - 1) >= 0.003 {
@@ -928,6 +948,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             } else {
                 session.commitViewport()
             }
+            cachedSelectionBounds = nil
             updateSelectionMenu()
         }
     }
@@ -970,26 +991,28 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             }
         }
 
-        // Only add directly touching / basically touching strokes (1-hop from lassoed strokes)
-        // so letters (t, x, +, H) stay whole without chaining across an entire body of strokes.
-        var selectedIndices = seedIndices
+        let selectedIndices = expandTouchingStrokes(from: seedIndices, using: grid)
+        return Set(selectedIndices.map { session.strokes[$0].id })
+    }
+
+    private func expandTouchingStrokes(from seedIndices: Set<Int>, using grid: SpatialGrid) -> Set<Int> {
+        var expanded = seedIndices
         for idx in seedIndices {
             let a = session.strokes[idx]
             guard !a.isHighlighter else { continue }
-            let queryPad = a.width * 0.5 + 8
+            let queryPad = a.width * 0.5 + 4
             for candIdx in grid.strokeIndices(in: a.bounds.insetBy(dx: -queryPad, dy: -queryPad)) {
-                guard !selectedIndices.contains(candIdx) else { continue }
+                guard !expanded.contains(candIdx) else { continue }
                 let b = session.strokes[candIdx]
                 guard !b.isHighlighter else { continue }
-                let tol = (a.width + b.width) * 0.5 + 1.2
+                let tol = (a.width + b.width) * 0.42
                 if a.bounds.insetBy(dx: -tol, dy: -tol).intersects(b.bounds),
                    Self.strokesIntersect(a, b, tolerance: tol) {
-                    selectedIndices.insert(candIdx)
+                    expanded.insert(candIdx)
                 }
             }
         }
-
-        return Set(selectedIndices.map { session.strokes[$0].id })
+        return expanded
     }
 
     private static func strokesIntersect(_ a: InkStroke, _ b: InkStroke, tolerance: CGFloat) -> Bool {
@@ -1252,65 +1275,59 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         CGPoint(x: (worldPoint.x - camera.x) * zoom, y: (worldPoint.y - camera.y) * zoom)
     }
 
-    private func erase(from start: CGPoint, to end: CGPoint) {
+    func erase(from start: CGPoint, to end: CGPoint) {
         lastEraserPoint = end
-        switch eraserMode {
-        case .stroke:
-            let radius = 11 / zoom
-            let sweepBounds = CGRect(
-                x: min(start.x, end.x) - radius,
-                y: min(start.y, end.y) - radius,
-                width: abs(end.x - start.x) + radius * 2,
-                height: abs(end.y - start.y) + radius * 2
-            )
-            var hitAny = false
-            for index in ensureGrid().strokeIndices(in: sweepBounds) {
-                let stroke = session.strokes[index]
-                guard !erased.contains(stroke.id) else { continue }
-                if stroke.intersectsEraser(from: start, to: end, radius: radius) {
-                    erased.insert(stroke.id)
-                    hitAny = true
-                }
-            }
-            if hitAny {
-                setCanvasNeedsDisplay()
-            }
-        case .regular:
-            let radius = max(eraserWidth / 2, 2)
-            let sweepBounds = CGRect(
-                x: min(start.x, end.x),
-                y: min(start.y, end.y),
-                width: abs(end.x - start.x),
-                height: abs(end.y - start.y)
-            ).insetBy(dx: -(radius + 60), dy: -(radius + 60))
-            var hitAny = false
-            for index in ensureGrid().strokeIndices(in: sweepBounds) {
-                let original = session.strokes[index]
-                let existing = regularErasedReplacements[original.id]
-                let candidates = existing ?? [original]
-                guard !candidates.isEmpty else { continue }
+        let radius = 11 / zoom
+        let sweepBounds = CGRect(
+            x: min(start.x, end.x) - radius,
+            y: min(start.y, end.y) - radius,
+            width: abs(end.x - start.x) + radius * 2,
+            height: abs(end.y - start.y) + radius * 2
+        )
+        let grid = ensureGrid()
+        var hitAny = false
 
-                var changed = false
-                var nextFragments: [InkStroke] = []
-                for fragment in candidates {
-                    if let split = fragment.splitErasing(from: start, to: end, radius: radius) {
-                        changed = true
-                        nextFragments.append(contentsOf: split)
-                    } else {
-                        nextFragments.append(fragment)
-                    }
-                }
-                if changed {
-                    erased.insert(original.id)
-                    regularErasedReplacements[original.id] = nextFragments
-                    hitAny = true
-                }
-            }
-            if hitAny {
-                setCanvasNeedsDisplay()
+        var strokeSeeds = Set<Int>()
+        for index in grid.strokeIndices(in: sweepBounds) {
+            let stroke = session.strokes[index]
+            guard !erased.contains(stroke.id) else { continue }
+            if stroke.intersectsEraser(from: start, to: end, radius: radius) {
+                strokeSeeds.insert(index)
             }
         }
-        invalidateOverlayIfActive()
+        if !strokeSeeds.isEmpty {
+            for index in expandTouchingStrokes(from: strokeSeeds, using: grid) {
+                let id = session.strokes[index].id
+                if erased.insert(id).inserted {
+                    hitAny = true
+                }
+            }
+        }
+
+        for index in grid.pageIndices(in: sweepBounds) {
+            let page = session.pdfPages[index]
+            guard !erasedPageIDs.contains(page.id), page.frame.intersects(sweepBounds) else { continue }
+            let buffer = pdfEraseBuffers[page.id] ?? {
+                guard let created = PDFImporter.PDFObjectEraseBuffer(page: page) else { return nil }
+                pdfEraseBuffers[page.id] = created
+                return created
+            }()
+            guard let buffer,
+                  let patch = buffer.eraseCapsule(from: start, to: end, radius: radius) else {
+                continue
+            }
+            if buffer.isCompletelyEmpty {
+                erasedPageIDs.insert(page.id)
+            } else {
+                metalView?.applyLivePDFErase(patch: patch) { buffer.bytes }
+            }
+            hitAny = true
+        }
+
+        if hitAny {
+            setCanvasNeedsDisplay()
+        }
+        updateEraserCursorLayer()
     }
 
     private func worldPoint(for touch: UITouch) -> CGPoint {

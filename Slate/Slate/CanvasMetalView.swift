@@ -22,7 +22,6 @@ struct CanvasMetalFrame {
     let hiddenPageIDs: Set<UUID>
     let overriddenPages: [UUID: CanvasPDFPage]
     let floatingCutoutPages: [CanvasPDFPage]
-    let previewReplacementStrokes: [InkStroke]
     let selectedStrokeIDs: Set<UUID>
     let selectedPageIDs: Set<UUID>
     let selectionTransform: CanvasSelectionTransform?
@@ -325,6 +324,21 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         return descriptor
     }
 
+    func applyLivePDFErase(patch: PDFImporter.LivePDFErasePatch, pageBytesProvider: () -> [UInt8]) {
+        textureCache.applyLiveErase(patch: patch, pageBytesProvider: pageBytesProvider)
+        detailTileCache.patchLiveErase(cutout: patch.cutout, for: patch.pageID)
+    }
+
+    func commitLivePDFErase(for page: CanvasPDFPage, bytes: [UInt8], width: Int, height: Int) {
+        textureCache.commitLiveErase(for: page, bytes: bytes, width: width, height: height)
+        detailTileCache.commitLiveErase(for: page.id, committedCutoutCount: page.erasedCutouts.count)
+    }
+
+    func clearLivePDFErases(cancellingPageIDs: Set<UUID> = []) {
+        textureCache.clearLiveErases()
+        detailTileCache.clearLiveErases(cancellingPageIDs: cancellingPageIDs)
+    }
+
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         setNeedsDisplay()
     }
@@ -378,18 +392,6 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             strokeIndices: visibleStrokeIndices,
             stencilTag: &stencilTag
         )
-        for stroke in frame.previewReplacementStrokes where stroke.isHighlighter {
-            if let hlColor = stroke.highlighterColor {
-                drawDynamicHighlighter(
-                    encoder: encoder,
-                    uniforms: &baseUniforms,
-                    vertices: stroke.metalVertices(forZoom: frame.zoom),
-                    color: hlColor,
-                    dark: frame.dark,
-                    stencilTag: &stencilTag
-                )
-            }
-        }
 
         // Live highlighter draft renders beneath static pen ink so writing over highlights stays crisp.
         if let draft = frame.draft, let hlColor = draft.highlighterColor {
@@ -410,24 +412,6 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             frame: frame,
             visible: visible
         )
-        if !frame.previewReplacementStrokes.isEmpty {
-            var previewPenVertices: [PenMetalVertex] = []
-            for stroke in frame.previewReplacementStrokes where !stroke.isHighlighter && stroke.bounds.intersects(visible) {
-                let colorIndex = stroke.color.metalIndex
-                for pos in stroke.metalVertices(forZoom: frame.zoom) {
-                    previewPenVertices.append(PenMetalVertex(position: pos, colorIndex: colorIndex))
-                }
-            }
-            if previewPenVertices.count >= 3, let upload = uploadDynamicVertices(previewPenVertices) {
-                var palette = Self.penPalette(dark: frame.dark)
-                encoder.setRenderPipelineState(penPipeline)
-                encoder.setDepthStencilState(noStencilState)
-                encoder.setVertexBuffer(upload.buffer, offset: upload.offset, index: 0)
-                encoder.setVertexBytes(&baseUniforms, length: MemoryLayout<CanvasUniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&palette, length: MemoryLayout<PenPalette>.stride, index: 0)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: previewPenVertices.count)
-            }
-        }
 
         // 4. Live pen draft
         if let draft = frame.draft, !draft.isHighlighter {
@@ -646,7 +630,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             case .red: inkPalette.red
             case .blue: inkPalette.blue
             }
-            let tex = textureCache.texture(forKey: ObjectIdentifier(page.storage), pngData: page.pngData)
+            let tex = textureCache.texture(for: page)
             let detail: (texture: MTLTexture, uvRect: CGRect)? = allowDetailTiles
                 ? detailTileCache.detailTile(
                     for: page,
@@ -654,9 +638,12 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
                     zoom: zoom,
                     displayScale: displayScale,
                     baseTexSize: (tex.width, tex.height),
+                    silhouetteMaskData: page.isCutout ? page.pngData : nil,
                     pdfDocuments: pdfDocuments
                 ) { [weak self] in
-                    self?.setNeedsDisplay()
+                    Task { @MainActor [weak self] in
+                        self?.setNeedsDisplay()
+                    }
                 }
                 : nil
 
@@ -1277,6 +1264,7 @@ private nonisolated final class PDFTextureCache: @unchecked Sendable {
     private let commandQueue: MTLCommandQueue
     private let lock = NSLock()
     private var textures: [ObjectIdentifier: MTLTexture] = [:]
+    private var liveEraseTextures: [UUID: (width: Int, height: Int, texture: MTLTexture)] = [:]
     private var inFlight: Set<ObjectIdentifier> = []
     private let fallbackTexture: MTLTexture
 
@@ -1294,6 +1282,13 @@ private nonisolated final class PDFTextureCache: @unchecked Sendable {
 
     var fallback: MTLTexture { fallbackTexture }
 
+    func texture(for page: CanvasPDFPage) -> MTLTexture {
+        if let live = lock.withLock({ liveEraseTextures[page.id]?.texture }) {
+            return live
+        }
+        return texture(forKey: ObjectIdentifier(page.storage), pngData: page.pngData)
+    }
+
     func texture(forKey key: ObjectIdentifier, pngData: Data) -> MTLTexture {
         if let cached = lock.withLock({ textures[key] }) {
             return cached
@@ -1305,6 +1300,52 @@ private nonisolated final class PDFTextureCache: @unchecked Sendable {
             let final = textures[key] ?? created
             textures[key] = final
             return final
+        }
+    }
+
+    func applyLiveErase(patch: PDFImporter.LivePDFErasePatch, pageBytesProvider: () -> [UInt8]) {
+        guard patch.width > 0, patch.height > 0 else { return }
+        if let existing = lock.withLock({ liveEraseTextures[patch.pageID] }),
+           existing.width == patch.width, existing.height == patch.height {
+            let bytes = pageBytesProvider()
+            guard bytes.count >= patch.width * patch.height,
+                  patch.dirtyWidth > 0, patch.dirtyHeight > 0 else { return }
+            bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                let offset = patch.dirtyMinY * patch.width + patch.dirtyMinX
+                existing.texture.replace(
+                    region: MTLRegionMake2D(patch.dirtyMinX, patch.dirtyMinY, patch.dirtyWidth, patch.dirtyHeight),
+                    mipmapLevel: 0,
+                    withBytes: base.advanced(by: offset),
+                    bytesPerRow: patch.width
+                )
+            }
+            return
+        }
+
+        let bytes = pageBytesProvider()
+        guard let created = makeGrayscaleTexture(bytes: bytes, width: patch.width, height: patch.height, mipmapped: false) else {
+            return
+        }
+        lock.withLock {
+            liveEraseTextures[patch.pageID] = (patch.width, patch.height, created)
+        }
+    }
+
+    func commitLiveErase(for page: CanvasPDFPage, bytes: [UInt8], width: Int, height: Int) {
+        let key = ObjectIdentifier(page.storage)
+        let built = makeGrayscaleTexture(bytes: bytes, width: width, height: height, mipmapped: true)
+        lock.withLock {
+            liveEraseTextures.removeValue(forKey: page.id)
+            if let built {
+                textures[key] = built
+            }
+        }
+    }
+
+    func clearLiveErases() {
+        lock.withLock {
+            liveEraseTextures.removeAll()
         }
     }
 
@@ -1341,6 +1382,37 @@ private nonisolated final class PDFTextureCache: @unchecked Sendable {
         }
     }
 
+    private func makeGrayscaleTexture(bytes: [UInt8], width: Int, height: Int, mipmapped: Bool) -> MTLTexture? {
+        guard width > 0, height > 0, bytes.count >= width * height else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r8Unorm,
+            width: width,
+            height: height,
+            mipmapped: mipmapped
+        )
+        desc.usage = .shaderRead
+        desc.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: desc) else { return nil }
+        bytes.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                texture.replace(
+                    region: MTLRegionMake2D(0, 0, width, height),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: width
+                )
+            }
+        }
+        if mipmapped, texture.mipmapLevelCount > 1,
+           let cmd = commandQueue.makeCommandBuffer(),
+           let blit = cmd.makeBlitCommandEncoder() {
+            blit.generateMipmaps(for: texture)
+            blit.endEncoding()
+            cmd.commit()
+        }
+        return texture
+    }
+
     private func buildTexture(from pngData: Data) -> MTLTexture? {
         guard let provider = CGDataProvider(data: pngData as CFData),
               let sourceImage = CGImage(
@@ -1356,68 +1428,56 @@ private nonisolated final class PDFTextureCache: @unchecked Sendable {
         let height = sourceImage.height
         guard width > 0, height > 0 else { return nil }
 
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .r8Unorm,
-            width: width,
-            height: height,
-            mipmapped: true
-        )
-        desc.usage = .shaderRead
-        desc.storageMode = .shared
-        guard let texture = device.makeTexture(descriptor: desc) else { return nil }
-
         if sourceImage.bitsPerComponent == 8,
            sourceImage.bitsPerPixel == 8,
            sourceImage.colorSpace?.model == .monochrome,
            let cfData = sourceImage.dataProvider?.data,
            let ptr = CFDataGetBytePtr(cfData),
            CFDataGetLength(cfData) >= sourceImage.bytesPerRow * height {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .r8Unorm,
+                width: width,
+                height: height,
+                mipmapped: true
+            )
+            desc.usage = .shaderRead
+            desc.storageMode = .shared
+            guard let texture = device.makeTexture(descriptor: desc) else { return nil }
             texture.replace(
                 region: MTLRegionMake2D(0, 0, width, height),
                 mipmapLevel: 0,
                 withBytes: ptr,
                 bytesPerRow: sourceImage.bytesPerRow
             )
-        } else {
-            var bytes = [UInt8](repeating: 0, count: width * height)
-            let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
-                guard let base = raw.baseAddress,
-                      let ctx = CGContext(
-                          data: base,
-                          width: width,
-                          height: height,
-                          bitsPerComponent: 8,
-                          bytesPerRow: width,
-                          space: CGColorSpaceCreateDeviceGray(),
-                          bitmapInfo: CGImageAlphaInfo.none.rawValue
-                      ) else {
-                    return false
-                }
-                ctx.draw(sourceImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-                return true
+            if texture.mipmapLevelCount > 1,
+               let cmd = commandQueue.makeCommandBuffer(),
+               let blit = cmd.makeBlitCommandEncoder() {
+                blit.generateMipmaps(for: texture)
+                blit.endEncoding()
+                cmd.commit()
             }
-            guard ok else { return nil }
-            bytes.withUnsafeBytes { raw in
-                if let base = raw.baseAddress {
-                    texture.replace(
-                        region: MTLRegionMake2D(0, 0, width, height),
-                        mipmapLevel: 0,
-                        withBytes: base,
-                        bytesPerRow: width
-                    )
-                }
-            }
+            return texture
         }
 
-        if texture.mipmapLevelCount > 1,
-           let cmd = commandQueue.makeCommandBuffer(),
-           let blit = cmd.makeBlitCommandEncoder() {
-            blit.generateMipmaps(for: texture)
-            blit.endEncoding()
-            cmd.commit()
+        var bytes = [UInt8](repeating: 0, count: width * height)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: width,
+                      space: CGColorSpaceCreateDeviceGray(),
+                      bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  ) else {
+                return false
+            }
+            ctx.draw(sourceImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
         }
-
-        return texture
+        guard ok else { return nil }
+        return makeGrayscaleTexture(bytes: bytes, width: width, height: height, mipmapped: true)
     }
 }
 
@@ -1431,7 +1491,8 @@ private nonisolated final class PDFDetailTileCache: @unchecked Sendable {
         let texture: MTLTexture
         let uvRect: CGRect
         let texelsPerUnitU: CGFloat
-        let erasedCount: Int
+        let erasedPolygonsCount: Int
+        var erasedCutoutsCount: Int
         var stamp: UInt64
     }
 
@@ -1455,6 +1516,7 @@ private nonisolated final class PDFDetailTileCache: @unchecked Sendable {
     private let renderQueue = DispatchQueue(label: "com.slate.pdf-detail", qos: .userInitiated)
     private let lock = NSLock()
     private var entries: [UUID: CachedEntry] = [:]
+    private var pendingLiveCutouts: [UUID: [PDFErasedCutout]] = [:]
     private var pendingRequests: [UUID: RenderRequest] = [:]
     private var activeWorkers: Set<UUID> = []
     private var parsedDocuments: [UUID: (byteCount: Int, doc: PDFDocument)] = [:]
@@ -1470,6 +1532,7 @@ private nonisolated final class PDFDetailTileCache: @unchecked Sendable {
         zoom: CGFloat,
         displayScale: CGFloat,
         baseTexSize: (width: Int, height: Int),
+        silhouetteMaskData: Data? = nil,
         pdfDocuments: [UUID: Data],
         onReady: @escaping @Sendable () -> Void
     ) -> (texture: MTLTexture, uvRect: CGRect)? {
@@ -1541,7 +1604,6 @@ private nonisolated final class PDFDetailTileCache: @unchecked Sendable {
         let tileW = max(1, Int((rawW * capScale).rounded()))
         let tileH = max(1, Int((rawH * capScale).rounded()))
         let targetDensityU = CGFloat(tileW) / paddedUV.width
-        let erasedCount = page.erasedPolygons.count + page.erasedCutouts.count
 
         var currentResult: (MTLTexture, CGRect)?
         var shouldDispatchWorker = false
@@ -1552,8 +1614,14 @@ private nonisolated final class PDFDetailTileCache: @unchecked Sendable {
         var needsRender = false
         if var cached = entries[page.id] {
             cached.stamp = nowStamp
+            if cached.erasedPolygonsCount == page.erasedPolygons.count,
+               page.erasedCutouts.count > cached.erasedCutoutsCount {
+                patchEntry(&cached, cutouts: Array(page.erasedCutouts[cached.erasedCutoutsCount...]))
+                cached.erasedCutoutsCount = page.erasedCutouts.count
+            }
             entries[page.id] = cached
-            let sameEdits = cached.erasedCount == erasedCount
+            let sameEdits = cached.erasedPolygonsCount == page.erasedPolygons.count
+                && cached.erasedCutoutsCount == page.erasedCutouts.count
             if sameEdits, cached.uvRect.intersects(clippedVisibleUV) {
                 currentResult = (cached.texture, cached.uvRect)
             }
@@ -1575,7 +1643,7 @@ private nonisolated final class PDFDetailTileCache: @unchecked Sendable {
                 pageIndex: pageIndex,
                 uvRect: paddedUV,
                 renderUVRect: renderUV,
-                silhouettePNGData: page.isCutout ? page.pngData : nil,
+                silhouettePNGData: silhouetteMaskData,
                 pixelSize: (tileW, tileH),
                 texelsPerUnitU: targetDensityU,
                 profile: profile,
@@ -1628,13 +1696,18 @@ private nonisolated final class PDFDetailTileCache: @unchecked Sendable {
 
             lock.lock()
             stampCounter += 1
-            entries[request.pageID] = CachedEntry(
+            var newEntry = CachedEntry(
                 texture: texture,
                 uvRect: request.uvRect,
                 texelsPerUnitU: request.texelsPerUnitU,
-                erasedCount: request.erasedPolygons.count + request.erasedCutouts.count,
+                erasedPolygonsCount: request.erasedPolygons.count,
+                erasedCutoutsCount: request.erasedCutouts.count,
                 stamp: stampCounter
             )
+            if let liveCutouts = pendingLiveCutouts[request.pageID], !liveCutouts.isEmpty {
+                patchEntry(&newEntry, cutouts: liveCutouts)
+            }
+            entries[request.pageID] = newEntry
             if entries.count > Self.maxCachedPages,
                let oldestKey = entries.min(by: { $0.value.stamp < $1.value.stamp })?.key {
                 entries.removeValue(forKey: oldestKey)
@@ -1643,6 +1716,83 @@ private nonisolated final class PDFDetailTileCache: @unchecked Sendable {
 
             DispatchQueue.main.async {
                 request.onReady()
+            }
+        }
+    }
+
+    func patchLiveErase(cutout: PDFErasedCutout, for pageID: UUID) {
+        lock.withLock {
+            pendingLiveCutouts[pageID, default: []].append(cutout)
+            guard var entry = entries[pageID] else { return }
+            patchEntry(&entry, cutouts: [cutout])
+            entries[pageID] = entry
+        }
+    }
+
+    func commitLiveErase(for pageID: UUID, committedCutoutCount: Int) {
+        lock.withLock {
+            pendingLiveCutouts.removeValue(forKey: pageID)
+            if var entry = entries[pageID] {
+                entry.erasedCutoutsCount = committedCutoutCount
+                entries[pageID] = entry
+            }
+        }
+    }
+
+    func clearLiveErases(cancellingPageIDs: Set<UUID>) {
+        lock.withLock {
+            pendingLiveCutouts.removeAll()
+            for id in cancellingPageIDs {
+                entries.removeValue(forKey: id)
+            }
+        }
+    }
+
+    private func patchEntry(_ entry: inout CachedEntry, cutouts: [PDFErasedCutout]) {
+        let tex = entry.texture
+        let texW = tex.width
+        let texH = tex.height
+        let entryUV = entry.uvRect
+        guard texW > 0, texH > 0, entryUV.width > 0.00001, entryUV.height > 0.00001 else { return }
+
+        for cutout in cutouts {
+            let expanded = cutout.uvRect.insetBy(dx: -0.002, dy: -0.002)
+            let overlap = expanded.intersection(entryUV)
+            guard !overlap.isNull, !overlap.isEmpty else { continue }
+
+            let x0 = max(0, Int(floor((overlap.minX - entryUV.minX) / entryUV.width * CGFloat(texW))))
+            let x1 = min(texW - 1, Int(ceil((overlap.maxX - entryUV.minX) / entryUV.width * CGFloat(texW))))
+            let y0 = max(0, Int(floor((overlap.minY - entryUV.minY) / entryUV.height * CGFloat(texH))))
+            let y1 = min(texH - 1, Int(ceil((overlap.maxY - entryUV.minY) / entryUV.height * CGFloat(texH))))
+            let patchW = x1 - x0 + 1
+            let patchH = y1 - y0 + 1
+            guard patchW > 0, patchH > 0 else { continue }
+
+            let patchUV = CGRect(
+                x: entryUV.minX + CGFloat(x0) / CGFloat(texW) * entryUV.width,
+                y: entryUV.minY + CGFloat(y0) / CGFloat(texH) * entryUV.height,
+                width: CGFloat(patchW) / CGFloat(texW) * entryUV.width,
+                height: CGFloat(patchH) / CGFloat(texH) * entryUV.height
+            )
+            var patchBytes = [UInt8](repeating: 0, count: patchW * patchH)
+            patchBytes.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                tex.getBytes(
+                    base,
+                    bytesPerRow: patchW,
+                    from: MTLRegionMake2D(x0, y0, patchW, patchH),
+                    mipmapLevel: 0
+                )
+            }
+            PDFImporter.applyErasedCutouts([cutout], uvRect: patchUV, width: patchW, height: patchH, to: &patchBytes)
+            patchBytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                tex.replace(
+                    region: MTLRegionMake2D(x0, y0, patchW, patchH),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: patchW
+                )
             }
         }
     }

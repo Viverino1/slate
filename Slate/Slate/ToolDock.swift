@@ -78,8 +78,6 @@ struct ToolDock: View {
     @Binding var inkWidth: CGFloat
     @Binding var highlighterColor: HighlighterColor
     @Binding var highlighterWidth: CGFloat
-    @Binding var eraserMode: EraserMode
-    @Binding var eraserWidth: CGFloat
     let session: CanvasSession
     let onViewportChange: (CGRect) -> Void
 
@@ -196,16 +194,11 @@ struct ToolDock: View {
         case .highlighter:
             title = "Highlighter"
             valueDescription = highlighterColor.title
-            swatch = Color(uiColor: highlighterColor.swatchColor(dark: isDark))
-            showSwatch = true
-        case .eraser:
-            title = "Eraser"
-            valueDescription = eraserMode == .stroke ? "Object Eraser" : "Precision Eraser"
             swatch = .clear
             showSwatch = false
-        case .lasso:
-            title = "Lasso"
-            valueDescription = "Selection"
+        case .eraser:
+            title = "Eraser"
+            valueDescription = "Object Eraser"
             swatch = .clear
             showSwatch = false
         }
@@ -220,7 +213,7 @@ struct ToolDock: View {
             }
         )
 
-        return toolIconView(for: tool, highlighterSwatch: swatch)
+        return toolIconView(for: tool)
             .foregroundStyle(Color(white: 0.12))
             .frame(width: 38, height: 38)
             .background {
@@ -278,7 +271,7 @@ struct ToolDock: View {
                             activePopover = nil
                         }
                     },
-                    onForceOrLongPress: tool == .lasso ? nil : {
+                    onForceOrLongPress: tool == .eraser ? nil : {
                         withAnimation(.snappy(duration: 0.24)) {
                             hoveredTool = nil
                             activePopover = .options
@@ -299,7 +292,7 @@ struct ToolDock: View {
             activePopover = (activePopover == .picker) ? nil : .picker
         }
         .accessibilityAction(named: "\(title) options") {
-            if tool != .lasso {
+            if tool != .eraser {
                 activePopover = .options
             }
         }
@@ -332,40 +325,30 @@ struct ToolDock: View {
     }
 
     @ViewBuilder
-    private func toolIconView(for toolChoice: WritingTool, highlighterSwatch: Color) -> some View {
+    private func toolIconView(for toolChoice: WritingTool) -> some View {
         switch toolChoice {
         case .pencil:
             Image(systemName: "pencil")
                 .font(.system(size: 19, weight: .medium))
         case .highlighter:
-            HighlighterMarkerIcon(tipColor: highlighterSwatch)
+            HighlighterMarkerIcon()
         case .eraser:
-            Image(systemName: eraserMode == .stroke ? "scribble.variable" : "eraser.fill")
-                .font(.system(size: 19, weight: .medium))
-        case .lasso:
-            Image(systemName: "lasso")
+            Image(systemName: "eraser.fill")
                 .font(.system(size: 19, weight: .medium))
         }
     }
 
     var toolPickerPopover: some View {
-        let isDark = colorScheme == .dark
-        let activeHighlighterColor = Color(uiColor: highlighterColor.swatchColor(dark: isDark))
-
-        return HStack(spacing: 8) {
+        HStack(spacing: 8) {
             toolModeOptionButton(choice: .pencil, label: "Pencil") {
                 Image(systemName: "pencil")
                     .font(.system(size: 18, weight: .medium))
             }
             toolModeOptionButton(choice: .highlighter, label: "Highlighter") {
-                HighlighterMarkerIcon(tipColor: activeHighlighterColor)
-            }
-            toolModeOptionButton(choice: .lasso, label: "Lasso") {
-                Image(systemName: "lasso")
-                    .font(.system(size: 18, weight: .medium))
+                HighlighterMarkerIcon()
             }
             toolModeOptionButton(choice: .eraser, label: "Eraser") {
-                Image(systemName: eraserMode == .stroke ? "scribble.variable" : "eraser.fill")
+                Image(systemName: "eraser.fill")
                     .font(.system(size: 18, weight: .medium))
             }
         }
@@ -426,32 +409,6 @@ struct ToolDock: View {
                 }
 
             case .eraser:
-                HStack(spacing: 8) {
-                    eraserModeButton(
-                        mode: .stroke,
-                        icon: "scribble.variable",
-                        label: "Object Eraser"
-                    )
-                    eraserModeButton(
-                        mode: .regular,
-                        icon: "eraser.fill",
-                        label: "Precision Eraser"
-                    )
-                }
-
-                Divider()
-                    .opacity(eraserMode == .regular ? 1 : 0.35)
-
-                thicknessPresetsRow(
-                    presets: InkStroke.eraserWidthPresets,
-                    dotSizes: [8, 12, 18],
-                    selectedWidth: $eraserWidth,
-                    swatch: Color.primary.opacity(eraserMode == .regular ? 0.85 : 0.28),
-                    showSelection: eraserMode == .regular
-                )
-                .allowsHitTesting(eraserMode == .regular)
-
-            case .lasso:
                 EmptyView()
             }
         }
@@ -485,7 +442,7 @@ struct ToolDock: View {
                         dismissMenu()
                     }
                 },
-                onForceOrLongPress: choice == .lasso ? nil : {
+                onForceOrLongPress: choice == .eraser ? nil : {
                     withAnimation(.snappy(duration: 0.24)) {
                         hoveredTool = nil
                         tool = choice
@@ -507,7 +464,7 @@ struct ToolDock: View {
             dismissMenu()
         }
         .accessibilityAction(named: "\(label) options") {
-            if choice != .lasso {
+            if choice != .eraser {
                 tool = choice
                 activePopover = .options
             }
@@ -517,40 +474,6 @@ struct ToolDock: View {
     private func dismissMenu() {
         hoveredTool = nil
         activePopover = nil
-    }
-
-    private func eraserModeButton(mode: EraserMode, icon: String, label: String) -> some View {
-        selectableIconButton(selected: eraserMode == mode, label: label) {
-            withAnimation(.snappy(duration: 0.22)) {
-                eraserMode = mode
-                dismissMenu()
-            }
-        } icon: {
-            Image(systemName: icon)
-                .font(.system(size: 18, weight: .medium))
-        }
-    }
-
-    private func selectableIconButton<IconContent: View>(
-        selected: Bool,
-        label: String,
-        action: @escaping () -> Void,
-        @ViewBuilder icon: () -> IconContent
-    ) -> some View {
-        Button(action: action) {
-            icon()
-                .foregroundStyle(.primary)
-                .frame(width: 38, height: 38)
-                .background {
-                    if selected {
-                        Circle().fill(Color.primary.opacity(0.12))
-                    }
-                }
-                .contentShape(.circle)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func thicknessPresetsRow(
@@ -779,12 +702,12 @@ final class PencilPressControl: UIView {
                 currentHoverTool = nextHover
                 cancelHoverHold()
                 onHoverToolChange?(nextHover)
-                if let hovered = nextHover, hovered != .lasso, overToolButton {
+                if let hovered = nextHover, hovered != .eraser, overToolButton {
                     scheduleHoverHold(for: hovered)
                 }
             } else if !overToolButton {
                 cancelHoverHold()
-            } else if let hovered = nextHover, hovered != .lasso, hoverHoldTask == nil {
+            } else if let hovered = nextHover, hovered != .eraser, hoverHoldTask == nil {
                 scheduleHoverHold(for: hovered)
             }
         }
@@ -864,30 +787,11 @@ final class PencilPressControl: UIView {
 }
 
 private struct HighlighterMarkerIcon: View {
-    let tipColor: Color
-
     var body: some View {
-        ZStack {
-            HighlighterTipFillShape()
-                .fill(tipColor)
-            HighlighterOutlineShape()
-                .stroke(style: StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round))
-        }
-        .frame(width: 19, height: 19)
-        .accessibilityHidden(true)
-    }
-}
-
-private struct HighlighterTipFillShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let s = min(rect.width, rect.height) / 24
-        var p = Path()
-        p.move(to: CGPoint(x: rect.minX + 10.1 * s, y: rect.minY + 3.7 * s))
-        p.addLine(to: CGPoint(x: rect.minX + 14.0 * s, y: rect.minY + 2.4 * s))
-        p.addLine(to: CGPoint(x: rect.minX + 14.4 * s, y: rect.minY + 6.5 * s))
-        p.addLine(to: CGPoint(x: rect.minX + 9.6 * s, y: rect.minY + 6.5 * s))
-        p.closeSubpath()
-        return p
+        HighlighterOutlineShape()
+            .stroke(style: StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round))
+            .frame(width: 19, height: 19)
+            .accessibilityHidden(true)
     }
 }
 

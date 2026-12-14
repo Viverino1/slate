@@ -189,16 +189,9 @@ nonisolated enum PDFImporter {
         var normalizedPoly: [CGPoint] = []
         normalizedPoly.reserveCapacity(lassoWorldPoints.count)
         let lassoPixels: [CGPoint] = lassoWorldPoints.map { pt in
-            let bx = (pt.x - page.frame.minX) / page.frame.width
-            let by = (pt.y - page.frame.minY) / page.frame.height
-            let (ux, uy): (CGFloat, CGFloat) = switch turns {
-            case 1: (by, 1 - bx)
-            case 2: (1 - bx, 1 - by)
-            case 3: (1 - by, bx)
-            default: (bx, by)
-            }
-            normalizedPoly.append(CGPoint(x: ux, y: uy))
-            return CGPoint(x: ux * CGFloat(width), y: uy * CGFloat(height))
+            let uv = worldPointToNormalizedUV(pt, in: page)
+            normalizedPoly.append(uv)
+            return CGPoint(x: uv.x * CGFloat(width), y: uv.y * CGFloat(height))
         }
 
         var rawBounds = CGRect.null
@@ -244,151 +237,63 @@ nonisolated enum PDFImporter {
         }
         guard renderedMask else { return nil }
 
-        // Object-aware cutout: seed with the lasso polygon, flood-fill 8-connected
-        // foreground components across the whole page (so letters, symbols, and
-        // page-wide lines aren't clipped), then absorb a 1-px AA edge skirt.
-        var selected = [UInt8](repeating: 0, count: width * height)
-        var queue: [Int] = []
-        queue.reserveCapacity(max(cropW * cropH / 8, 256))
-
-        var inkMinX = width
-        var inkMaxX = -1
-        var inkMinY = height
-        var inkMaxY = -1
-
-        @inline(__always)
-        func recordInkBounds(px: Int, py: Int, val: UInt8) {
-            guard val > 8 else { return }
-            if px < inkMinX { inkMinX = px }
-            if px > inkMaxX { inkMaxX = px }
-            if py < inkMinY { inkMinY = py }
-            if py > inkMaxY { inkMaxY = py }
-        }
-
-        let coreThreshold: UInt8 = 28
+        var selectedScratch = [UInt8](repeating: 0, count: width * height)
+        var coreSeeds: [Int] = []
+        var weakCoreSeeds: [Int] = []
+        var fringeSeeds: [Int] = []
+        coreSeeds.reserveCapacity(max(cropW * cropH / 8, 256))
         for ly in 0..<cropH {
             let py = minPY + ly
             let srcRow = py * width
             let localRow = ly * cropW
             for lx in 0..<cropW {
                 guard maskBytes[localRow + lx] > 0 else { continue }
-                let px = minPX + lx
-                let idx = srcRow + px
+                let idx = srcRow + minPX + lx
                 let val = pageBytes[idx]
-                if val >= coreThreshold {
-                    if selected[idx] < 2 {
-                        selected[idx] = 2
-                        queue.append(idx)
-                        recordInkBounds(px: px, py: py, val: val)
-                    }
+                if val >= primaryCoreThreshold {
+                    coreSeeds.append(idx)
+                } else if val >= fallbackCoreThreshold {
+                    weakCoreSeeds.append(idx)
                 } else if val > 0 {
-                    selected[idx] = 1
-                    recordInkBounds(px: px, py: py, val: val)
+                    fringeSeeds.append(idx)
                 }
             }
         }
 
-        let maxComponentPixels = 2_000_000
-        var head = 0
-        while head < queue.count {
-            let idx = queue[head]
-            head += 1
-            let px = idx % width
-            let py = idx / width
-            let y0 = max(0, py - 1)
-            let y1 = min(height - 1, py + 1)
-            let x0 = max(0, px - 1)
-            let x1 = min(width - 1, px + 1)
-            for ny in y0...y1 {
-                let rowBase = ny * width
-                for nx in x0...x1 {
-                    let nIdx = rowBase + nx
-                    if selected[nIdx] < 2, pageBytes[nIdx] >= coreThreshold {
-                        guard queue.count < maxComponentPixels else { break }
-                        selected[nIdx] = 2
-                        queue.append(nIdx)
-                        recordInkBounds(px: nx, py: ny, val: pageBytes[nIdx])
-                    }
-                }
-            }
+        let resolved = resolveCoreSeeds(
+            bytes: pageBytes,
+            width: width,
+            height: height,
+            primarySeeds: coreSeeds,
+            weakSeeds: weakCoreSeeds
+        )
+
+        guard let extracted = extractConnectedObject(
+            in: &pageBytes,
+            selectedScratch: &selectedScratch,
+            width: width,
+            height: height,
+            coreSeeds: resolved.seeds,
+            fringeSeeds: resolved.extraFringe + fringeSeeds,
+            coreThreshold: resolved.threshold
+        ) else {
+            return nil
         }
 
-        for idx in queue {
-            let px = idx % width
-            let py = idx / width
-            let y0 = max(0, py - 1)
-            let y1 = min(height - 1, py + 1)
-            let x0 = max(0, px - 1)
-            let x1 = min(width - 1, px + 1)
-            for ny in y0...y1 {
-                let rowBase = ny * width
-                for nx in x0...x1 {
-                    let nIdx = rowBase + nx
-                    let val = pageBytes[nIdx]
-                    if selected[nIdx] == 0, val > 0 {
-                        selected[nIdx] = 1
-                        recordInkBounds(px: nx, py: ny, val: val)
-                    }
-                }
-            }
-        }
-
-        guard inkMaxX >= inkMinX, inkMaxY >= inkMinY else { return nil }
-
-        let trimMinX = max(0, inkMinX - 1)
-        let trimMaxX = min(width - 1, inkMaxX + 1)
-        let trimMinY = max(0, inkMinY - 1)
-        let trimMaxY = min(height - 1, inkMaxY + 1)
-        let trimW = trimMaxX - trimMinX + 1
-        let trimH = trimMaxY - trimMinY + 1
-
-        var trimmedBytes = [UInt8](repeating: 0, count: trimW * trimH)
-        for ty in 0..<trimH {
-            let py = trimMinY + ty
-            let srcRow = py * width
-            let dstRow = ty * trimW
-            for tx in 0..<trimW {
-                let px = trimMinX + tx
-                let idx = srcRow + px
-                if selected[idx] > 0 {
-                    let val = pageBytes[idx]
-                    trimmedBytes[dstRow + tx] = val
-                    pageBytes[idx] = 0
-                }
-            }
-        }
+        let trimmedBytes = extracted.bytes
+        let trimW = extracted.width
+        let trimH = extracted.height
+        let u0 = CGFloat(extracted.trimMinX) / CGFloat(width)
+        let u1 = CGFloat(extracted.trimMaxX + 1) / CGFloat(width)
+        let v0 = CGFloat(extracted.trimMinY) / CGFloat(height)
+        let v1 = CGFloat(extracted.trimMaxY + 1) / CGFloat(height)
 
         guard let cutoutPNG = encodeGrayscalePNG(bytes: trimmedBytes, width: trimW, height: trimH),
               let erasedPNG = encodeGrayscalePNG(bytes: pageBytes, width: width, height: height) else {
             return nil
         }
 
-        let u0 = CGFloat(trimMinX) / CGFloat(width)
-        let u1 = CGFloat(trimMaxX + 1) / CGFloat(width)
-        let v0 = CGFloat(trimMinY) / CGFloat(height)
-        let v1 = CGFloat(trimMaxY + 1) / CGFloat(height)
-
-        func worldCorner(_ u: CGFloat, _ v: CGFloat) -> CGPoint {
-            let (bx, by): (CGFloat, CGFloat) = switch turns {
-            case 1: (1 - v, u)
-            case 2: (1 - u, 1 - v)
-            case 3: (v, 1 - u)
-            default: (u, v)
-            }
-            return CGPoint(
-                x: page.frame.minX + bx * page.frame.width,
-                y: page.frame.minY + by * page.frame.height
-            )
-        }
-
-        let wc0 = worldCorner(u0, v0)
-        let wc1 = worldCorner(u1, v1)
-        let cutoutFrame = CGRect(
-            x: min(wc0.x, wc1.x),
-            y: min(wc0.y, wc1.y),
-            width: max(abs(wc1.x - wc0.x), 4),
-            height: max(abs(wc1.y - wc0.y), 4)
-        )
+        let cutoutFrame = normalizedUVRectToWorldFrame(CGRect(x: u0, y: v0, width: u1 - u0, height: v1 - v0), on: page)
 
         let localUV = CGRect(x: u0, y: v0, width: u1 - u0, height: v1 - v0)
         let childSourceUV: CGRect?
@@ -477,7 +382,433 @@ nonisolated enum PDFImporter {
             erasedCutouts: page.erasedCutouts + [erasedCutout],
             sourceUVRect: page.sourceUVRect
         )
+        _ = turns
         return (cutoutPage, erasedPage)
+    }
+
+    @MainActor
+    private static var decodedBitmapCache: [(key: ObjectIdentifier, bytes: [UInt8], width: Int, height: Int)] = []
+
+    @MainActor
+    private static func cachedOrDecodeGrayscaleBitmap(for page: CanvasPDFPage) -> (bytes: [UInt8], width: Int, height: Int)? {
+        let key = ObjectIdentifier(page.storage)
+        if let hitIndex = decodedBitmapCache.firstIndex(where: { $0.key == key }) {
+            let entry = decodedBitmapCache.remove(at: hitIndex)
+            decodedBitmapCache.append(entry)
+            return (entry.bytes, entry.width, entry.height)
+        }
+        guard let decoded = decodeGrayscaleBitmap(from: page.pngData) else { return nil }
+        storeDecodedBitmap(key: key, bytes: decoded.bytes, width: decoded.width, height: decoded.height)
+        return decoded
+    }
+
+    @MainActor
+    private static func storeDecodedBitmap(key: ObjectIdentifier, bytes: [UInt8], width: Int, height: Int) {
+        decodedBitmapCache.removeAll { $0.key == key }
+        decodedBitmapCache.append((key: key, bytes: bytes, width: width, height: height))
+        if decodedBitmapCache.count > 4 {
+            decodedBitmapCache.removeFirst(decodedBitmapCache.count - 4)
+        }
+    }
+
+    struct LivePDFErasePatch {
+        let pageID: UUID
+        let sourceStorageKey: ObjectIdentifier
+        let width: Int
+        let height: Int
+        let dirtyMinX: Int
+        let dirtyMinY: Int
+        let dirtyWidth: Int
+        let dirtyHeight: Int
+        let cutout: PDFErasedCutout
+    }
+
+    @MainActor
+    final class PDFObjectEraseBuffer {
+        let sourcePage: CanvasPDFPage
+        let width: Int
+        let height: Int
+        private(set) var bytes: [UInt8]
+        private var selectedScratch: [UInt8]
+        private var pendingCutouts: [PDFErasedCutout] = []
+        private(set) var didModify = false
+        private(set) var isCompletelyEmpty = false
+
+        init?(page: CanvasPDFPage) {
+            guard page.frame.width > 0, page.frame.height > 0,
+                  let decoded = PDFImporter.cachedOrDecodeGrayscaleBitmap(for: page) else {
+                return nil
+            }
+            self.sourcePage = page
+            self.width = decoded.width
+            self.height = decoded.height
+            self.bytes = decoded.bytes
+            self.selectedScratch = [UInt8](repeating: 0, count: decoded.width * decoded.height)
+        }
+
+        func eraseCapsule(from start: CGPoint, to end: CGPoint, radius: CGFloat) -> LivePDFErasePatch? {
+            guard !isCompletelyEmpty else { return nil }
+            let uv0 = PDFImporter.worldPointToNormalizedUV(start, in: sourcePage)
+            let uv1 = PDFImporter.worldPointToNormalizedUV(end, in: sourcePage)
+            let p0 = CGPoint(x: uv0.x * CGFloat(width), y: uv0.y * CGFloat(height))
+            let p1 = CGPoint(x: uv1.x * CGFloat(width), y: uv1.y * CGFloat(height))
+
+            let pxPerWorldX = CGFloat(width) / max((sourcePage.rotation & 1) == 0 ? sourcePage.frame.width : sourcePage.frame.height, 1)
+            let radiusPx = max(radius * pxPerWorldX, 2)
+            let radSq = radiusPx * radiusPx
+
+            let minPX = max(0, Int(floor(min(p0.x, p1.x) - radiusPx)))
+            let maxPX = min(width - 1, Int(ceil(max(p0.x, p1.x) + radiusPx)))
+            let minPY = max(0, Int(floor(min(p0.y, p1.y) - radiusPx)))
+            let maxPY = min(height - 1, Int(ceil(max(p0.y, p1.y) + radiusPx)))
+            guard maxPX >= minPX, maxPY >= minPY else { return nil }
+
+            let dx = p1.x - p0.x
+            let dy = p1.y - p0.y
+            let lenSq = dx * dx + dy * dy
+
+            var coreSeeds: [Int] = []
+            var weakCoreSeeds: [Int] = []
+            var fringeSeeds: [Int] = []
+            for py in minPY...maxPY {
+                let fy = CGFloat(py) + 0.5
+                let row = py * width
+                for px in minPX...maxPX {
+                    let val = bytes[row + px]
+                    guard val > 0 else { continue }
+                    let fx = CGFloat(px) + 0.5
+                    let proj = lenSq > 1e-6
+                        ? max(0, min(1, ((fx - p0.x) * dx + (fy - p0.y) * dy) / lenSq))
+                        : 0
+                    let cx = p0.x + dx * proj - fx
+                    let cy = p0.y + dy * proj - fy
+                    if cx * cx + cy * cy <= radSq {
+                        let idx = row + px
+                        if val >= PDFImporter.primaryCoreThreshold {
+                            coreSeeds.append(idx)
+                        } else if val >= PDFImporter.fallbackCoreThreshold {
+                            weakCoreSeeds.append(idx)
+                        } else {
+                            fringeSeeds.append(idx)
+                        }
+                    }
+                }
+            }
+            guard !coreSeeds.isEmpty || !weakCoreSeeds.isEmpty || !fringeSeeds.isEmpty else { return nil }
+
+            let resolved = PDFImporter.resolveCoreSeeds(
+                bytes: bytes,
+                width: width,
+                height: height,
+                primarySeeds: coreSeeds,
+                weakSeeds: weakCoreSeeds
+            )
+
+            guard let extracted = PDFImporter.extractConnectedObject(
+                in: &bytes,
+                selectedScratch: &selectedScratch,
+                width: width,
+                height: height,
+                coreSeeds: resolved.seeds,
+                fringeSeeds: resolved.extraFringe + fringeSeeds,
+                coreThreshold: resolved.threshold
+            ), let objectPNG = PDFImporter.encodeGrayscalePNG(
+                bytes: extracted.bytes,
+                width: extracted.width,
+                height: extracted.height
+            ) else {
+                return nil
+            }
+
+            didModify = true
+            let u0 = CGFloat(extracted.trimMinX) / CGFloat(width)
+            let u1 = CGFloat(extracted.trimMaxX + 1) / CGFloat(width)
+            let v0 = CGFloat(extracted.trimMinY) / CGFloat(height)
+            let v1 = CGFloat(extracted.trimMaxY + 1) / CGFloat(height)
+            let localUV = CGRect(x: u0, y: v0, width: u1 - u0, height: v1 - v0)
+            let cutout = PDFErasedCutout(uvRect: localUV, maskPNGData: objectPNG)
+            pendingCutouts.append(cutout)
+
+            if sourcePage.isCutout {
+                isCompletelyEmpty = !bytes.contains(where: { $0 > 8 })
+            }
+
+            return LivePDFErasePatch(
+                pageID: sourcePage.id,
+                sourceStorageKey: ObjectIdentifier(sourcePage.storage),
+                width: width,
+                height: height,
+                dirtyMinX: extracted.trimMinX,
+                dirtyMinY: extracted.trimMinY,
+                dirtyWidth: extracted.width,
+                dirtyHeight: extracted.height,
+                cutout: cutout
+            )
+        }
+
+        func finalizeErasedPage() -> CanvasPDFPage? {
+            guard didModify,
+                  let pngData = PDFImporter.encodeGrayscalePNG(bytes: bytes, width: width, height: height) else {
+                return nil
+            }
+            let finalized = CanvasPDFPage(
+                id: sourcePage.id,
+                documentID: sourcePage.documentID,
+                frame: sourcePage.frame,
+                rotation: sourcePage.rotation,
+                isCutout: sourcePage.isCutout,
+                color: sourcePage.color,
+                pngData: pngData,
+                sourceDocumentID: sourcePage.sourceDocumentID,
+                sourcePageIndex: sourcePage.sourcePageIndex,
+                cleanupProfile: sourcePage.cleanupProfile,
+                erasedPolygons: sourcePage.erasedPolygons,
+                erasedCutouts: sourcePage.erasedCutouts + pendingCutouts,
+                sourceUVRect: sourcePage.sourceUVRect
+            )
+            PDFImporter.storeDecodedBitmap(key: ObjectIdentifier(finalized.storage), bytes: bytes, width: width, height: height)
+            return finalized
+        }
+    }
+
+    private static func worldPointToNormalizedUV(_ pt: CGPoint, in page: CanvasPDFPage) -> CGPoint {
+        let bx = (pt.x - page.frame.minX) / page.frame.width
+        let by = (pt.y - page.frame.minY) / page.frame.height
+        let turns = page.rotation & 3
+        let (ux, uy): (CGFloat, CGFloat) = switch turns {
+        case 1: (by, 1 - bx)
+        case 2: (1 - bx, 1 - by)
+        case 3: (1 - by, bx)
+        default: (bx, by)
+        }
+        return CGPoint(x: ux, y: uy)
+    }
+
+    private static func normalizedUVRectToWorldFrame(_ uv: CGRect, on page: CanvasPDFPage) -> CGRect {
+        let turns = page.rotation & 3
+        func worldCorner(_ u: CGFloat, _ v: CGFloat) -> CGPoint {
+            let (bx, by): (CGFloat, CGFloat) = switch turns {
+            case 1: (1 - v, u)
+            case 2: (1 - u, 1 - v)
+            case 3: (v, 1 - u)
+            default: (u, v)
+            }
+            return CGPoint(
+                x: page.frame.minX + bx * page.frame.width,
+                y: page.frame.minY + by * page.frame.height
+            )
+        }
+        let wc0 = worldCorner(uv.minX, uv.minY)
+        let wc1 = worldCorner(uv.maxX, uv.maxY)
+        return CGRect(
+            x: min(wc0.x, wc1.x),
+            y: min(wc0.y, wc1.y),
+            width: max(abs(wc1.x - wc0.x), 4),
+            height: max(abs(wc1.y - wc0.y), 4)
+        )
+    }
+
+    private static let primaryCoreThreshold: UInt8 = 92
+    private static let fallbackCoreThreshold: UInt8 = 28
+
+    /// Shared seed resolution for both Lasso and Eraser: prefers high-opacity core seeds (92+)
+    /// so AA/scan bridges do not merge adjacent symbols, promoting nearby 92+ edges when only
+    /// anti-aliased ink edges were hit, and falling back to 28+ only for genuinely light graphics.
+    private static func resolveCoreSeeds(
+        bytes: [UInt8],
+        width: Int,
+        height: Int,
+        primarySeeds: [Int],
+        weakSeeds: [Int]
+    ) -> (seeds: [Int], extraFringe: [Int], threshold: UInt8) {
+        if !primarySeeds.isEmpty {
+            return (primarySeeds, weakSeeds, primaryCoreThreshold)
+        }
+        guard !weakSeeds.isEmpty else {
+            return ([], [], primaryCoreThreshold)
+        }
+        var promotedSet = Set<Int>()
+        for idx in weakSeeds {
+            let px = idx % width
+            let py = idx / width
+            let y0 = max(0, py - 2)
+            let y1 = min(height - 1, py + 2)
+            let x0 = max(0, px - 2)
+            let x1 = min(width - 1, px + 2)
+            for ny in y0...y1 {
+                let row = ny * width
+                for nx in x0...x1 {
+                    let ni = row + nx
+                    if bytes[ni] >= primaryCoreThreshold {
+                        promotedSet.insert(ni)
+                    }
+                }
+            }
+        }
+        if !promotedSet.isEmpty {
+            return (Array(promotedSet), weakSeeds, primaryCoreThreshold)
+        }
+        return (weakSeeds, [], fallbackCoreThreshold)
+    }
+
+    private static func extractConnectedObject(
+        in pageBytes: inout [UInt8],
+        selectedScratch: inout [UInt8],
+        width: Int,
+        height: Int,
+        coreSeeds: [Int],
+        fringeSeeds: [Int] = [],
+        coreThreshold: UInt8 = primaryCoreThreshold
+    ) -> (bytes: [UInt8], trimMinX: Int, trimMaxX: Int, trimMinY: Int, trimMaxY: Int, width: Int, height: Int)? {
+        guard !coreSeeds.isEmpty || !fringeSeeds.isEmpty else { return nil }
+
+        var queue: [Int] = []
+        queue.reserveCapacity(max(coreSeeds.count, 256))
+        var touched: [Int] = []
+        touched.reserveCapacity(max(coreSeeds.count + fringeSeeds.count, 256))
+        defer {
+            for idx in touched {
+                selectedScratch[idx] = 0
+            }
+        }
+
+        var inkMinX = width
+        var inkMaxX = -1
+        var inkMinY = height
+        var inkMaxY = -1
+
+        @inline(__always)
+        func markPixel(_ idx: Int, _ px: Int, _ py: Int, level: UInt8) {
+            let val = pageBytes[idx]
+            if selectedScratch[idx] == 0 {
+                touched.append(idx)
+            }
+            if selectedScratch[idx] < level {
+                selectedScratch[idx] = level
+            }
+            if val > 0 {
+                if px < inkMinX { inkMinX = px }
+                if px > inkMaxX { inkMaxX = px }
+                if py < inkMinY { inkMinY = py }
+                if py > inkMaxY { inkMaxY = py }
+            }
+        }
+
+        for idx in coreSeeds where pageBytes[idx] >= coreThreshold {
+            if selectedScratch[idx] < 2 {
+                let px = idx % width
+                let py = idx / width
+                markPixel(idx, px, py, level: 2)
+                queue.append(idx)
+            }
+        }
+        for idx in fringeSeeds where pageBytes[idx] > 0 {
+            if selectedScratch[idx] == 0 {
+                let px = idx % width
+                let py = idx / width
+                markPixel(idx, px, py, level: 1)
+            }
+        }
+
+        // Stage 1: 4-connected core component traversal so diagonally-kissing symbols stay separate.
+        let maxComponentPixels = 2_000_000
+        var head = 0
+        while head < queue.count {
+            let idx = queue[head]
+            head += 1
+            let px = idx % width
+            let py = idx / width
+            if px > 0 {
+                let nIdx = idx - 1
+                if selectedScratch[nIdx] < 2, pageBytes[nIdx] >= coreThreshold, queue.count < maxComponentPixels {
+                    markPixel(nIdx, px - 1, py, level: 2)
+                    queue.append(nIdx)
+                }
+            }
+            if px + 1 < width {
+                let nIdx = idx + 1
+                if selectedScratch[nIdx] < 2, pageBytes[nIdx] >= coreThreshold, queue.count < maxComponentPixels {
+                    markPixel(nIdx, px + 1, py, level: 2)
+                    queue.append(nIdx)
+                }
+            }
+            if py > 0 {
+                let nIdx = idx - width
+                if selectedScratch[nIdx] < 2, pageBytes[nIdx] >= coreThreshold, queue.count < maxComponentPixels {
+                    markPixel(nIdx, px, py - 1, level: 2)
+                    queue.append(nIdx)
+                }
+            }
+            if py + 1 < height {
+                let nIdx = idx + width
+                if selectedScratch[nIdx] < 2, pageBytes[nIdx] >= coreThreshold, queue.count < maxComponentPixels {
+                    markPixel(nIdx, px, py + 1, level: 2)
+                    queue.append(nIdx)
+                }
+            }
+        }
+
+        // Stage 2: multi-ring AA/scan halo cleanup around selected core, stopping before unselected core pixels.
+        var frontier = queue
+        var nextFrontier: [Int] = []
+        for _ in 0..<4 {
+            nextFrontier.removeAll(keepingCapacity: true)
+            for idx in frontier {
+                let px = idx % width
+                let py = idx / width
+                let y0 = max(0, py - 1)
+                let y1 = min(height - 1, py + 1)
+                let x0 = max(0, px - 1)
+                let x1 = min(width - 1, px + 1)
+                for ny in y0...y1 {
+                    let rowBase = ny * width
+                    for nx in x0...x1 {
+                        let nIdx = rowBase + nx
+                        guard selectedScratch[nIdx] == 0 else { continue }
+                        let val = pageBytes[nIdx]
+                        guard val > 0, val < coreThreshold else { continue }
+                        let touchesOtherCore =
+                            (nx > 0 && selectedScratch[nIdx - 1] == 0 && pageBytes[nIdx - 1] >= coreThreshold)
+                            || (nx + 1 < width && selectedScratch[nIdx + 1] == 0 && pageBytes[nIdx + 1] >= coreThreshold)
+                            || (ny > 0 && selectedScratch[nIdx - width] == 0 && pageBytes[nIdx - width] >= coreThreshold)
+                            || (ny + 1 < height && selectedScratch[nIdx + width] == 0 && pageBytes[nIdx + width] >= coreThreshold)
+                        if !touchesOtherCore {
+                            markPixel(nIdx, nx, ny, level: 1)
+                            nextFrontier.append(nIdx)
+                        }
+                    }
+                }
+            }
+            if nextFrontier.isEmpty { break }
+            frontier = nextFrontier
+        }
+
+        guard inkMaxX >= inkMinX, inkMaxY >= inkMinY else { return nil }
+
+        let trimMinX = max(0, inkMinX - 1)
+        let trimMaxX = min(width - 1, inkMaxX + 1)
+        let trimMinY = max(0, inkMinY - 1)
+        let trimMaxY = min(height - 1, inkMaxY + 1)
+        let trimW = trimMaxX - trimMinX + 1
+        let trimH = trimMaxY - trimMinY + 1
+
+        var trimmedBytes = [UInt8](repeating: 0, count: trimW * trimH)
+        for ty in 0..<trimH {
+            let py = trimMinY + ty
+            let srcRow = py * width
+            let dstRow = ty * trimW
+            for tx in 0..<trimW {
+                let px = trimMinX + tx
+                let idx = srcRow + px
+                if selectedScratch[idx] > 0 {
+                    let val = pageBytes[idx]
+                    trimmedBytes[dstRow + tx] = val
+                    pageBytes[idx] = 0
+                }
+            }
+        }
+
+        return (trimmedBytes, trimMinX, trimMaxX, trimMinY, trimMaxY, trimW, trimH)
     }
 
     private static func decodeGrayscaleBitmap(from pngData: Data) -> (bytes: [UInt8], width: Int, height: Int)? {
@@ -1062,7 +1393,7 @@ nonisolated enum PDFImporter {
         }
     }
 
-    private static func applyErasedCutouts(
+    static func applyErasedCutouts(
         _ cutouts: [PDFErasedCutout],
         uvRect: CGRect,
         width: Int,
@@ -1070,9 +1401,7 @@ nonisolated enum PDFImporter {
         to alphaOutput: inout [UInt8]
     ) {
         for cutout in cutouts {
-            let overlap = cutout.uvRect.intersection(uvRect)
-            guard !overlap.isNull, !overlap.isEmpty,
-                  cutout.uvRect.width > 0.00001, cutout.uvRect.height > 0.00001,
+            guard cutout.uvRect.width > 0.00001, cutout.uvRect.height > 0.00001,
                   let decoded = decodeGrayscaleBitmap(from: cutout.maskPNGData),
                   decoded.width > 0, decoded.height > 0 else {
                 continue
@@ -1081,6 +1410,11 @@ nonisolated enum PDFImporter {
             let mw = decoded.width
             let mh = decoded.height
             let maskBytes = decoded.bytes
+            let expandedCutoutUV = cutout.uvRect.insetBy(dx: -1.0 / CGFloat(mw), dy: -1.0 / CGFloat(mh))
+            let overlap = expandedCutoutUV.intersection(uvRect)
+            guard !overlap.isNull, !overlap.isEmpty else {
+                continue
+            }
 
             let x0 = max(0, Int(floor((overlap.minX - uvRect.minX) / uvRect.width * CGFloat(width))))
             let x1 = min(width - 1, Int(ceil((overlap.maxX - uvRect.minX) / uvRect.width * CGFloat(width))))
@@ -1091,16 +1425,16 @@ nonisolated enum PDFImporter {
             for y in y0...y1 {
                 let v = uvRect.minY + (CGFloat(y) + 0.5) / CGFloat(height) * uvRect.height
                 let myCenter = Int(floor((v - cutout.uvRect.minY) / cutout.uvRect.height * CGFloat(mh)))
-                let my0 = max(0, myCenter - 2)
-                let my1 = min(mh - 1, myCenter + 2)
+                let my0 = max(0, myCenter - 1)
+                let my1 = min(mh - 1, myCenter + 1)
                 guard my0 <= my1 else { continue }
                 let dstRow = y * width
 
                 for x in x0...x1 {
                     let u = uvRect.minX + (CGFloat(x) + 0.5) / CGFloat(width) * uvRect.width
                     let mxCenter = Int(floor((u - cutout.uvRect.minX) / cutout.uvRect.width * CGFloat(mw)))
-                    let mx0 = max(0, mxCenter - 2)
-                    let mx1 = min(mw - 1, mxCenter + 2)
+                    let mx0 = max(0, mxCenter - 1)
+                    let mx1 = min(mw - 1, mxCenter + 1)
                     guard mx0 <= mx1 else { continue }
 
                     var peak: UInt8 = 0
@@ -1111,7 +1445,7 @@ nonisolated enum PDFImporter {
                             if val > peak { peak = val }
                         }
                     }
-                    if peak >= 2 {
+                    if peak >= 1 {
                         alphaOutput[dstRow + x] = 0
                     }
                 }

@@ -2,12 +2,7 @@ import UIKit
 import simd
 
 enum WritingTool: String, CaseIterable, Equatable, Sendable {
-    case pencil, highlighter, lasso, eraser
-}
-
-enum EraserMode: String, CaseIterable, Equatable, Sendable {
-    case stroke
-    case regular
+    case pencil, highlighter, eraser
 }
 
 nonisolated enum InkColor: String, Codable, CaseIterable, Equatable, Sendable {
@@ -726,8 +721,6 @@ nonisolated final class InkStroke: @unchecked Sendable {
     static let widthPresets: [CGFloat] = [1.8, 3.2, 9.0]
     nonisolated static let defaultHighlighterWidth: CGFloat = 20
     static let highlighterWidthPresets: [CGFloat] = [14, 20, 28]
-    nonisolated static let defaultEraserWidth: CGFloat = 18
-    static let eraserWidthPresets: [CGFloat] = [8, 18, 36]
     let id: UUID
     let points: [CGPoint]
     let color: InkColor
@@ -1004,113 +997,6 @@ nonisolated final class InkStroke: @unchecked Sendable {
             return target.contains(sample) || (isHighlighter && path.contains(sample))
         }
     }
-
-    func splitErasing(from start: CGPoint, to end: CGPoint, radius: CGFloat) -> [InkStroke]? {
-        let hitRadius = radius + (isHighlighter ? width * 0.25 : width * 0.42)
-        let hitRadiusSq = hitRadius * hitRadius
-        let sweep = CGRect(
-            x: min(start.x, end.x),
-            y: min(start.y, end.y),
-            width: abs(end.x - start.x),
-            height: abs(end.y - start.y)
-        ).insetBy(dx: -(hitRadius + 2), dy: -(hitRadius + 2))
-        guard bounds.intersects(sweep), !points.isEmpty else { return nil }
-
-        let abx = end.x - start.x
-        let aby = end.y - start.y
-        let abLenSq = abx * abx + aby * aby
-
-        func isPointErased(_ p: CGPoint) -> Bool {
-            let t = abLenSq > 0 ? min(max(((p.x - start.x) * abx + (p.y - start.y) * aby) / abLenSq, 0), 1) : 0
-            let cx = start.x + t * abx
-            let cy = start.y + t * aby
-            let dx = p.x - cx
-            let dy = p.y - cy
-            return (dx * dx + dy * dy) <= hitRadiusSq
-        }
-
-        if points.count == 1 {
-            return isPointErased(points[0]) ? [] : nil
-        }
-
-        let sampleStep = min(max(radius * 0.25, 1.0), 3.0)
-        var chains: [[CGPoint]] = []
-        var currentChain: [CGPoint] = []
-        var didErase = false
-
-        let p0 = points[0]
-        var prevErased = isPointErased(p0)
-        if prevErased {
-            didErase = true
-        } else {
-            currentChain.append(p0)
-        }
-
-        for idx in 1..<points.count {
-            let a = points[idx - 1]
-            let b = points[idx]
-            let segBox = CGRect(
-                x: min(a.x, b.x),
-                y: min(a.y, b.y),
-                width: abs(b.x - a.x),
-                height: abs(b.y - a.y)
-            )
-            guard segBox.intersects(sweep) else {
-                let bErased = isPointErased(b)
-                if bErased != prevErased {
-                    if !prevErased { currentChain.append(b) }
-                    if currentChain.count >= 2 { chains.append(currentChain) }
-                    currentChain.removeAll(keepingCapacity: true)
-                    prevErased = bErased
-                    if bErased { didErase = true }
-                } else if !bErased {
-                    if currentChain.isEmpty { currentChain.append(a) }
-                    currentChain.append(b)
-                }
-                continue
-            }
-
-            let segLen = hypot(b.x - a.x, b.y - a.y)
-            let steps = max(1, Int(ceil(segLen / sampleStep)))
-            var lastPoint = a
-            for s in 1...steps {
-                let frac = CGFloat(s) / CGFloat(steps)
-                let pt = CGPoint(x: a.x + (b.x - a.x) * frac, y: a.y + (b.y - a.y) * frac)
-                let erased = isPointErased(pt)
-                if erased {
-                    didErase = true
-                    if !prevErased {
-                        if currentChain.count >= 2 { chains.append(currentChain) }
-                        currentChain.removeAll(keepingCapacity: true)
-                    }
-                } else {
-                    if prevErased {
-                        currentChain = [pt]
-                    } else if s == steps || lastPoint != pt {
-                        if currentChain.isEmpty { currentChain.append(lastPoint) }
-                        currentChain.append(pt)
-                    }
-                }
-                prevErased = erased
-                lastPoint = pt
-            }
-        }
-
-        if currentChain.count >= 2 {
-            chains.append(currentChain)
-        }
-        guard didErase else { return nil }
-        return chains.compactMap {
-            InkStroke(
-                points: $0,
-                color: color,
-                width: width,
-                highlighterColor: highlighterColor,
-                smooth: smooth,
-                id: UUID()
-            )
-        }
-    }
 }
 
 final class CanvasPDFPage: Identifiable {
@@ -1282,7 +1168,6 @@ final class CanvasSession {
         case insert(strokes: [InkStroke], pages: [CanvasPDFPage])
         case erase(strokes: [(index: Int, stroke: InkStroke)], pages: [(index: Int, page: CanvasPDFPage)])
         case replace(strokes: [(index: Int, before: InkStroke, after: InkStroke)], pages: [(index: Int, before: CanvasPDFPage, after: CanvasPDFPage)])
-        case spliceStrokes([(index: Int, before: InkStroke, after: [InkStroke])])
         case group([Edit])
 
         var dirtyBounds: CGRect {
@@ -1300,11 +1185,6 @@ final class CanvasSession {
                 }
                 for item in changedPages {
                     bounds = bounds.union(item.before.frame).union(item.after.frame)
-                }
-            case .spliceStrokes(let items):
-                for item in items {
-                    bounds = bounds.union(item.before.bounds)
-                    for s in item.after { bounds = bounds.union(s.bounds) }
                 }
             case .group(let edits):
                 for sub in edits {
@@ -1848,16 +1728,6 @@ final class CanvasSession {
         apply(edits.count == 1 ? edits[0] : .group(edits))
     }
 
-    func replaceErasedStrokes(_ replacements: [UUID: [InkStroke]]) {
-        guard !replacements.isEmpty else { return }
-        let items: [(index: Int, before: InkStroke, after: [InkStroke])] = strokes.enumerated().compactMap { index, stroke in
-            guard let after = replacements[stroke.id] else { return nil }
-            return (index, stroke, after)
-        }
-        guard !items.isEmpty else { return }
-        apply(.spliceStrokes(items))
-    }
-
     func recolor(_ strokeIDs: Set<UUID>, pageIDs: Set<UUID> = [], to color: InkColor) {
         guard !strokeIDs.isEmpty || !pageIDs.isEmpty else { return }
         let changedStrokes = strokeIDs.isEmpty ? [] : strokes.enumerated().compactMap { index, stroke -> (index: Int, before: InkStroke, after: InkStroke)? in
@@ -1902,10 +1772,6 @@ final class CanvasSession {
             for (index, before, _) in changedPages {
                 pdfPages[index] = before
             }
-        case .spliceStrokes(let items):
-            for item in items {
-                strokes.replaceSubrange(item.index..<(item.index + item.after.count), with: [item.before])
-            }
         case .group(let edits):
             for sub in edits.reversed() {
                 revertEdit(sub)
@@ -1947,10 +1813,6 @@ final class CanvasSession {
             }
             for (index, _, after) in changedPages {
                 pdfPages[index] = after
-            }
-        case .spliceStrokes(let items):
-            for item in items.reversed() {
-                strokes.replaceSubrange(item.index...item.index, with: item.after)
             }
         case .group(let edits):
             for sub in edits {

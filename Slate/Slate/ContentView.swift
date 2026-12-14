@@ -9,8 +9,6 @@ struct ContentView: View {
     @AppStorage("Toolbar Ink Width") private var inkWidth: Double = Double(InkStroke.defaultWidth)
     @AppStorage("Toolbar Highlighter Color") private var highlighterColor: HighlighterColor = .green
     @AppStorage("Toolbar Highlighter Width") private var highlighterWidth: Double = Double(InkStroke.defaultHighlighterWidth)
-    @AppStorage("Toolbar Eraser Mode") private var eraserMode: EraserMode = .stroke
-    @AppStorage("Toolbar Eraser Width") private var eraserWidth: Double = Double(InkStroke.defaultEraserWidth)
     @State private var surface = CanvasReference()
     @State private var menuModel = CanvasMenuModel()
     @State private var showPDFImporter = false
@@ -27,8 +25,6 @@ struct ContentView: View {
             inkWidth: resolvedWidth(inkWidth, fallback: InkStroke.defaultWidth),
             highlighterColor: highlighterColor,
             highlighterWidth: resolvedWidth(highlighterWidth, fallback: InkStroke.defaultHighlighterWidth),
-            eraserMode: eraserMode,
-            eraserWidth: resolvedWidth(eraserWidth, fallback: InkStroke.defaultEraserWidth),
             revision: session.revision,
             openFiles: openFiles,
             reference: surface,
@@ -57,8 +53,6 @@ struct ContentView: View {
                 inkWidth: cgFloatBinding($inkWidth, fallback: InkStroke.defaultWidth),
                 highlighterColor: $highlighterColor,
                 highlighterWidth: cgFloatBinding($highlighterWidth, fallback: InkStroke.defaultHighlighterWidth),
-                eraserMode: $eraserMode,
-                eraserWidth: cgFloatBinding($eraserWidth, fallback: InkStroke.defaultEraserWidth),
                 session: session
             ) { viewport in
                 surface.fitViewport = viewport
@@ -303,8 +297,6 @@ private struct WritingSurface: UIViewRepresentable {
     let inkWidth: CGFloat
     let highlighterColor: HighlighterColor
     let highlighterWidth: CGFloat
-    let eraserMode: EraserMode
-    let eraserWidth: CGFloat
     let revision: Int
     let openFiles: () -> Void
     let reference: CanvasReference
@@ -317,8 +309,6 @@ private struct WritingSurface: UIViewRepresentable {
         canvas.inkWidth = inkWidth
         canvas.highlighterColor = highlighterColor
         canvas.highlighterWidth = highlighterWidth
-        canvas.eraserMode = eraserMode
-        canvas.eraserWidth = eraserWidth
         canvas.onOpenFiles = openFiles
         canvas.fitViewport = reference.fitViewport
         canvas.menuModel = menuModel
@@ -332,8 +322,6 @@ private struct WritingSurface: UIViewRepresentable {
         view.inkWidth = inkWidth
         view.highlighterColor = highlighterColor
         view.highlighterWidth = highlighterWidth
-        view.eraserMode = eraserMode
-        view.eraserWidth = eraserWidth
         view.onOpenFiles = openFiles
         view.fitViewport = reference.fitViewport
         view.menuModel = menuModel
