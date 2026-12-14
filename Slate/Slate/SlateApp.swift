@@ -4,6 +4,7 @@ import UIKit
 @main
 final class SlateApp: UIResponder, UIApplicationDelegate {
     static let showFPSKey = "Show FPS Counter"
+    static let showSizeOptionsKey = "Toolbar Show Size Options"
     private var recoveredScenes: [String: SlateScene] = [:]
 
     override func buildMenu(with builder: UIMenuBuilder) {
@@ -41,10 +42,27 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
             let viewMenu = UIMenu(title: "View", identifier: .view, children: [fpsSection])
             builder.insertSibling(viewMenu, afterMenu: .edit)
         }
+
+        let sizeOptionsCommand = UICommand(
+            title: "Show Size Options",
+            action: #selector(toggleSizeOptions(_:))
+        )
+        let toolbarMenu = UIMenu(
+            title: "Toolbar",
+            identifier: UIMenu.Identifier("com.vivekmaddineni.Slate.toolbar"),
+            children: [sizeOptionsCommand]
+        )
+        if builder.menu(for: .view) != nil {
+            builder.insertSibling(toolbarMenu, afterMenu: .view)
+        } else if builder.menu(for: .edit) != nil {
+            builder.insertSibling(toolbarMenu, afterMenu: .edit)
+        } else {
+            builder.insertChild(toolbarMenu, atEndOfMenu: .root)
+        }
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(toggleFPSCounter(_:)) {
+        if action == #selector(toggleFPSCounter(_:)) || action == #selector(toggleSizeOptions(_:)) {
             return true
         }
         if action == #selector(saveActiveNote(_:)) {
@@ -56,6 +74,8 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
     override func validate(_ command: UICommand) {
         if command.action == #selector(toggleFPSCounter(_:)) {
             command.state = UserDefaults.standard.bool(forKey: Self.showFPSKey) ? .on : .off
+        } else if command.action == #selector(toggleSizeOptions(_:)) {
+            command.state = UserDefaults.standard.bool(forKey: Self.showSizeOptionsKey) ? .on : .off
         } else if command.action == #selector(saveActiveNote(_:)) {
             command.attributes = activeBrowser?.canSaveActiveNote == true ? [] : [.disabled]
         }
@@ -88,6 +108,12 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
         let next = !UserDefaults.standard.bool(forKey: Self.showFPSKey)
         UserDefaults.standard.set(next, forKey: Self.showFPSKey)
         UIMenuSystem.main.setNeedsRebuild()
+        UIMenuSystem.main.setNeedsRevalidate()
+    }
+
+    @objc private func toggleSizeOptions(_ sender: Any?) {
+        let defaults = UserDefaults.standard
+        defaults.set(!defaults.bool(forKey: Self.showSizeOptionsKey), forKey: Self.showSizeOptionsKey)
         UIMenuSystem.main.setNeedsRevalidate()
     }
 

@@ -26,6 +26,7 @@ struct CanvasMetalFrame {
     let selectedPageIDs: Set<UUID>
     let selectionTransform: CanvasSelectionTransform?
     let draft: StrokeDraft?
+    let precisionFragments: [InkStroke]
 }
 
 private struct CanvasUniforms {
@@ -391,6 +392,19 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             stencilTag: &stencilTag
         )
 
+        let visibleFragments = frame.precisionFragments.filter { $0.bounds.intersects(visible) }
+        for stroke in visibleFragments {
+            guard let color = stroke.highlighterColor else { continue }
+            drawDynamicHighlighter(
+                encoder: encoder,
+                uniforms: &baseUniforms,
+                vertices: stroke.metalVertices(forZoom: frame.zoom),
+                color: color,
+                dark: frame.dark,
+                stencilTag: &stencilTag
+            )
+        }
+
         // Live highlighter draft renders beneath static pen ink so writing over highlights stays crisp.
         if let draft = frame.draft, let hlColor = draft.highlighterColor {
             drawLiveDraftHighlighter(
@@ -411,9 +425,19 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             visible: visible
         )
 
+        for stroke in visibleFragments where !stroke.isHighlighter {
+            drawDynamicPen(
+                encoder: encoder, uniforms: &baseUniforms, vertices: stroke.metalVertices(forZoom: frame.zoom),
+                color: stroke.color, dark: frame.dark
+            )
+        }
+
         // 4. Live pen draft
         if let draft = frame.draft, !draft.isHighlighter {
-            drawLiveDraftPen(encoder: encoder, uniforms: &baseUniforms, draft: draft, dark: frame.dark)
+            drawDynamicPen(
+                encoder: encoder, uniforms: &baseUniforms, vertices: draft.currentMetalVertices(),
+                color: draft.color, dark: frame.dark
+            )
         }
 
         // 5. Moving / resizing selection overlay items
@@ -780,14 +804,14 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         stencilTag += 1
     }
 
-    private func drawLiveDraftPen(
+    private func drawDynamicPen(
         encoder: MTLRenderCommandEncoder,
         uniforms: inout CanvasUniforms,
-        draft: StrokeDraft,
+        vertices rawVertices: [SIMD2<Float>],
+        color: InkColor,
         dark: Bool
     ) {
-        let rawVertices = draft.currentMetalVertices()
-        let colorIndex = draft.color.metalIndex
+        let colorIndex = color.metalIndex
         let vertices = rawVertices.map { PenMetalVertex(position: $0, colorIndex: colorIndex) }
         guard vertices.count >= 3, let upload = uploadDynamicVertices(vertices) else { return }
         var palette = Self.penPalette(dark: dark)

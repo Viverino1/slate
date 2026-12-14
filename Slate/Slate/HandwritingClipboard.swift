@@ -26,15 +26,7 @@ final class HandwritingClipboard {
         box = pages.reduce(box) { $0.union($1.frame) }
         guard !box.isNull else { return }
 
-        let encodedStrokes = strokes.map {
-            EncodedStroke(
-                points: $0.points,
-                color: $0.color,
-                width: $0.width,
-                highlighterColor: $0.highlighterColor,
-                smooth: $0.smooth ? nil : false
-            )
-        }
+        let encodedStrokes = strokes.map(\.encoded)
         var referencedDocs: [UUID: Data] = [:]
         for page in pages {
             if let docID = page.sourceDocumentID, let data = pdfDocuments[docID] {
@@ -74,15 +66,8 @@ final class HandwritingClipboard {
     func pasteContent(centeredAt targetCenter: CGPoint) -> (strokes: [InkStroke], pages: [CanvasPDFPage], pdfDocuments: [UUID: Data]) {
         guard let copiedContent else { return ([], [], [:]) }
         let offset = CGPoint(x: targetCenter.x - copiedContent.center.x, y: targetCenter.y - copiedContent.center.y)
-        let strokes = copiedContent.strokes.compactMap { encoded in
-            let shifted = encoded.points.map { CGPoint(x: $0.x + offset.x, y: $0.y + offset.y) }
-            return InkStroke(
-                points: shifted,
-                color: encoded.color,
-                width: encoded.width,
-                highlighterColor: encoded.highlighterColor,
-                smooth: encoded.smooth ?? true
-            )
+        let strokes = copiedContent.strokes.compactMap {
+            InkStroke(encoded: $0, translation: offset)
         }
         let pages = Self.clonePages(copiedContent.pages, offset: offset)
         return (strokes, pages, copiedContent.pdfDocuments)

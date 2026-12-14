@@ -8,6 +8,62 @@ final class CanvasMenuModel {
     var pastePoint: CGPoint?
 }
 
+struct ToolMenuHitTarget: UIViewRepresentable {
+    let register: (UIView) -> Void
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        register(view)
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        register(view)
+    }
+}
+
+final class ToolMenuTargets<Item: Hashable> {
+    private final class Target {
+        weak var view: UIView?
+
+        init(_ view: UIView) {
+            self.view = view
+        }
+    }
+
+    private var targets: [Item: Target] = [:]
+    var items: [Item] { Array(targets.keys) }
+
+    func register(_ view: UIView, for item: Item) {
+        if targets[item]?.view !== view {
+            targets[item] = Target(view)
+        }
+    }
+
+    func frame(for item: Item) -> CGRect? {
+        guard let view = targets[item]?.view, let window = view.window,
+              let screen = window.windowScene?.screen, !view.bounds.isEmpty else { return nil }
+        return window.convert(view.convert(view.bounds, to: window), to: screen.coordinateSpace)
+    }
+
+    func closest(to point: CGPoint, among items: [Item]) -> Item? {
+        var nearest: Item?
+        var bestDistanceSquared = CGFloat.infinity
+        for item in items {
+            guard let frame = frame(for: item) else { continue }
+            let dx = point.x - frame.midX
+            let dy = point.y - frame.midY
+            let distanceSquared = dx * dx + dy * dy
+            if distanceSquared < bestDistanceSquared {
+                nearest = item
+                bestDistanceSquared = distanceSquared
+            }
+        }
+        return nearest
+    }
+}
+
 struct SwatchCirclesRow<Choice: Hashable>: View {
     let choices: [Choice]
     let selected: Choice?
@@ -17,6 +73,8 @@ struct SwatchCirclesRow<Choice: Hashable>: View {
     let spacing: CGFloat
     let colorForChoice: (Choice, Bool) -> UIColor
     let labelForChoice: (Choice, Bool) -> String
+    var hovered: ((Choice) -> Bool)? = nil
+    var registerChoiceTarget: ((Choice, UIView) -> Void)? = nil
     let onSelect: (Choice) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -26,11 +84,12 @@ struct SwatchCirclesRow<Choice: Hashable>: View {
         HStack(spacing: spacing) {
             ForEach(choices, id: \.self) { choice in
                 let isSelected = selected == choice
+                let isHovered = hovered?(choice) ?? false
                 Button {
                     onSelect(choice)
                 } label: {
                     ZStack {
-                        if isSelected {
+                        if isSelected || isHovered {
                             Circle()
                                 .strokeBorder(Color.primary.opacity(0.75), lineWidth: 2)
                                 .frame(width: ringSize, height: ringSize)
@@ -43,9 +102,17 @@ struct SwatchCirclesRow<Choice: Hashable>: View {
                             .frame(width: circleSize, height: circleSize)
                     }
                     .frame(width: hitSize, height: hitSize)
+                    .background {
+                        Circle().fill(Color.primary.opacity(isHovered ? 0.16 : 0))
+                    }
                     .contentShape(.circle)
                 }
                 .buttonStyle(.plain)
+                .background {
+                    if let registerChoiceTarget {
+                        ToolMenuHitTarget { registerChoiceTarget(choice, $0) }
+                    }
+                }
                 .accessibilityLabel(labelForChoice(choice, isDark))
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
@@ -59,6 +126,8 @@ struct InkColorCircles: View {
     let ringSize: CGFloat
     let hitSize: CGFloat
     let spacing: CGFloat
+    var hovered: ((InkColor) -> Bool)? = nil
+    var registerChoiceTarget: ((InkColor, UIView) -> Void)? = nil
     let onSelect: (InkColor) -> Void
 
     var body: some View {
@@ -73,6 +142,8 @@ struct InkColorCircles: View {
             labelForChoice: { choice, isDark in
                 choice == .adaptive ? (isDark ? "White" : "Black") : choice.title
             },
+            hovered: hovered,
+            registerChoiceTarget: registerChoiceTarget,
             onSelect: onSelect
         )
     }
@@ -84,6 +155,8 @@ struct HighlighterColorCircles: View {
     let ringSize: CGFloat
     let hitSize: CGFloat
     let spacing: CGFloat
+    var hovered: ((HighlighterColor) -> Bool)? = nil
+    var registerChoiceTarget: ((HighlighterColor, UIView) -> Void)? = nil
     let onSelect: (HighlighterColor) -> Void
 
     var body: some View {
@@ -96,6 +169,8 @@ struct HighlighterColorCircles: View {
             spacing: spacing,
             colorForChoice: { $0.swatchColor(dark: $1) },
             labelForChoice: { choice, _ in choice.title },
+            hovered: hovered,
+            registerChoiceTarget: registerChoiceTarget,
             onSelect: onSelect
         )
     }

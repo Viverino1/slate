@@ -63,6 +63,29 @@ private enum DockPosition: String, CaseIterable {
 }
 
 struct ToolDock: View {
+    private enum ToolOption: Hashable {
+        case pencilWidth(CGFloat)
+        case highlighterWidth(CGFloat)
+        case pencilColor(InkColor)
+        case highlighterColor(HighlighterColor)
+        case eraserMode(EraserMode)
+
+        var isSize: Bool {
+            switch self {
+            case .pencilWidth, .highlighterWidth: true
+            case .pencilColor, .highlighterColor, .eraserMode: false
+            }
+        }
+
+        var tool: WritingTool {
+            switch self {
+            case .pencilWidth, .pencilColor: .pencil
+            case .highlighterWidth, .highlighterColor: .highlighter
+            case .eraserMode: .eraser
+            }
+        }
+    }
+
     fileprivate static let longSide: CGFloat = 206
     fileprivate static let shortSide: CGFloat = 60
     fileprivate static let edgeInset: CGFloat = 20
@@ -73,6 +96,8 @@ struct ToolDock: View {
     @Binding var inkWidth: CGFloat
     @Binding var highlighterColor: HighlighterColor
     @Binding var highlighterWidth: CGFloat
+    @Binding var eraserMode: EraserMode
+    let showsSizeOptions: Bool
     let session: CanvasSession
     let onViewportChange: (CGRect) -> Void
 
@@ -82,8 +107,10 @@ struct ToolDock: View {
     @State private var isPickerOpen = false
     @State private var optionsTool: WritingTool?
     @State private var hoveredTool: WritingTool?
+    @State private var hoveredOption: ToolOption?
+    @State private var optionTargets = ToolMenuTargets<ToolOption>()
     @State private var wasPickerOpenAtTouchDown = false
-    @State private var pickerButtonFrames: [WritingTool: CGRect] = [:]
+    @State private var pickerTargets = ToolMenuTargets<WritingTool>()
     @GestureState(resetTransaction: Transaction(animation: Self.snap)) private var translation: CGSize = .zero
 
     var body: some View {
@@ -177,25 +204,21 @@ struct ToolDock: View {
         let isDark = colorScheme == .dark
         let title: String
         let valueDescription: String
-        let swatch: Color
-        let showSwatch: Bool
+        let swatch: Color?
 
         switch tool {
         case .pencil:
             title = "Pencil"
             valueDescription = inkColor.title
-            swatch = Color(uiColor: inkColor.uiColor(dark: isDark))
-            showSwatch = inkColor != .adaptive
+            swatch = isDark && inkColor == .adaptive ? nil : Color(uiColor: inkColor.uiColor(dark: isDark))
         case .highlighter:
             title = "Highlighter"
             valueDescription = highlighterColor.title
-            swatch = .clear
-            showSwatch = false
+            swatch = Color(uiColor: highlighterColor.swatchColor(dark: isDark))
         case .eraser:
             title = "Eraser"
-            valueDescription = "Object Eraser"
-            swatch = .clear
-            showSwatch = false
+            valueDescription = eraserMode.title
+            swatch = nil
         }
 
         return toolIconView(for: tool)
@@ -205,12 +228,18 @@ struct ToolDock: View {
                 selectionHighlight(dark: isDark)
             }
             .overlay(alignment: .bottomTrailing) {
-                if showSwatch {
+                if let swatch {
                     Circle()
                         .fill(swatch)
                         .overlay(Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.75))
                         .frame(width: 8, height: 8)
                         .padding(5)
+                } else if tool == .eraser {
+                    eraserModeIcon(eraserMode, size: 10, ink: Color(white: 0.12))
+                        .frame(width: 15, height: 15)
+                        .background(.white, in: .circle)
+                        .padding(2)
+                        .accessibilityHidden(true)
                 }
             }
             .frame(width: 44, height: 44)
@@ -229,7 +258,7 @@ struct ToolDock: View {
                     },
                     isGlobalPointOverTool: { globalPoint, choice in
                         guard isPickerOpen, optionsTool == nil,
-                              let rect = pickerButtonFrames[choice] else { return false }
+                              let rect = pickerTargets.frame(for: choice) else { return false }
                         return rect.insetBy(dx: -8, dy: -20).contains(globalPoint)
                     },
                     onHoverToolChange: { next in
@@ -238,6 +267,8 @@ struct ToolDock: View {
                         }
                     },
                     onHoverHoldTool: showOptions,
+                    onOptionsMove: highlightOption,
+                    onOptionsEnd: finishOptionDrag,
                     onSlideEnd: { globalPoint, slidOut in
                         let target = hoveredTool ?? (slidOut ? hitPickerTool(at: globalPoint) : nil)
                         hoveredTool = nil
@@ -248,9 +279,10 @@ struct ToolDock: View {
                             dismissMenu()
                         }
                     },
-                    onForceOrLongPress: tool == .eraser ? nil : { showOptions(for: tool) },
+                    onForceOrLongPress: { showOptions(for: tool) },
                     onCancel: {
                         hoveredTool = nil
+                        hoveredOption = nil
                     }
                 )
                 .frame(width: dock.isVertical ? 60 : 66, height: dock.isVertical ? 66 : 60)
@@ -280,18 +312,7 @@ struct ToolDock: View {
     }
 
     private func hitPickerTool(at globalPoint: CGPoint) -> WritingTool? {
-        var bestTool: WritingTool?
-        var bestDistSq = CGFloat.greatestFiniteMagnitude
-        for (choice, rect) in pickerButtonFrames where !rect.isEmpty {
-            let dx = globalPoint.x - rect.midX
-            let dy = globalPoint.y - rect.midY
-            let distSq = dx * dx + dy * dy
-            if distSq < bestDistSq {
-                bestDistSq = distSq
-                bestTool = choice
-            }
-        }
-        return bestTool
+        pickerTargets.closest(to: globalPoint, among: WritingTool.allCases)
     }
 
     @ViewBuilder
@@ -323,9 +344,6 @@ struct ToolDock: View {
             }
         }
         .padding(10)
-        .onDisappear {
-            pickerButtonFrames.removeAll()
-        }
     }
 
     @ViewBuilder
@@ -337,52 +355,92 @@ struct ToolDock: View {
         VStack(spacing: 12) {
             switch choice {
             case .pencil:
-                thicknessPresetsRow(
-                    presets: InkStroke.widthPresets,
-                    dotSizes: [6, 10, 16],
-                    selectedWidth: $inkWidth,
-                    swatch: activeInkColor
-                )
+                if showsSizeOptions {
+                    thicknessPresetsRow(
+                        presets: InkStroke.widthPresets,
+                        dotSizes: [6, 10, 16],
+                        selectedWidth: inkWidth,
+                        swatch: activeInkColor,
+                        option: ToolOption.pencilWidth
+                    )
 
-                Divider()
+                    Divider()
+                }
 
                 InkColorCircles(
-                    selectedColor: inkColor,
+                    selectedColor: nil,
                     circleSize: 26,
                     ringSize: 34,
                     hitSize: 38,
-                    spacing: 10
-                ) { choice in
-                    inkColor = choice
-                    optionsTool = nil
-                }
+                    spacing: 10,
+                    hovered: { hoveredOption == .pencilColor($0) },
+                    registerChoiceTarget: { optionTargets.register($1, for: .pencilColor($0)) }
+                ) { chooseOption(.pencilColor($0)) }
 
             case .highlighter:
-                thicknessPresetsRow(
-                    presets: InkStroke.highlighterWidthPresets,
-                    dotSizes: [8, 12, 18],
-                    selectedWidth: $highlighterWidth,
-                    swatch: activeHighlighterColor
-                )
+                if showsSizeOptions {
+                    thicknessPresetsRow(
+                        presets: InkStroke.highlighterWidthPresets,
+                        dotSizes: [8, 12, 18],
+                        selectedWidth: highlighterWidth,
+                        swatch: activeHighlighterColor,
+                        option: ToolOption.highlighterWidth
+                    )
 
-                Divider()
+                    Divider()
+                }
 
                 HighlighterColorCircles(
-                    selectedColor: highlighterColor,
+                    selectedColor: nil,
                     circleSize: 26,
                     ringSize: 34,
                     hitSize: 38,
-                    spacing: 10
-                ) { choice in
-                    highlighterColor = choice
-                    optionsTool = nil
-                }
+                    spacing: 10,
+                    hovered: { hoveredOption == .highlighterColor($0) },
+                    registerChoiceTarget: { optionTargets.register($1, for: .highlighterColor($0)) }
+                ) { chooseOption(.highlighterColor($0)) }
 
             case .eraser:
-                EmptyView()
+                eraserModeOptions
             }
         }
         .padding(12)
+        .overlay {
+            PencilTriggerView(
+                enableForcePress: false,
+                slideDistance: PencilPressControl.optionDragDistance,
+                onOptionsMove: highlightOption,
+                onSlideEnd: finishOptionDrag,
+                onCancel: { hoveredOption = nil }
+            )
+            .accessibilityHidden(true)
+        }
+    }
+
+    private var eraserModeOptions: some View {
+        HStack(spacing: 6) {
+            ForEach(EraserMode.allCases, id: \.self) { mode in
+                let option = ToolOption.eraserMode(mode)
+                Button { chooseOption(option) } label: {
+                    eraserModeIcon(mode, size: 24, ink: Color(uiColor: .label), lineWeight: 1.4)
+                        .frame(width: 42, height: 42)
+                        .background { optionHighlight(option, selected: false) }
+                        .contentShape(.circle)
+                }
+                .buttonStyle(.plain)
+                .background {
+                    ToolMenuHitTarget { optionTargets.register($0, for: option) }
+                }
+                .accessibilityLabel(mode.title)
+            }
+        }
+    }
+
+    private func eraserModeIcon(_ mode: EraserMode, size: CGFloat, ink: Color, lineWeight: CGFloat = 1) -> some View {
+        EraserModeGlyph(mode: mode, lineWeight: lineWeight)
+            .fill(ink)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 
     private func toolModeOptionButton<IconContent: View>(
@@ -391,7 +449,8 @@ struct ToolDock: View {
         @ViewBuilder icon: () -> IconContent
     ) -> some View {
         let isHovered = hoveredTool == choice
-        let selected = (hoveredTool ?? tool) == choice
+        let isShowingOptions = optionsTool == choice
+        let selected = (hoveredTool ?? optionsTool ?? tool) == choice
         let fillOpacity: CGFloat = isHovered ? 0.22 : (selected ? 0.12 : 0)
         return ZStack {
             icon()
@@ -406,19 +465,22 @@ struct ToolDock: View {
                 .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isHovered)
 
             PencilTriggerView(
+                onOptionsMove: highlightOption,
+                onOptionsEnd: finishOptionDrag,
                 onTap: {
                     withAnimation(.snappy(duration: 0.22)) {
                         tool = choice
                         dismissMenu()
                     }
                 },
-                onForceOrLongPress: choice == .eraser ? nil : { showOptions(for: choice) }
+                onForceOrLongPress: { showOptions(for: choice) },
+                onCancel: { hoveredOption = nil }
             )
         }
         .frame(width: 38, height: 38)
         .contentShape(.circle)
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
-            pickerButtonFrames[choice] = rect
+        .background {
+            ToolMenuHitTarget { pickerTargets.register($0, for: choice) }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
@@ -432,8 +494,8 @@ struct ToolDock: View {
         }
         .popover(
             isPresented: Binding(
-                get: { optionsTool == choice },
-                set: { if !$0, optionsTool == choice { optionsTool = nil } }
+                get: { isShowingOptions },
+                set: { if !$0, optionsTool == choice { closeOptions() } }
             ),
             attachmentAnchor: .rect(.bounds),
             arrowEdge: dock.isVertical ? .top : dock.popoverEdge
@@ -444,51 +506,92 @@ struct ToolDock: View {
     }
 
     private func showOptions(for choice: WritingTool) {
-        guard choice != .eraser else { return }
+        if optionsTool != choice { closeOptions() }
         isPickerOpen = true
         hoveredTool = nil
-        tool = choice
+        // Keep the toolbar control that owns the touch intact until Pencil lifts.
         optionsTool = choice
+    }
+
+    private func option(at point: CGPoint, nearest: Bool) -> ToolOption? {
+        guard let optionsTool else { return nil }
+        let available = optionTargets.items.filter { $0.tool == optionsTool && (showsSizeOptions || !$0.isSize) }
+        if nearest {
+            return optionTargets.closest(to: point, among: available)
+        }
+        return available.first { optionTargets.frame(for: $0)?.contains(point) == true }
+    }
+
+    private func highlightOption(at point: CGPoint) {
+        let next = option(at: point, nearest: true)
+        if hoveredOption != next { hoveredOption = next }
+    }
+
+    private func finishOptionDrag(at point: CGPoint, dragged: Bool) {
+        hoveredOption = nil
+        if let choice = option(at: point, nearest: dragged) {
+            chooseOption(choice)
+        } else if let optionsTool {
+            tool = optionsTool
+        }
+    }
+
+    private func chooseOption(_ choice: ToolOption) {
+        guard showsSizeOptions || !choice.isSize else { return }
+        tool = choice.tool
+        switch choice {
+        case .pencilWidth(let width): inkWidth = width
+        case .highlighterWidth(let width): highlighterWidth = width
+        case .pencilColor(let color): inkColor = color
+        case .highlighterColor(let color): highlighterColor = color
+        case .eraserMode(let mode): eraserMode = mode
+        }
+        closeOptions()
+    }
+
+    private func closeOptions() {
+        hoveredOption = nil
+        optionsTool = nil
     }
 
     private func dismissMenu() {
         hoveredTool = nil
-        optionsTool = nil
+        closeOptions()
         isPickerOpen = false
+    }
+
+    private func optionHighlight(_ choice: ToolOption, selected: Bool) -> some View {
+        Circle().fill(Color.primary.opacity(hoveredOption == choice ? 0.22 : (selected ? 0.12 : 0)))
     }
 
     private func thicknessPresetsRow(
         presets: [CGFloat],
         dotSizes: [CGFloat],
-        selectedWidth: Binding<CGFloat>,
+        selectedWidth: CGFloat,
         swatch: Color,
-        showSelection: Bool = true
+        option: @escaping (CGFloat) -> ToolOption
     ) -> some View {
         HStack(spacing: 6) {
             ForEach(Array(presets.enumerated()), id: \.offset) { index, width in
-                let selected = showSelection && abs(selectedWidth.wrappedValue - width) < 0.01
-                let dotSize = dotSizes[index]
+                let choice = option(width)
+                let selected = abs(selectedWidth - width) < 0.01
                 let sizeLabel = switch index {
                 case 0: "Small"
                 case 1: "Medium"
                 default: "Large"
                 }
-                Button {
-                    selectedWidth.wrappedValue = width
-                    optionsTool = nil
-                } label: {
+                Button { chooseOption(choice) } label: {
                     Circle()
                         .fill(swatch)
-                        .frame(width: dotSize, height: dotSize)
+                        .frame(width: dotSizes[index], height: dotSizes[index])
                         .frame(width: 34, height: 34)
-                        .background {
-                            if selected {
-                                Circle().fill(Color.primary.opacity(0.12))
-                            }
-                        }
+                        .background { optionHighlight(choice, selected: selected) }
                         .contentShape(.circle)
                 }
                 .buttonStyle(.plain)
+                .background {
+                    ToolMenuHitTarget { optionTargets.register($0, for: choice) }
+                }
                 .accessibilityLabel("\(sizeLabel) thickness")
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
@@ -554,11 +657,14 @@ struct ToolDock: View {
 
 private struct PencilTriggerView: UIViewRepresentable {
     var enableForcePress = true
+    var slideDistance: CGFloat = 12
     var onTouchDown: (() -> Void)? = nil
     var toolForGlobalPoint: ((CGPoint) -> WritingTool?)? = nil
     var isGlobalPointOverTool: ((CGPoint, WritingTool) -> Bool)? = nil
     var onHoverToolChange: ((WritingTool?) -> Void)? = nil
     var onHoverHoldTool: ((WritingTool) -> Void)? = nil
+    var onOptionsMove: ((CGPoint) -> Void)? = nil
+    var onOptionsEnd: ((CGPoint, Bool) -> Void)? = nil
     var onSlideEnd: ((CGPoint, Bool) -> Void)? = nil
     var onTap: (() -> Void)? = nil
     var onForceOrLongPress: (() -> Void)? = nil
@@ -576,11 +682,14 @@ private struct PencilTriggerView: UIViewRepresentable {
 
     private func apply(to view: PencilPressControl) {
         view.enableForcePress = enableForcePress
+        view.slideDistance = slideDistance
         view.onTouchDown = onTouchDown
         view.toolForGlobalPoint = toolForGlobalPoint
         view.isGlobalPointOverTool = isGlobalPointOverTool
         view.onHoverToolChange = onHoverToolChange
         view.onHoverHoldTool = onHoverHoldTool
+        view.onOptionsMove = onOptionsMove
+        view.onOptionsEnd = onOptionsEnd
         view.onSlideEnd = onSlideEnd
         view.onTap = onTap
         view.onForceOrLongPress = onForceOrLongPress
@@ -589,19 +698,26 @@ private struct PencilTriggerView: UIViewRepresentable {
 }
 
 final class PencilPressControl: UIView {
+    static let optionDragDistance: CGFloat = 4
+
     var enableForcePress = true
+    var slideDistance: CGFloat = 12
     var onTouchDown: (() -> Void)?
     var toolForGlobalPoint: ((CGPoint) -> WritingTool?)?
     var isGlobalPointOverTool: ((CGPoint, WritingTool) -> Bool)?
     var onHoverToolChange: ((WritingTool?) -> Void)?
     var onHoverHoldTool: ((WritingTool) -> Void)?
+    var onOptionsMove: ((CGPoint) -> Void)?
+    var onOptionsEnd: ((CGPoint, Bool) -> Void)?
     var onSlideEnd: ((CGPoint, Bool) -> Void)?
     var onTap: (() -> Void)?
     var onForceOrLongPress: (() -> Void)?
     var onCancel: (() -> Void)?
 
     private var touchStart: CGPoint?
-    private var didTriggerOptions = false
+    private var lastPressPoint: CGPoint?
+    private var optionsStart: CGPoint?
+    private var didDragInOptions = false
     private var didSlideOut = false
     private var currentHoverTool: WritingTool?
     private var holdTask: Task<Void, Never>?
@@ -636,7 +752,9 @@ final class PencilPressControl: UIView {
 
     func beginPress(at local: CGPoint, forceFraction: CGFloat = 0) {
         touchStart = local
-        didTriggerOptions = false
+        lastPressPoint = local
+        optionsStart = nil
+        didDragInOptions = false
         didSlideOut = false
         currentHoverTool = nil
         holdTask?.cancel()
@@ -651,7 +769,7 @@ final class PencilPressControl: UIView {
                 guard let self,
                       !Task.isCancelled,
                       self.touchStart != nil,
-                      !self.didTriggerOptions,
+                      self.optionsStart == nil,
                       !self.didSlideOut else { return }
                 self.triggerOptions()
             }
@@ -662,33 +780,37 @@ final class PencilPressControl: UIView {
     }
 
     func movePress(at local: CGPoint, forceFraction: CGFloat = 0) {
-        guard let start = touchStart, !didTriggerOptions else { return }
-        if !didSlideOut {
-            let movedDistance = hypot(local.x - start.x, local.y - start.y)
-            if movedDistance > 12 || !bounds.insetBy(dx: -4, dy: -4).contains(local) {
-                didSlideOut = true
-                holdTask?.cancel()
-                holdTask = nil
-            }
+        guard let start = touchStart else { return }
+        lastPressPoint = local
+        let global = screenPoint(local)
+        if let optionsStart {
+            didDragInOptions = didDragInOptions || distance(from: optionsStart, to: local) > Self.optionDragDistance
+            if didDragInOptions { onOptionsMove?(global) }
+            return
+        }
+        if !didSlideOut, distance(from: start, to: local) > slideDistance || !bounds.insetBy(dx: -4, dy: -4).contains(local) {
+            didSlideOut = true
+            holdTask?.cancel()
+            holdTask = nil
         }
         if enableForcePress, !didSlideOut, forceFraction >= 0.65 {
             triggerOptions()
             return
         }
+        if didSlideOut { onOptionsMove?(global) }
         if didSlideOut, let toolForGlobalPoint {
-            let global = convert(local, to: nil)
             let nextHover = toolForGlobalPoint(global)
             let overToolButton = nextHover.map { isGlobalPointOverTool?(global, $0) ?? true } ?? false
             if nextHover != currentHoverTool {
                 currentHoverTool = nextHover
                 cancelHoverHold()
                 onHoverToolChange?(nextHover)
-                if let hovered = nextHover, hovered != .eraser, overToolButton {
+                if let hovered = nextHover, overToolButton {
                     scheduleHoverHold(for: hovered)
                 }
             } else if !overToolButton {
                 cancelHoverHold()
-            } else if let hovered = nextHover, hovered != .eraser, hoverHoldTask == nil {
+            } else if let hovered = nextHover, hoverHoldTask == nil {
                 scheduleHoverHold(for: hovered)
             }
         }
@@ -701,12 +823,12 @@ final class PencilPressControl: UIView {
             guard let self,
                   !Task.isCancelled,
                   self.touchStart != nil,
-                  !self.didTriggerOptions,
+                  self.optionsStart == nil,
                   self.currentHoverTool == hovered else { return }
             self.hoverHoldTask = nil
             self.holdTask?.cancel()
             self.holdTask = nil
-            self.didTriggerOptions = true
+            self.optionsStart = self.lastPressPoint
             self.currentHoverTool = nil
             self.feedback.impactOccurred()
             self.onHoverHoldTool?(hovered)
@@ -718,16 +840,22 @@ final class PencilPressControl: UIView {
         holdTask = nil
         cancelHoverHold()
         currentHoverTool = nil
-        let wasTriggered = didTriggerOptions
-        let slidOut = didSlideOut
+        let optionsOrigin = optionsStart
+        let draggedInOptions = didDragInOptions
         let start = touchStart
         touchStart = nil
-        didTriggerOptions = false
+        lastPressPoint = nil
+        optionsStart = nil
+        didDragInOptions = false
+        let slidOut = didSlideOut || start.map { distance(from: $0, to: end) > slideDistance } == true
         didSlideOut = false
 
-        guard !wasTriggered else { return }
-        if let onSlideEnd {
-            onSlideEnd(convert(end, to: nil), slidOut)
+        guard start != nil else { return }
+        if let optionsOrigin {
+            let dragged = draggedInOptions || distance(from: optionsOrigin, to: end) > Self.optionDragDistance
+            onOptionsEnd?(screenPoint(end), dragged)
+        } else if let onSlideEnd {
+            onSlideEnd(screenPoint(end), slidOut)
         } else if !slidOut,
                   let start,
                   bounds.insetBy(dx: -8, dy: -8).contains(end),
@@ -741,13 +869,21 @@ final class PencilPressControl: UIView {
         holdTask = nil
         cancelHoverHold()
         currentHoverTool = nil
-        let wasTriggered = didTriggerOptions
         touchStart = nil
-        didTriggerOptions = false
+        lastPressPoint = nil
+        optionsStart = nil
+        didDragInOptions = false
         didSlideOut = false
-        if !wasTriggered {
-            onCancel?()
-        }
+        onCancel?()
+    }
+
+    private func distance(from start: CGPoint, to end: CGPoint) -> CGFloat {
+        hypot(end.x - start.x, end.y - start.y)
+    }
+
+    private func screenPoint(_ local: CGPoint) -> CGPoint {
+        guard let window, let screen = window.windowScene?.screen else { return convert(local, to: nil) }
+        return window.convert(convert(local, to: window), to: screen.coordinateSpace)
     }
 
     private func cancelHoverHold() {
@@ -761,9 +897,50 @@ final class PencilPressControl: UIView {
         holdTask = nil
         cancelHoverHold()
         currentHoverTool = nil
-        didTriggerOptions = true
+        optionsStart = lastPressPoint
         feedback.impactOccurred()
         onForceOrLongPress()
+    }
+}
+
+private struct EraserModeGlyph: Shape {
+    let mode: EraserMode
+    let lineWeight: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let size = min(rect.width, rect.height)
+        func box(x: CGFloat = 0, y: CGFloat = 0, width: CGFloat, height: CGFloat) -> CGRect {
+            CGRect(
+                x: rect.midX + (x - width / 2) * size,
+                y: rect.midY + (y - height / 2) * size,
+                width: width * size,
+                height: height * size
+            )
+        }
+
+        var path = Path()
+        switch mode {
+        case .precision:
+            path.addEllipse(in: box(width: 0.20, height: 0.20))
+            let thickness = 0.082 * lineWeight
+            let cap = CGSize(width: size * thickness / 2, height: size * thickness / 2)
+            for side in [-0.31, 0.31] as [CGFloat] {
+                path.addRoundedRect(in: box(x: side, width: 0.30, height: thickness), cornerSize: cap)
+                path.addRoundedRect(in: box(y: side, width: thickness, height: 0.30), cornerSize: cap)
+            }
+        case .object:
+            let thickness = 0.065 * lineWeight
+            let sides: [CGFloat] = [-0.31, 0.31]
+            let handle = CGSize(width: size * 0.03, height: size * 0.03)
+            for side in sides {
+                path.addRect(box(x: side, width: thickness, height: 0.62))
+                path.addRect(box(y: side, width: 0.62, height: thickness))
+                for corner in sides {
+                    path.addRoundedRect(in: box(x: side, y: corner, width: 0.16, height: 0.16), cornerSize: handle)
+                }
+            }
+        }
+        return path
     }
 }
 

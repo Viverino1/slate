@@ -7,8 +7,10 @@ struct ContentView: View {
     @AppStorage("Toolbar Active Tool") private var tool: WritingTool = .pencil
     @AppStorage("Toolbar Ink Color") private var inkColor: InkColor = .adaptive
     @AppStorage("Toolbar Ink Width") private var inkWidth: Double = Double(InkStroke.defaultWidth)
-    @AppStorage("Toolbar Highlighter Color") private var highlighterColor: HighlighterColor = .green
+    @AppStorage("Toolbar Highlighter Color") private var highlighterColor: HighlighterColor = .yellow
     @AppStorage("Toolbar Highlighter Width") private var highlighterWidth: Double = Double(InkStroke.defaultHighlighterWidth)
+    @AppStorage("Toolbar Eraser Mode") private var eraserMode: EraserMode = .object
+    @AppStorage(SlateApp.showSizeOptionsKey) private var showsSizeOptions = false
     @State private var surface = CanvasReference()
     @State private var menuModel = CanvasMenuModel()
     @State private var showPDFImporter = false
@@ -22,9 +24,12 @@ struct ContentView: View {
             session: session,
             tool: tool,
             inkColor: inkColor,
-            inkWidth: resolvedWidth(inkWidth, fallback: InkStroke.defaultWidth),
+            inkWidth: showsSizeOptions ? resolvedWidth(inkWidth, fallback: InkStroke.defaultWidth) : InkStroke.defaultWidth,
             highlighterColor: highlighterColor,
-            highlighterWidth: resolvedWidth(highlighterWidth, fallback: InkStroke.defaultHighlighterWidth),
+            highlighterWidth: showsSizeOptions
+                ? resolvedWidth(highlighterWidth, fallback: InkStroke.defaultHighlighterWidth)
+                : InkStroke.defaultHighlighterWidth,
+            eraserMode: eraserMode,
             revision: session.revision,
             openFiles: openFiles,
             reference: surface,
@@ -53,6 +58,8 @@ struct ContentView: View {
                 inkWidth: cgFloatBinding($inkWidth, fallback: InkStroke.defaultWidth),
                 highlighterColor: $highlighterColor,
                 highlighterWidth: cgFloatBinding($highlighterWidth, fallback: InkStroke.defaultHighlighterWidth),
+                eraserMode: $eraserMode,
+                showsSizeOptions: showsSizeOptions,
                 session: session
             ) { viewport in
                 surface.fitViewport = viewport
@@ -297,6 +304,7 @@ private struct WritingSurface: UIViewRepresentable {
     let inkWidth: CGFloat
     let highlighterColor: HighlighterColor
     let highlighterWidth: CGFloat
+    let eraserMode: EraserMode
     let revision: Int
     let openFiles: () -> Void
     let reference: CanvasReference
@@ -305,6 +313,7 @@ private struct WritingSurface: UIViewRepresentable {
     func makeUIView(context: Context) -> WritingCanvas {
         let canvas = WritingCanvas(session: session)
         canvas.tool = tool
+        canvas.eraserMode = eraserMode
         canvas.inkColor = inkColor
         canvas.inkWidth = inkWidth
         canvas.highlighterColor = highlighterColor
@@ -318,6 +327,7 @@ private struct WritingSurface: UIViewRepresentable {
 
     func updateUIView(_ view: WritingCanvas, context: Context) {
         view.tool = tool
+        view.eraserMode = eraserMode
         view.inkColor = inkColor
         view.inkWidth = inkWidth
         view.highlighterColor = highlighterColor

@@ -53,6 +53,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var holdAnchorScreen: CGPoint?
     private var snappedShape: SnapShapeKind?
     private var erased: Set<UUID> = []
+    private var precisionFragments: [UUID: [InkStroke]] = [:]
     private var pendingPDFErasePatches: [UUID: PDFImporter.LivePDFErasePatch] = [:]
     private var pdfEraseBuffers: [UUID: PDFImporter.PDFObjectEraseBuffer] = [:]
     private var lastEraserPoint: CGPoint?
@@ -93,9 +94,14 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             }
         }
     }
+    var eraserMode: EraserMode = .object {
+        didSet {
+            if tool == .eraser, eraserMode != oldValue { cancelEdit() }
+        }
+    }
     var inkColor: InkColor = .adaptive
     var inkWidth: CGFloat = InkStroke.defaultWidth
-    var highlighterColor: HighlighterColor = .green
+    var highlighterColor: HighlighterColor = .yellow
     var highlighterWidth: CGFloat = InkStroke.defaultHighlighterWidth
     var fitViewport: CGRect?
     var menuModel: CanvasMenuModel?
@@ -299,7 +305,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             selectedStrokeIDs: selectedIDs,
             selectedPageIDs: selectedPageIDs,
             selectionTransform: transform,
-            draft: draft
+            draft: draft,
+            precisionFragments: precisionFragments.values.flatMap { $0 }
         )
     }
 
@@ -431,6 +438,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         }
         let ink = draft.map { InkStroke(draft: $0) }
         let removed = erased
+        let strokeFragments = precisionFragments
         var removedPages: Set<UUID> = []
         let finalizedPDFErases: [(sourceID: UUID, erasedSource: CanvasPDFPage, bytes: [UInt8], width: Int, height: Int)] = pdfEraseBuffers.compactMap { id, buffer in
             guard buffer.didModify else { return nil }
@@ -452,8 +460,9 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         } else if !removed.isEmpty || !removedPages.isEmpty || !finalizedPDFErases.isEmpty {
             session.commitPDFCutoutsDelete(
                 cutouts: finalizedPDFErases.map { ($0.sourceID, $0.erasedSource) },
-                extraStrokeIDs: removed,
-                extraPageIDs: removedPages
+                extraStrokeIDs: removed.subtracting(strokeFragments.keys),
+                extraPageIDs: removedPages,
+                strokeFragments: strokeFragments
             )
             for item in finalizedPDFErases {
                 metalView?.commitLivePDFErase(for: item.erasedSource, bytes: item.bytes, width: item.width, height: item.height)
@@ -851,6 +860,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         selectionPanCenter = nil
         draft = nil
         erased.removeAll()
+        precisionFragments.removeAll()
         pendingPDFErasePatches.removeAll(keepingCapacity: true)
         pdfEraseBuffers.removeAll()
         metalView?.clearLivePDFErases()
@@ -1015,6 +1025,10 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         for index in grid.strokeIndices(in: lassoBounds) {
             let stroke = session.strokes[index]
             guard stroke.bounds.intersects(lassoBounds) else { continue }
+            if let visible = stroke.clippedHighlighterPath {
+                if visible.intersects(lassoPath) { seedIndices.insert(index) }
+                continue
+            }
             let center = CGPoint(x: stroke.bounds.midX, y: stroke.bounds.midY)
             if lassoPath.contains(center) {
                 seedIndices.insert(index)
@@ -1340,18 +1354,39 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         let grid = ensureGrid()
         var hitAny = false
 
-        var strokeSeeds = Set<Int>()
-        for index in grid.strokeIndices(in: sweepBounds) {
-            let stroke = session.strokes[index]
-            guard !erased.contains(stroke.id) else { continue }
-            if stroke.intersectsEraser(from: start, to: end, radius: radius) {
-                strokeSeeds.insert(index)
+        if eraserMode == .precision {
+            for index in grid.strokeIndices(in: sweepBounds) {
+                let stroke = session.strokes[index]
+                guard stroke.bounds.intersects(sweepBounds) else { continue }
+                let candidates = precisionFragments[stroke.id] ?? [stroke]
+                var remaining: [InkStroke] = []
+                var didCut = false
+                for candidate in candidates {
+                    if candidate.bounds.intersects(sweepBounds),
+                       let fragments = candidate.removingInk(from: start, to: end, radius: radius) {
+                        remaining.append(contentsOf: fragments)
+                        didCut = true
+                    } else {
+                        remaining.append(candidate)
+                    }
+                }
+                if didCut {
+                    erased.insert(stroke.id)
+                    precisionFragments[stroke.id] = remaining
+                    hitAny = true
+                }
             }
-        }
-        if !strokeSeeds.isEmpty {
+        } else {
+            var strokeSeeds = Set<Int>()
+            for index in grid.strokeIndices(in: sweepBounds) {
+                let stroke = session.strokes[index]
+                guard !erased.contains(stroke.id) else { continue }
+                if stroke.intersectsEraser(from: start, to: end, radius: radius) {
+                    strokeSeeds.insert(index)
+                }
+            }
             for index in expandTouchingStrokes(from: strokeSeeds, using: grid) {
-                let id = session.strokes[index].id
-                if erased.insert(id).inserted {
+                if erased.insert(session.strokes[index].id).inserted {
                     hitAny = true
                 }
             }
@@ -1366,7 +1401,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                 return created
             }()
             guard let buffer,
-                  let patch = buffer.eraseCapsule(from: start, to: end, radius: radius) else {
+                  let patch = buffer.eraseCapsule(from: start, to: end, radius: radius, mode: eraserMode) else {
                 continue
             }
             if let previous = pendingPDFErasePatches[page.id] {

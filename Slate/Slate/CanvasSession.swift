@@ -5,6 +5,17 @@ enum WritingTool: String, CaseIterable, Equatable, Sendable {
     case pencil, highlighter, eraser
 }
 
+enum EraserMode: String, CaseIterable {
+    case precision, object
+
+    var title: String {
+        switch self {
+        case .precision: "Precision eraser"
+        case .object: "Object eraser"
+        }
+    }
+}
+
 nonisolated enum InkColor: String, Codable, CaseIterable, Equatable, Sendable {
     case adaptive
     case red
@@ -73,15 +84,80 @@ nonisolated struct CanvasViewport: Codable, Equatable, Sendable {
     var zoom: CGFloat = 1
 }
 
+nonisolated struct HighlighterEraseSweep: Codable, Equatable, Sendable {
+    var start: CGPoint
+    var end: CGPoint
+    var radius: CGFloat
+
+    var path: CGPath {
+        if start == end {
+            return CGPath(ellipseIn: CGRect(x: start.x - radius, y: start.y - radius, width: radius * 2, height: radius * 2), transform: nil)
+        }
+        let line = CGMutablePath()
+        line.move(to: start)
+        line.addLine(to: end)
+        return line.copy(strokingWithWidth: radius * 2, lineCap: .round, lineJoin: .round, miterLimit: 1)
+    }
+
+    var isValid: Bool {
+        radius > 0 && radius.isFinite && start.x.isFinite && start.y.isFinite && end.x.isFinite && end.y.isFinite
+    }
+}
+
+nonisolated struct HighlighterOutline: Codable, Sendable {
+    private enum Element: Codable, Sendable {
+        case move(CGPoint)
+        case line(CGPoint)
+        case quad(control: CGPoint, end: CGPoint)
+        case cubic(first: CGPoint, second: CGPoint, end: CGPoint)
+        case close
+    }
+
+    private let elements: [Element]
+
+    init(path: CGPath) {
+        var elements: [Element] = []
+        path.applyWithBlock { pointer in
+            let element = pointer.pointee
+            let points = element.points
+            switch element.type {
+            case .moveToPoint: elements.append(.move(points[0]))
+            case .addLineToPoint: elements.append(.line(points[0]))
+            case .addQuadCurveToPoint: elements.append(.quad(control: points[0], end: points[1]))
+            case .addCurveToPoint: elements.append(.cubic(first: points[0], second: points[1], end: points[2]))
+            case .closeSubpath: elements.append(.close)
+            @unknown default: break
+            }
+        }
+        self.elements = elements
+    }
+
+    var path: CGPath {
+        let path = CGMutablePath()
+        for element in elements {
+            switch element {
+            case .move(let point): path.move(to: point)
+            case .line(let point): path.addLine(to: point)
+            case .quad(let control, let end): path.addQuadCurve(to: end, control: control)
+            case .cubic(let first, let second, let end): path.addCurve(to: end, control1: first, control2: second)
+            case .close: path.closeSubpath()
+            }
+        }
+        return path
+    }
+}
+
 nonisolated struct EncodedStroke: Codable, Sendable {
     var points: [CGPoint]
     var color: InkColor
     var width: CGFloat
     var highlighterColor: HighlighterColor?
     var smooth: Bool?
+    var highlighterEraseSweeps: [HighlighterEraseSweep]?
+    var highlighterOutline: HighlighterOutline?
 
     private enum CodingKeys: String, CodingKey {
-        case points, color, width, highlighterColor, smooth
+        case points, color, width, highlighterColor, smooth, highlighterEraseSweeps, highlighterOutline
     }
 
     init(
@@ -89,13 +165,15 @@ nonisolated struct EncodedStroke: Codable, Sendable {
         color: InkColor = .adaptive,
         width: CGFloat = InkStroke.defaultWidth,
         highlighterColor: HighlighterColor? = nil,
-        smooth: Bool? = nil
+        smooth: Bool? = nil,
+        highlighterOutline: HighlighterOutline? = nil
     ) {
         self.points = points
         self.color = color
         self.width = (width.isFinite && width > 0) ? width : InkStroke.defaultWidth
         self.highlighterColor = highlighterColor
         self.smooth = smooth
+        self.highlighterOutline = highlighterOutline
     }
 
     init(from decoder: Decoder) throws {
@@ -106,6 +184,8 @@ nonisolated struct EncodedStroke: Codable, Sendable {
         width = (decodedWidth.isFinite && decodedWidth > 0) ? decodedWidth : InkStroke.defaultWidth
         highlighterColor = try container.decodeIfPresent(HighlighterColor.self, forKey: .highlighterColor)
         smooth = try container.decodeIfPresent(Bool.self, forKey: .smooth)
+        highlighterEraseSweeps = try container.decodeIfPresent([HighlighterEraseSweep].self, forKey: .highlighterEraseSweeps)
+        highlighterOutline = try container.decodeIfPresent(HighlighterOutline.self, forKey: .highlighterOutline)
     }
 }
 
@@ -519,6 +599,74 @@ nonisolated final class StrokeDraft {
 }
 
 nonisolated enum StrokeTessellator {
+    private struct FillEdge {
+        let top: CGPoint
+        let bottom: CGPoint
+
+        func x(at y: CGFloat) -> CGFloat {
+            let t = (y - top.y) / (bottom.y - top.y)
+            return top.x + (bottom.x - top.x) * t
+        }
+    }
+
+    static func fillTriangles(for path: CGPath) -> [SIMD2<Float>] {
+        var edges: [FillEdge] = []
+        var start: CGPoint?
+        var previous: CGPoint?
+        func addEdge(to point: CGPoint) {
+            if let previous, previous.y != point.y {
+                if previous.y < point.y {
+                    edges.append(FillEdge(top: previous, bottom: point))
+                } else {
+                    edges.append(FillEdge(top: point, bottom: previous))
+                }
+            }
+            previous = point
+        }
+
+        path.flattened(threshold: 0.04).applyWithBlock { pointer in
+            let element = pointer.pointee
+            switch element.type {
+            case .moveToPoint:
+                start = element.points[0]
+                previous = start
+            case .addLineToPoint:
+                addEdge(to: element.points[0])
+            case .closeSubpath:
+                if let start { addEdge(to: start) }
+            default:
+                break
+            }
+        }
+
+        // Between consecutive vertex heights, paired edges enclose the filled area.
+        // Pairing crossings also leaves holes open in the normalized outline.
+        let rows = Set(edges.flatMap { [$0.top.y, $0.bottom.y] }).sorted()
+        edges.sort { $0.top.y < $1.top.y }
+        var activeEdges: [FillEdge] = []
+        var nextEdge = 0
+        var vertices: [SIMD2<Float>] = []
+        for (top, bottom) in zip(rows, rows.dropFirst()) {
+            activeEdges.removeAll { $0.bottom.y <= top }
+            while nextEdge < edges.count, edges[nextEdge].top.y <= top {
+                activeEdges.append(edges[nextEdge])
+                nextEdge += 1
+            }
+            let midY = (top + bottom) / 2
+            activeEdges.sort { $0.x(at: midY) < $1.x(at: midY) }
+            for index in stride(from: 1, to: activeEdges.count, by: 2) {
+                let left = activeEdges[index - 1]
+                let right = activeEdges[index]
+                let a = SIMD2(Float(left.x(at: top)), Float(top))
+                let b = SIMD2(Float(right.x(at: top)), Float(top))
+                let c = SIMD2(Float(left.x(at: bottom)), Float(bottom))
+                let d = SIMD2(Float(right.x(at: bottom)), Float(bottom))
+                vertices.append(contentsOf: [a, b, c, c, b, d])
+            }
+        }
+        return vertices
+    }
+
     static func appendDisc(at center: CGPoint, radius: CGFloat, segments: Int, into vertices: inout [SIMD2<Float>]) {
         guard segments >= 3 else { return }
         let cx = Float(center.x)
@@ -729,16 +877,19 @@ nonisolated final class InkStroke: @unchecked Sendable {
     let highlighterColor: HighlighterColor?
     let smooth: Bool
     let path: CGPath
+    let clippedHighlighterPath: CGPath?
     private let mediumPath: CGPath
     private let coarsePath: CGPath
     private let mediumPoints: [CGPoint]?
     private let coarsePoints: [CGPoint]?
     let bounds: CGRect
+    private var erasedCenterline: [CGPoint]?
     private var eraserTarget: (radius: CGFloat, path: CGPath)?
 
     var isHighlighter: Bool { highlighterColor != nil }
 
-    init(draft: StrokeDraft, id: UUID = UUID()) {
+    init(draft: StrokeDraft, id: UUID = UUID(), highlighterOutline: CGPath? = nil,
+         legacyEraseSweeps: [HighlighterEraseSweep] = []) {
         self.id = id
         let pts = draft.points
         points = pts
@@ -748,6 +899,14 @@ nonisolated final class InkStroke: @unchecked Sendable {
         smooth = draft.smooth
         let fullPath = draft.completedPath()
         path = fullPath
+        let sweeps = draft.isHighlighter ? legacyEraseSweeps.filter(\.isValid) : []
+        if let highlighterOutline, draft.isHighlighter {
+            clippedHighlighterPath = highlighterOutline
+        } else if !sweeps.isEmpty {
+            clippedHighlighterPath = sweeps.reduce(fullPath) { $0.subtracting($1.path) }
+        } else {
+            clippedHighlighterPath = nil
+        }
         if let hlColor = draft.highlighterColor {
             if pts.count > 10 {
                 let simplified = Self.simplifyPoints(pts, tolerance: 2.5)
@@ -797,10 +956,43 @@ nonisolated final class InkStroke: @unchecked Sendable {
             coarsePoints = nil
         }
         let inset: CGFloat = draft.isHighlighter ? -1 : -width / 2
-        bounds = fullPath.boundingBoxOfPath.insetBy(dx: inset, dy: inset)
+        let inkBounds = (clippedHighlighterPath ?? fullPath).boundingBoxOfPath
+        bounds = inkBounds.isNull ? inkBounds : inkBounds.insetBy(dx: inset, dy: inset)
+    }
+
+    private init(highlighter: InkStroke, visiblePath: CGPath, id: UUID) {
+        self.id = id
+        let inkBounds = visiblePath.boundingBoxOfPath
+        points = [CGPoint(x: inkBounds.midX, y: inkBounds.midY)]
+        color = highlighter.color
+        width = highlighter.width
+        highlighterColor = highlighter.highlighterColor
+        smooth = false
+        path = visiblePath
+        clippedHighlighterPath = visiblePath
+        mediumPath = visiblePath
+        coarsePath = visiblePath
+        mediumPoints = nil
+        coarsePoints = nil
+        bounds = inkBounds.insetBy(dx: -1, dy: -1)
+    }
+
+    private func highlighterPieces(in remaining: CGPath) -> [InkStroke] {
+        remaining.componentsSeparated().filter { !$0.isEmpty && !$0.boundingBoxOfPath.isEmpty }
+            .enumerated().map { index, piece in
+                InkStroke(highlighter: self, visiblePath: piece, id: index == 0 ? id : UUID())
+            }
+    }
+
+    func separatingLegacyHighlighterPieces() -> [InkStroke] {
+        guard let clippedHighlighterPath else { return [self] }
+        return highlighterPieces(in: clippedHighlighterPath)
     }
 
     func metalVertices(forZoom zoom: CGFloat) -> [SIMD2<Float>] {
+        if let clippedHighlighterPath {
+            return StrokeTessellator.fillTriangles(for: clippedHighlighterPath)
+        }
         if isHighlighter {
             let pts = zoom >= 0.35 ? points : (coarsePoints ?? points)
             return StrokeTessellator.chiselTriangles(points: pts, width: width, smooth: smooth)
@@ -815,6 +1007,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
     }
 
     func metalLODLevel(forZoom zoom: CGFloat) -> Int {
+        if clippedHighlighterPath != nil { return 0 }
         if isHighlighter {
             return zoom >= 0.35 ? 0 : 2
         }
@@ -824,6 +1017,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
     }
 
     func path(forZoom zoom: CGFloat) -> CGPath {
+        if let clippedHighlighterPath { return clippedHighlighterPath }
         if isHighlighter {
             return zoom >= 0.35 ? path : coarsePath
         }
@@ -911,7 +1105,9 @@ nonisolated final class InkStroke: @unchecked Sendable {
         width: CGFloat,
         highlighterColor: HighlighterColor? = nil,
         smooth: Bool = true,
-        id: UUID = UUID()
+        id: UUID = UUID(),
+        highlighterOutline: CGPath? = nil,
+        legacyEraseSweeps: [HighlighterEraseSweep] = []
     ) {
         guard let first = points.first else { return nil }
         let draft = StrokeDraft(at: first, color: color, width: width, highlighterColor: highlighterColor)
@@ -922,32 +1118,66 @@ nonisolated final class InkStroke: @unchecked Sendable {
         } else {
             draft.applyGeometricPoints(points)
         }
-        self.init(draft: draft, id: id)
+        self.init(draft: draft, id: id, highlighterOutline: highlighterOutline, legacyEraseSweeps: legacyEraseSweeps)
+    }
+
+    convenience init?(encoded: EncodedStroke, translation: CGPoint = .zero) {
+        let sweeps = encoded.highlighterEraseSweeps ?? []
+        func translated(_ point: CGPoint) -> CGPoint {
+            CGPoint(x: point.x + translation.x, y: point.y + translation.y)
+        }
+        var offset = CGAffineTransform(translationX: translation.x, y: translation.y)
+        let outline = encoded.highlighterOutline?.path
+        self.init(
+            points: translation == .zero ? encoded.points : encoded.points.map(translated),
+            color: encoded.color,
+            width: encoded.width,
+            highlighterColor: encoded.highlighterColor,
+            smooth: encoded.smooth ?? true,
+            highlighterOutline: translation == .zero ? outline : outline?.copy(using: &offset),
+            legacyEraseSweeps: translation == .zero ? sweeps : sweeps.map {
+                HighlighterEraseSweep(start: translated($0.start), end: translated($0.end), radius: $0.radius)
+            }
+        )
+    }
+
+    var encoded: EncodedStroke {
+        EncodedStroke(
+            points: points, color: color, width: width, highlighterColor: highlighterColor,
+            smooth: smooth ? nil : false,
+            highlighterOutline: clippedHighlighterPath.map { HighlighterOutline(path: $0) }
+        )
     }
 
     func transformed(translation: CGPoint = .zero, scale: CGFloat = 1, anchor: CGPoint = .zero, newID: UUID? = nil) -> InkStroke {
         let maxWidth: CGFloat = isHighlighter ? 120 : 40
         let newWidth = scale == 1 ? width : min(max(width * scale, 0.8), maxWidth)
-        let transformedPoints = points.map { point in
+        func transform(_ point: CGPoint) -> CGPoint {
             CGPoint(
                 x: anchor.x + (point.x - anchor.x) * scale + translation.x,
                 y: anchor.y + (point.y - anchor.y) * scale + translation.y
             )
         }
+        var outlineTransform = CGAffineTransform(
+            a: scale, b: 0, c: 0, d: scale,
+            tx: anchor.x * (1 - scale) + translation.x,
+            ty: anchor.y * (1 - scale) + translation.y
+        )
         return InkStroke(
-            points: transformedPoints,
+            points: points.map(transform),
             color: color,
             width: newWidth,
             highlighterColor: highlighterColor,
             smooth: smooth,
-            id: newID ?? id
+            id: newID ?? id,
+            highlighterOutline: clippedHighlighterPath?.copy(using: &outlineTransform)
         ) ?? self
     }
 
     func rotatedQuarterTurnsClockwise(_ turns: Int = 1, anchor: CGPoint) -> InkStroke {
         let normalized = ((turns % 4) + 4) % 4
         guard normalized != 0 else { return self }
-        let rotatedPoints: [CGPoint] = points.map { point in
+        func rotate(_ point: CGPoint) -> CGPoint {
             let dx = point.x - anchor.x
             let dy = point.y - anchor.y
             switch normalized {
@@ -956,19 +1186,94 @@ nonisolated final class InkStroke: @unchecked Sendable {
             default: return CGPoint(x: anchor.x + dy, y: anchor.y - dx)
             }
         }
+        let origin = rotate(.zero)
+        let xAxis = rotate(CGPoint(x: 1, y: 0))
+        let yAxis = rotate(CGPoint(x: 0, y: 1))
+        var outlineTransform = CGAffineTransform(a: xAxis.x - origin.x, b: xAxis.y - origin.y,
+                                                 c: yAxis.x - origin.x, d: yAxis.y - origin.y,
+                                                 tx: origin.x, ty: origin.y)
         return InkStroke(
-            points: rotatedPoints,
+            points: points.map(rotate),
             color: color,
             width: width,
             highlighterColor: highlighterColor,
             smooth: smooth,
-            id: id
+            id: id,
+            highlighterOutline: clippedHighlighterPath?.copy(using: &outlineTransform)
         ) ?? self
     }
 
     func recolored(_ newColor: InkColor) -> InkStroke {
         guard !isHighlighter, newColor != color else { return self }
         return InkStroke(points: points, color: newColor, width: width, highlighterColor: nil, smooth: smooth, id: id) ?? self
+    }
+
+    func removingInk(from start: CGPoint, to end: CGPoint, radius: CGFloat) -> [InkStroke]? {
+        if isHighlighter {
+            let sweep = HighlighterEraseSweep(start: start, end: end, radius: radius)
+            let ink = clippedHighlighterPath ?? path
+            let capsule = sweep.path
+            guard ink.intersects(capsule) else { return nil }
+            return highlighterPieces(in: ink.subtracting(capsule))
+        }
+
+        // Pencil strokes retain the sections of their centerline outside the sweep.
+        let clearance = radius + width / 2
+        let sweep = StrokeEraserSweep(start: start, end: end, radius: clearance)
+        let centerline = precisionCenterline()
+        guard let first = centerline.first else { return nil }
+        if centerline.count == 1 {
+            return sweep.erasedInterval(from: first, to: first) == nil ? nil : []
+        }
+
+        var current: [CGPoint] = [first]
+        var retained: [[CGPoint]] = []
+        var didCut = false
+        for (a, b) in zip(centerline, centerline.dropFirst()) {
+            guard let cut = sweep.erasedInterval(from: a, to: b) else {
+                if current.last != a { current.append(a) }
+                current.append(b)
+                continue
+            }
+            didCut = true
+            func point(at t: CGFloat) -> CGPoint {
+                CGPoint(x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y))
+            }
+            if cut.lowerBound > 0 {
+                if current.last != a { current.append(a) }
+                current.append(point(at: cut.lowerBound))
+            }
+            if current.count > 1 { retained.append(current) }
+            current = cut.upperBound < 1 ? [point(at: cut.upperBound), b] : []
+        }
+        guard didCut else { return nil }
+        if current.count > 1 { retained.append(current) }
+        return retained.compactMap {
+            InkStroke(points: $0, color: color, width: width, highlighterColor: highlighterColor, smooth: false)
+        }
+    }
+
+    private func precisionCenterline() -> [CGPoint] {
+        if let erasedCenterline { return erasedCenterline }
+        guard smooth, let first = points.first, points.count > 2 else { return points }
+        var vertices = [first]
+        var start = first
+        for (control, next) in zip(points, points.dropFirst()) {
+            let end = CGPoint(x: (control.x + next.x) / 2, y: (control.y + next.y) / 2)
+            let curvature = hypot(start.x + end.x - 2 * control.x, start.y + end.y - 2 * control.y)
+            let steps = max(1, Int(ceil(sqrt(curvature))))
+            for i in 1...steps {
+                let t = CGFloat(i) / CGFloat(steps)
+                let a = (1 - t) * (1 - t)
+                let b = 2 * (1 - t) * t
+                vertices.append(CGPoint(x: a * start.x + b * control.x + t * t * end.x,
+                                        y: a * start.y + b * control.y + t * t * end.y))
+            }
+            start = end
+        }
+        if let last = points.last { vertices.append(last) }
+        erasedCenterline = vertices
+        return vertices
     }
 
     func intersectsEraser(from start: CGPoint, to end: CGPoint, radius: CGFloat) -> Bool {
@@ -979,6 +1284,10 @@ nonisolated final class InkStroke: @unchecked Sendable {
             height: abs(end.y - start.y)
         ).insetBy(dx: -radius, dy: -radius)
         guard bounds.intersects(sweep) else { return false }
+
+        if let clippedHighlighterPath {
+            return clippedHighlighterPath.intersects(HighlighterEraseSweep(start: start, end: end, radius: radius).path)
+        }
 
         let target: CGPath
         if let eraserTarget, eraserTarget.radius == radius {
@@ -997,6 +1306,86 @@ nonisolated final class InkStroke: @unchecked Sendable {
             )
             return target.contains(sample) || (isHighlighter && path.contains(sample))
         }
+    }
+}
+
+private nonisolated struct StrokeEraserSweep {
+    let origin: CGPoint
+    let axis: CGPoint
+    let length: CGFloat
+    let radius: CGFloat
+    let bounds: CGRect
+
+    init(start: CGPoint, end: CGPoint, radius: CGFloat) {
+        origin = start
+        length = hypot(end.x - start.x, end.y - start.y)
+        axis = length > 0 ? CGPoint(x: (end.x - start.x) / length, y: (end.y - start.y) / length) : CGPoint(x: 1, y: 0)
+        self.radius = radius
+        bounds = CGRect(
+            x: min(start.x, end.x), y: min(start.y, end.y),
+            width: abs(end.x - start.x), height: abs(end.y - start.y)
+        ).insetBy(dx: -radius, dy: -radius)
+    }
+
+    func erasedInterval(from start: CGPoint, to end: CGPoint) -> ClosedRange<CGFloat>? {
+        let segmentBounds = CGRect(
+            x: min(start.x, end.x), y: min(start.y, end.y),
+            width: abs(end.x - start.x), height: abs(end.y - start.y)
+        )
+        guard bounds.intersects(segmentBounds) else { return nil }
+        func local(_ point: CGPoint) -> CGPoint {
+            let x = point.x - origin.x
+            let y = point.y - origin.y
+            return CGPoint(x: x * axis.x + y * axis.y, y: y * axis.x - x * axis.y)
+        }
+        let a = local(start)
+        let b = local(end)
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let segmentLengthSquared = dx * dx + dy * dy
+        var lower: CGFloat = 1
+        var upper: CGFloat = 0
+        func include(_ start: CGFloat, _ end: CGFloat) {
+            let first = max(0, start)
+            let last = min(1, end)
+            if first <= last {
+                lower = min(lower, first)
+                upper = max(upper, last)
+            }
+        }
+
+        // The swept circle is a rectangle with a circle at each end.
+        func strip(_ position: CGFloat, _ delta: CGFloat, min start: CGFloat, max end: CGFloat) -> ClosedRange<CGFloat>? {
+            if delta == 0 {
+                return position >= start && position <= end ? 0...1 : nil
+            }
+            let a = (start - position) / delta
+            let b = (end - position) / delta
+            return min(a, b)...max(a, b)
+        }
+        if length > 0,
+           let x = strip(a.x, dx, min: 0, max: length),
+           let y = strip(a.y, dy, min: -radius, max: radius) {
+            include(max(x.lowerBound, y.lowerBound), min(x.upperBound, y.upperBound))
+        }
+        func includeCircle(centerX: CGFloat) {
+            let x = a.x - centerX
+            let y = a.y
+            if segmentLengthSquared == 0 {
+                if x * x + y * y <= radius * radius { include(0, 1) }
+                return
+            }
+            let mid = -(x * dx + y * dy) / segmentLengthSquared
+            let cross = x * dy - y * dx
+            let remainder = radius * radius - cross * cross / segmentLengthSquared
+            if remainder >= 0 {
+                let span = sqrt(remainder / segmentLengthSquared)
+                include(mid - span, mid + span)
+            }
+        }
+        includeCircle(centerX: 0)
+        if length > 0 { includeCircle(centerX: length) }
+        return lower < upper ? lower...upper : nil
     }
 }
 
@@ -1176,6 +1565,7 @@ final class CanvasSession {
         case insert(strokes: [InkStroke], pages: [CanvasPDFPage])
         case erase(strokes: [(index: Int, stroke: InkStroke)], pages: [(index: Int, page: CanvasPDFPage)])
         case replace(strokes: [(index: Int, before: InkStroke, after: InkStroke)], pages: [(index: Int, before: CanvasPDFPage, after: CanvasPDFPage)])
+        case splitStrokes([(index: Int, original: InkStroke, fragments: [InkStroke])])
         case group([Edit])
 
         var dirtyBounds: CGRect {
@@ -1193,6 +1583,11 @@ final class CanvasSession {
                 }
                 for item in changedPages {
                     bounds = bounds.union(item.before.frame).union(item.after.frame)
+                }
+            case .splitStrokes(let changes):
+                for change in changes {
+                    bounds = bounds.union(change.original.bounds)
+                    for fragment in change.fragments { bounds = bounds.union(fragment.bounds) }
                 }
             case .group(let edits):
                 for sub in edits {
@@ -1248,14 +1643,12 @@ final class CanvasSession {
     }
 
     private static func makeStrokes(from snapshot: DrawingSnapshot) -> [InkStroke] {
-        snapshot.strokes.compactMap { encoded in
-            InkStroke(
-                points: encoded.points,
-                color: encoded.color,
-                width: encoded.width,
-                highlighterColor: encoded.highlighterColor,
-                smooth: encoded.smooth ?? true
-            )
+        snapshot.strokes.flatMap { encoded -> [InkStroke] in
+            guard let stroke = InkStroke(encoded: encoded), !stroke.bounds.isNull else { return [] }
+            if encoded.highlighterOutline == nil, encoded.highlighterEraseSweeps != nil {
+                return stroke.separatingLegacyHighlighterPieces()
+            }
+            return [stroke]
         }
     }
 
@@ -1267,15 +1660,7 @@ final class CanvasSession {
             pdfDocuments[id].map { EncodedPDFDocument(id: id, pdfData: $0) }
         }
         return DrawingSnapshot(
-            strokes: strokes.map {
-                EncodedStroke(
-                    points: $0.points,
-                    color: $0.color,
-                    width: $0.width,
-                    highlighterColor: $0.highlighterColor,
-                    smooth: $0.smooth ? nil : false
-                )
-            },
+            strokes: strokes.map(\.encoded),
             pdfPages: pdfPages.map {
                 EncodedPDFPage(
                     id: $0.id,
@@ -1711,7 +2096,8 @@ final class CanvasSession {
     func commitPDFCutoutsDelete(
         cutouts: [(sourceID: UUID, erasedSource: CanvasPDFPage)],
         extraStrokeIDs: Set<UUID> = [],
-        extraPageIDs: Set<UUID> = []
+        extraPageIDs: Set<UUID> = [],
+        strokeFragments: [UUID: [InkStroke]] = [:]
     ) {
         var changedPages: [(index: Int, before: CanvasPDFPage, after: CanvasPDFPage)] = []
         var erasedMap: [UUID: CanvasPDFPage] = [:]
@@ -1721,9 +2107,11 @@ final class CanvasSession {
                 changedPages.append((index, page, erased))
             }
         }
-        let removedStrokes = extraStrokeIDs.isEmpty ? [] : strokes.enumerated().compactMap { index, stroke in
-            extraStrokeIDs.contains(stroke.id) ? (index, stroke) : nil
-        }
+        let changedStrokes = extraStrokeIDs.isEmpty && strokeFragments.isEmpty ? [] :
+            strokes.enumerated().compactMap { index, stroke -> (Int, InkStroke, [InkStroke])? in
+                if let fragments = strokeFragments[stroke.id] { return (index, stroke, fragments) }
+                return extraStrokeIDs.contains(stroke.id) ? (index, stroke, []) : nil
+            }
         let removedPages = extraPageIDs.isEmpty ? [] : pdfPages.enumerated().compactMap { index, page in
             extraPageIDs.contains(page.id) ? (index, page) : nil
         }
@@ -1731,8 +2119,11 @@ final class CanvasSession {
         if !changedPages.isEmpty {
             edits.append(.replace(strokes: [], pages: changedPages))
         }
-        if !removedStrokes.isEmpty || !removedPages.isEmpty {
-            edits.append(.erase(strokes: removedStrokes, pages: removedPages))
+        if !changedStrokes.isEmpty {
+            edits.append(.splitStrokes(changedStrokes))
+        }
+        if !removedPages.isEmpty {
+            edits.append(.erase(strokes: [], pages: removedPages))
         }
         guard !edits.isEmpty else { return }
         apply(edits.count == 1 ? edits[0] : .group(edits))
@@ -1782,6 +2173,10 @@ final class CanvasSession {
             for (index, before, _) in changedPages {
                 pdfPages[index] = before
             }
+        case .splitStrokes(let changes):
+            for (index, original, fragments) in changes {
+                strokes.replaceSubrange(index..<(index + fragments.count), with: [original])
+            }
         case .group(let edits):
             for sub in edits.reversed() {
                 revertEdit(sub)
@@ -1823,6 +2218,10 @@ final class CanvasSession {
             }
             for (index, _, after) in changedPages {
                 pdfPages[index] = after
+            }
+        case .splitStrokes(let changes):
+            for (index, _, fragments) in changes.reversed() {
+                strokes.replaceSubrange(index...index, with: fragments)
             }
         case .group(let edits):
             for sub in edits {

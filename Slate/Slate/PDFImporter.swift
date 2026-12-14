@@ -375,7 +375,7 @@ nonisolated enum PDFImporter {
         let width: Int
         let height: Int
         private(set) var bytes: [UInt8]
-        private var selectedScratch: [UInt8]
+        private lazy var selectedScratch = [UInt8](repeating: 0, count: width * height)
         private var editedRegions: [CGRect] = []
         private(set) var didModify = false
         var isCompletelyEmpty: Bool { sourcePage.isCutout && !bytes.contains(where: { $0 > 0 }) }
@@ -389,10 +389,9 @@ nonisolated enum PDFImporter {
             self.width = decoded.width
             self.height = decoded.height
             self.bytes = decoded.bytes
-            self.selectedScratch = [UInt8](repeating: 0, count: decoded.width * decoded.height)
         }
 
-        func eraseCapsule(from start: CGPoint, to end: CGPoint, radius: CGFloat) -> LivePDFErasePatch? {
+        func eraseCapsule(from start: CGPoint, to end: CGPoint, radius: CGFloat, mode: EraserMode = .object) -> LivePDFErasePatch? {
             let uv0 = PDFImporter.worldPointToNormalizedUV(start, in: sourcePage)
             let uv1 = PDFImporter.worldPointToNormalizedUV(end, in: sourcePage)
             let p0 = CGPoint(x: uv0.x * CGFloat(width), y: uv0.y * CGFloat(height))
@@ -428,26 +427,32 @@ nonisolated enum PDFImporter {
                 }
             }
 
-            guard let extracted = PDFImporter.extractConnectedInk(
-                in: &bytes,
-                scratch: &selectedScratch,
-                width: width,
-                height: height,
-                seeds: seeds
-            ) else {
-                return nil
+            guard !seeds.isEmpty else { return nil }
+            let dirtyRect: CGRect
+            if mode == .precision {
+                for index in seeds { bytes[index] = 0 }
+                dirtyRect = CGRect(x: minPX, y: minPY, width: maxPX - minPX + 1, height: maxPY - minPY + 1)
+            } else {
+                guard let extracted = PDFImporter.extractConnectedInk(
+                    in: &bytes,
+                    scratch: &selectedScratch,
+                    width: width,
+                    height: height,
+                    seeds: seeds
+                ) else {
+                    return nil
+                }
+                dirtyRect = CGRect(x: extracted.trimMinX, y: extracted.trimMinY, width: extracted.width, height: extracted.height)
             }
 
             didModify = true
             if !sourcePage.isCutout {
-                editedRegions.append(extracted.uvRect(pageWidth: width, pageHeight: height))
+                editedRegions.append(CGRect(
+                    x: dirtyRect.minX / CGFloat(width), y: dirtyRect.minY / CGFloat(height),
+                    width: dirtyRect.width / CGFloat(width), height: dirtyRect.height / CGFloat(height)
+                ))
             }
-            return LivePDFErasePatch(
-                pageID: sourcePage.id,
-                width: width,
-                height: height,
-                dirtyRect: CGRect(x: extracted.trimMinX, y: extracted.trimMinY, width: extracted.width, height: extracted.height)
-            )
+            return LivePDFErasePatch(pageID: sourcePage.id, width: width, height: height, dirtyRect: dirtyRect)
         }
 
         func finalizeErasedPage() -> CanvasPDFPage? {
