@@ -87,6 +87,9 @@ struct ToolDock: View {
     @Namespace private var dragSpace
     @AppStorage("Toolbar Dock Position") private var dock: DockPosition = .top
     @State private var activePopover: ToolPopover?
+    @State private var hoveredTool: WritingTool?
+    @State private var wasPickerOpenAtTouchDown = false
+    @State private var pickerButtonFrames: [WritingTool: CGRect] = [:]
     @GestureState(resetTransaction: Transaction(animation: Self.snap)) private var translation: CGSize = .zero
 
     var body: some View {
@@ -100,12 +103,8 @@ struct ToolDock: View {
 
             layout {
                 dragHandle(in: geometry.size, scale: scale)
-                button("arrow.uturn.backward", title: "Undo", action: session.undo)
-                    .disabled(!session.canUndo)
-                    .opacity(session.canUndo ? 1 : 0.34)
-                button("arrow.uturn.forward", title: "Redo", action: session.redo)
-                    .disabled(!session.canRedo)
-                    .opacity(session.canRedo ? 1 : 0.34)
+                undoRedoButton("arrow.uturn.backward", title: "Undo", enabled: session.canUndo, action: session.undo)
+                undoRedoButton("arrow.uturn.forward", title: "Redo", enabled: session.canRedo, action: session.redo)
                 Rectangle()
                     .fill(.primary.opacity(0.12))
                     .frame(width: dock.isVertical ? 27 : 1, height: dock.isVertical ? 1 : 27)
@@ -126,6 +125,12 @@ struct ToolDock: View {
             )
             .onChange(of: viewport, initial: true) { _, newViewport in
                 onViewportChange(newViewport)
+            }
+            .onChange(of: translation) { _, newTranslation in
+                if newTranslation != .zero, activePopover != nil {
+                    activePopover = nil
+                    hoveredTool = nil
+                }
             }
         }
         .coordinateSpace(.named(dragSpace))
@@ -207,37 +212,80 @@ struct ToolDock: View {
 
         let popoverBinding = Binding<Bool>(
             get: { activePopover != nil },
-            set: { if !$0 { activePopover = nil } }
+            set: {
+                if !$0 {
+                    activePopover = nil
+                    hoveredTool = nil
+                }
+            }
         )
 
-        return ZStack {
-            toolIconView(for: tool, highlighterSwatch: swatch)
-                .foregroundStyle(Color(white: 0.12))
-                .frame(width: 38, height: 38)
-                .background {
-                    selectionHighlight(dark: isDark)
+        return toolIconView(for: tool, highlighterSwatch: swatch)
+            .foregroundStyle(Color(white: 0.12))
+            .frame(width: 38, height: 38)
+            .background {
+                selectionHighlight(dark: isDark)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if showSwatch {
+                    Circle()
+                        .fill(swatch)
+                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.75))
+                        .frame(width: 8, height: 8)
+                        .padding(5)
                 }
-                .overlay(alignment: .bottomTrailing) {
-                    if showSwatch {
-                        Circle()
-                            .fill(swatch)
-                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.75))
-                            .frame(width: 8, height: 8)
-                            .padding(5)
+            }
+            .frame(width: 44, height: 44)
+            .contentShape(.rect)
+            .overlay {
+                PencilTriggerView(
+                    enableForcePress: false,
+                    onTouchDown: {
+                        wasPickerOpenAtTouchDown = (activePopover == .picker)
+                        hoveredTool = nil
+                        if activePopover != .picker {
+                            activePopover = .picker
+                        }
+                    },
+                    toolForGlobalPoint: { globalPoint in
+                        guard activePopover == .picker else { return nil }
+                        return hitPickerTool(at: globalPoint)
+                    },
+                    onHoverToolChange: { next in
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.7)) {
+                            hoveredTool = next
+                        }
+                    },
+                    onHoverHoldTool: { choice in
+                        withAnimation(.snappy(duration: 0.24)) {
+                            hoveredTool = nil
+                            tool = choice
+                            activePopover = .options
+                        }
+                    },
+                    onSlideEnd: { globalPoint, slidOut in
+                        let target = hoveredTool ?? (slidOut ? hitPickerTool(at: globalPoint) : nil)
+                        hoveredTool = nil
+                        if let target {
+                            tool = target
+                            activePopover = nil
+                        } else if slidOut || wasPickerOpenAtTouchDown {
+                            activePopover = nil
+                        }
+                    },
+                    onForceOrLongPress: tool == .lasso ? nil : {
+                        withAnimation(.snappy(duration: 0.24)) {
+                            hoveredTool = nil
+                            activePopover = .options
+                        }
+                    },
+                    onCancel: {
+                        hoveredTool = nil
                     }
-                }
-
-            PencilTriggerView(
-                onTap: {
-                    activePopover = (activePopover == .picker) ? nil : .picker
-                },
-                onForceOrLongPress: tool == .lasso ? nil : {
-                    activePopover = .options
-                }
-            )
-        }
-        .frame(width: 44, height: 44)
-        .contentShape(.rect)
+                )
+                .frame(width: dock.isVertical ? 60 : 66, height: dock.isVertical ? 66 : 60)
+                .offset(x: dock.isVertical ? 0 : 7, y: dock.isVertical ? 7 : 0)
+            }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
         .accessibilityValue(valueDescription)
@@ -261,6 +309,23 @@ struct ToolDock: View {
             }
             .presentationCompactAdaptation(.popover)
         }
+    }
+
+    private func hitPickerTool(at globalPoint: CGPoint) -> WritingTool? {
+        var bestTool: WritingTool?
+        var bestDistSq = CGFloat.greatestFiniteMagnitude
+        for (choice, rect) in pickerButtonFrames {
+            let expanded = rect.insetBy(dx: -8, dy: -20)
+            guard expanded.contains(globalPoint) else { continue }
+            let dx = globalPoint.x - rect.midX
+            let dy = globalPoint.y - rect.midY
+            let distSq = dx * dx + dy * dy
+            if distSq < bestDistSq {
+                bestDistSq = distSq
+                bestTool = choice
+            }
+        }
+        return bestTool
     }
 
     @ViewBuilder
@@ -330,6 +395,7 @@ struct ToolDock: View {
                     spacing: 10
                 ) { choice in
                     inkColor = choice
+                    dismissMenu()
                 }
 
             case .highlighter:
@@ -350,6 +416,7 @@ struct ToolDock: View {
                     spacing: 10
                 ) { choice in
                     highlighterColor = choice
+                    dismissMenu()
                 }
 
             case .eraser:
@@ -367,15 +434,15 @@ struct ToolDock: View {
                 }
 
                 Divider()
-                    .opacity(eraserMode == .regular ? 1 : 0.25)
+                    .opacity(eraserMode == .regular ? 1 : 0.35)
 
                 thicknessPresetsRow(
                     presets: InkStroke.eraserWidthPresets,
                     dotSizes: [8, 12, 18],
                     selectedWidth: $eraserWidth,
-                    swatch: .primary
+                    swatch: Color.primary.opacity(eraserMode == .regular ? 0.85 : 0.28),
+                    showSelection: eraserMode == .regular
                 )
-                .opacity(eraserMode == .regular ? 1 : 0.25)
                 .allowsHitTesting(eraserMode == .regular)
 
             case .lasso:
@@ -390,29 +457,31 @@ struct ToolDock: View {
         label: String,
         @ViewBuilder icon: () -> IconContent
     ) -> some View {
+        let isHovered = hoveredTool == choice
         let selected = tool == choice
+        let fillOpacity: CGFloat = isHovered ? 0.22 : (selected ? 0.12 : 0)
         return ZStack {
             icon()
                 .foregroundStyle(.primary)
                 .frame(width: 38, height: 38)
                 .background {
-                    if selected {
-                        Circle().fill(Color.primary.opacity(0.12))
+                    if fillOpacity > 0 {
+                        Circle().fill(Color.primary.opacity(fillOpacity))
                     }
                 }
+                .scaleEffect(isHovered ? 1.08 : 1)
+                .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isHovered)
 
             PencilTriggerView(
                 onTap: {
-                    var transaction = Transaction()
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
+                    withAnimation(.snappy(duration: 0.22)) {
                         tool = choice
+                        dismissMenu()
                     }
                 },
                 onForceOrLongPress: choice == .lasso ? nil : {
-                    var transaction = Transaction()
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
+                    withAnimation(.snappy(duration: 0.24)) {
+                        hoveredTool = nil
                         tool = choice
                         activePopover = .options
                     }
@@ -421,11 +490,15 @@ struct ToolDock: View {
         }
         .frame(width: 38, height: 38)
         .contentShape(.circle)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
+            pickerButtonFrames[choice] = rect
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction {
             tool = choice
+            dismissMenu()
         }
         .accessibilityAction(named: "\(label) options") {
             if choice != .lasso {
@@ -435,12 +508,16 @@ struct ToolDock: View {
         }
     }
 
+    private func dismissMenu() {
+        hoveredTool = nil
+        activePopover = nil
+    }
+
     private func eraserModeButton(mode: EraserMode, icon: String, label: String) -> some View {
         selectableIconButton(selected: eraserMode == mode, label: label) {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
+            withAnimation(.snappy(duration: 0.22)) {
                 eraserMode = mode
+                dismissMenu()
             }
         } icon: {
             Image(systemName: icon)
@@ -474,11 +551,12 @@ struct ToolDock: View {
         presets: [CGFloat],
         dotSizes: [CGFloat],
         selectedWidth: Binding<CGFloat>,
-        swatch: Color
+        swatch: Color,
+        showSelection: Bool = true
     ) -> some View {
         HStack(spacing: 6) {
             ForEach(Array(presets.enumerated()), id: \.offset) { index, width in
-                let selected = abs(selectedWidth.wrappedValue - width) < 0.01
+                let selected = showSelection && abs(selectedWidth.wrappedValue - width) < 0.01
                 let dotSize = dotSizes[index]
                 let sizeLabel = switch index {
                 case 0: "Small"
@@ -487,6 +565,7 @@ struct ToolDock: View {
                 }
                 Button {
                     selectedWidth.wrappedValue = width
+                    dismissMenu()
                 } label: {
                     Circle()
                         .fill(swatch)
@@ -506,23 +585,30 @@ struct ToolDock: View {
         }
     }
 
-    private func button(_ icon: String, title: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
-        let isDark = colorScheme == .dark
-        return Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 19, weight: .medium))
-                .foregroundStyle(selected ? Color(white: 0.12) : Color.primary)
-                .frame(width: 38, height: 38)
-                .background {
-                    if selected {
-                        selectionHighlight(dark: isDark)
-                    }
+    private func undoRedoButton(_ icon: String, title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        let hitWidth: CGFloat = dock.isVertical ? 60 : 46
+        let hitHeight: CGFloat = dock.isVertical ? 46 : 60
+        return Image(systemName: icon)
+            .font(.system(size: 19, weight: .medium))
+            .foregroundStyle(Color.primary)
+            .frame(width: 44, height: 44)
+            .opacity(enabled ? 1 : 0.34)
+            .overlay {
+                Button(action: action) {
+                    Color.clear
+                        .frame(width: hitWidth, height: hitHeight)
+                        .contentShape(.rect)
                 }
-                .frame(width: 44, height: 44)
-                .contentShape(.rect)
-        }
-        .buttonStyle(SnapButtonStyle())
-        .accessibilityLabel(title)
+                .buttonStyle(SnapButtonStyle())
+                .disabled(!enabled)
+                .allowsHitTesting(enabled)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(title)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                if enabled { action() }
+            }
     }
 
     private struct SnapButtonStyle: ButtonStyle {
@@ -557,37 +643,61 @@ struct ToolDock: View {
 }
 
 private struct PencilTriggerView: UIViewRepresentable {
-    let onTap: () -> Void
-    let onForceOrLongPress: (() -> Void)?
+    var enableForcePress = true
+    var onTouchDown: (() -> Void)? = nil
+    var toolForGlobalPoint: ((CGPoint) -> WritingTool?)? = nil
+    var onHoverToolChange: ((WritingTool?) -> Void)? = nil
+    var onHoverHoldTool: ((WritingTool) -> Void)? = nil
+    var onSlideEnd: ((CGPoint, Bool) -> Void)? = nil
+    var onTap: (() -> Void)? = nil
+    var onForceOrLongPress: (() -> Void)? = nil
+    var onCancel: (() -> Void)? = nil
 
     func makeUIView(context: Context) -> PencilPressControl {
         let control = PencilPressControl()
-        control.onTap = onTap
-        control.onForceOrLongPress = onForceOrLongPress
+        apply(to: control)
         return control
     }
 
     func updateUIView(_ view: PencilPressControl, context: Context) {
+        apply(to: view)
+    }
+
+    private func apply(to view: PencilPressControl) {
+        view.enableForcePress = enableForcePress
+        view.onTouchDown = onTouchDown
+        view.toolForGlobalPoint = toolForGlobalPoint
+        view.onHoverToolChange = onHoverToolChange
+        view.onHoverHoldTool = onHoverHoldTool
+        view.onSlideEnd = onSlideEnd
         view.onTap = onTap
         view.onForceOrLongPress = onForceOrLongPress
+        view.onCancel = onCancel
     }
 }
 
-private final class PencilPressControl: UIView {
+final class PencilPressControl: UIView {
+    var enableForcePress = true
+    var onTouchDown: (() -> Void)?
+    var toolForGlobalPoint: ((CGPoint) -> WritingTool?)?
+    var onHoverToolChange: ((WritingTool?) -> Void)?
+    var onHoverHoldTool: ((WritingTool) -> Void)?
+    var onSlideEnd: ((CGPoint, Bool) -> Void)?
     var onTap: (() -> Void)?
     var onForceOrLongPress: (() -> Void)?
+    var onCancel: (() -> Void)?
 
     private var touchStart: CGPoint?
     private var didTriggerOptions = false
+    private var didSlideOut = false
+    private var currentHoverTool: WritingTool?
+    private var holdTask: Task<Void, Never>?
+    private var hoverHoldTask: Task<Void, Never>?
     private let feedback = UIImpactFeedbackGenerator(style: .light)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
-        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
-        longPress.minimumPressDuration = 0.35
-        longPress.cancelsTouchesInView = false
-        addGestureRecognizer(longPress)
     }
 
     @available(*, unavailable)
@@ -595,49 +705,139 @@ private final class PencilPressControl: UIView {
         fatalError("Use init(frame:)")
     }
 
-    @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
-        guard gesture.state == .began, !didTriggerOptions else { return }
-        triggerOptions()
-    }
-
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = touches.first else { return }
-        touchStart = touch.location(in: self)
-        didTriggerOptions = false
-        feedback.prepare()
-        checkForce(for: touch)
+        let fraction = touch.maximumPossibleForce > 0 ? touch.force / touch.maximumPossibleForce : 0
+        beginPress(at: touch.location(in: self), forceFraction: fraction)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first, !didTriggerOptions else { return }
-        checkForce(for: touch)
+        guard let touch = touches.first else { return }
+        let fraction = touch.maximumPossibleForce > 0 ? touch.force / touch.maximumPossibleForce : 0
+        movePress(at: touch.location(in: self), forceFraction: fraction)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        defer {
-            touchStart = nil
-            didTriggerOptions = false
+        endPress(at: touches.first?.location(in: self) ?? touchStart ?? .zero)
+    }
+
+    func beginPress(at local: CGPoint, forceFraction: CGFloat = 0) {
+        touchStart = local
+        didTriggerOptions = false
+        didSlideOut = false
+        currentHoverTool = nil
+        holdTask?.cancel()
+        holdTask = nil
+        cancelHoverHold()
+        feedback.prepare()
+        onTouchDown?()
+
+        if onForceOrLongPress != nil {
+            holdTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(380))
+                guard let self,
+                      !Task.isCancelled,
+                      self.touchStart != nil,
+                      !self.didTriggerOptions,
+                      !self.didSlideOut else { return }
+                self.triggerOptions()
+            }
+            if enableForcePress, forceFraction >= 0.65 {
+                triggerOptions()
+            }
         }
-        guard !didTriggerOptions, let touch = touches.first, let start = touchStart else { return }
-        let end = touch.location(in: self)
-        if bounds.insetBy(dx: -8, dy: -8).contains(end), hypot(end.x - start.x, end.y - start.y) < 16 {
+    }
+
+    func movePress(at local: CGPoint, forceFraction: CGFloat = 0) {
+        guard let start = touchStart, !didTriggerOptions else { return }
+        if !didSlideOut {
+            let movedDistance = hypot(local.x - start.x, local.y - start.y)
+            if movedDistance > 12 || !bounds.insetBy(dx: -4, dy: -4).contains(local) {
+                didSlideOut = true
+                holdTask?.cancel()
+                holdTask = nil
+            }
+        }
+        if enableForcePress, !didSlideOut, forceFraction >= 0.65 {
+            triggerOptions()
+            return
+        }
+        if didSlideOut, let toolForGlobalPoint {
+            let global = convert(local, to: nil)
+            let nextHover = toolForGlobalPoint(global)
+            if nextHover != currentHoverTool {
+                currentHoverTool = nextHover
+                cancelHoverHold()
+                onHoverToolChange?(nextHover)
+                if let hovered = nextHover, hovered != .lasso, onHoverHoldTool != nil {
+                    hoverHoldTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(420))
+                        guard let self,
+                              !Task.isCancelled,
+                              self.touchStart != nil,
+                              !self.didTriggerOptions,
+                              self.currentHoverTool == hovered else { return }
+                        self.hoverHoldTask = nil
+                        self.holdTask?.cancel()
+                        self.holdTask = nil
+                        self.didTriggerOptions = true
+                        self.currentHoverTool = nil
+                        self.feedback.impactOccurred()
+                        self.onHoverHoldTool?(hovered)
+                    }
+                }
+            }
+        }
+    }
+
+    func endPress(at end: CGPoint) {
+        holdTask?.cancel()
+        holdTask = nil
+        cancelHoverHold()
+        currentHoverTool = nil
+        let wasTriggered = didTriggerOptions
+        let slidOut = didSlideOut
+        let start = touchStart
+        touchStart = nil
+        didTriggerOptions = false
+        didSlideOut = false
+
+        guard !wasTriggered else { return }
+        if let onSlideEnd {
+            onSlideEnd(convert(end, to: nil), slidOut)
+        } else if !slidOut,
+                  let start,
+                  bounds.insetBy(dx: -8, dy: -8).contains(end),
+                  hypot(end.x - start.x, end.y - start.y) < 16 {
             onTap?()
         }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        holdTask?.cancel()
+        holdTask = nil
+        cancelHoverHold()
+        currentHoverTool = nil
+        let wasTriggered = didTriggerOptions
         touchStart = nil
         didTriggerOptions = false
+        didSlideOut = false
+        if !wasTriggered {
+            onCancel?()
+        }
     }
 
-    private func checkForce(for touch: UITouch) {
-        guard touch.maximumPossibleForce > 0,
-              touch.force / touch.maximumPossibleForce >= 0.65 else { return }
-        triggerOptions()
+    private func cancelHoverHold() {
+        hoverHoldTask?.cancel()
+        hoverHoldTask = nil
     }
 
     private func triggerOptions() {
         guard let onForceOrLongPress else { return }
+        holdTask?.cancel()
+        holdTask = nil
+        cancelHoverHold()
+        currentHoverTool = nil
         didTriggerOptions = true
         feedback.impactOccurred()
         onForceOrLongPress()
