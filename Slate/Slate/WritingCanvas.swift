@@ -47,6 +47,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var drawingRevision = 0
     private var fingerTouches: Set<UITouch> = []
     private var activeTouch: UITouch?
+    private var selectionPanCenter: CGPoint?
     private var draft: StrokeDraft?
     private var shapeHoldTimer: Timer?
     private var holdAnchorScreen: CGPoint?
@@ -71,6 +72,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var panGesture: UIPanGestureRecognizer?
     private var pinchGesture: UIPinchGestureRecognizer?
     private var pasteLongPressGesture: UILongPressGestureRecognizer?
+    private var filesSwipeGesture: UISwipeGestureRecognizer?
     private let feedback = UIImpactFeedbackGenerator(style: .light)
 
     private var isTransformingSelection: Bool {
@@ -78,6 +80,10 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         case .move, .resize: true
         case .lasso, .none: false
         }
+    }
+
+    private var isHoldingSelection: Bool {
+        activeTouch?.type == .direct && isTransformingSelection
     }
 
     var tool: WritingTool = .pencil {
@@ -162,6 +168,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         filesSwipe.direction = .down
         filesSwipe.allowedTouchTypes = directType
         filesSwipe.cancelsTouchesInView = false
+        filesSwipe.delegate = self
+        filesSwipeGesture = filesSwipe
         addGestureRecognizer(filesSwipe)
 
         let pasteLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handlePasteLongPress(_:)))
@@ -211,7 +219,16 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         if gestureRecognizer === pasteLongPressGesture {
             return touch.view === self && touch.type == .direct
         }
-        return true
+        return gestureRecognizer !== filesSwipeGesture || !isHoldingSelection
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if isHoldingSelection,
+           gestureRecognizer === panGesture || gestureRecognizer === pinchGesture
+            || gestureRecognizer === filesSwipeGesture || gestureRecognizer === pasteLongPressGesture {
+            return false
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
     func gestureRecognizer(
@@ -372,7 +389,9 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             cancelEdit()
             beginEdit(pencil)
         } else if liveFingers > 1 {
-            if activeTouch?.type != .pencil {
+            if isHoldingSelection {
+                selectionPanCenter = selectionNavigationCenter()
+            } else if activeTouch?.type != .pencil {
                 cancelEdit()
             }
         } else if activeTouch == nil, let finger = touches.first(where: { $0.type == .direct || $0.type == .indirectPointer }) {
@@ -385,7 +404,10 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             cancelEdit()
             return
         }
-        if activeTouch?.type != .pencil, activeFingerCount(event: event) > 1 {
+        let liveFingers = activeFingerCount(event: event)
+        if isHoldingSelection {
+            if panWhileHoldingSelection() { return }
+        } else if activeTouch?.type != .pencil, liveFingers > 1 {
             cancelEdit()
             return
         }
@@ -397,6 +419,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         _ = activeFingerCount(event: event, removing: touches)
+        endSelectionPanIfNeeded()
         guard let touch = activeTouch, touches.contains(touch) else { return }
         if snappedShape == nil {
             for sample in event?.coalescedTouches(for: touch) ?? [touch] {
@@ -450,6 +473,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         _ = activeFingerCount(event: event, removing: touches)
+        endSelectionPanIfNeeded()
         if let touch = activeTouch, touches.contains(touch) {
             cancelEdit()
         }
@@ -471,12 +495,43 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         return fingerTouches.count
     }
 
+    private func selectionNavigationCenter() -> CGPoint? {
+        guard isHoldingSelection, let activeTouch, fingerTouches.contains(activeTouch),
+              fingerTouches.count == 3 else { return nil }
+        let navigationPoints = fingerTouches.lazy.filter { $0 !== activeTouch }.map { $0.location(in: self) }
+        return navigationPoints.reduce(.zero) {
+            CGPoint(x: $0.x + $1.x / 2, y: $0.y + $1.y / 2)
+        }
+    }
+
+    private func panWhileHoldingSelection() -> Bool {
+        let previous = selectionPanCenter
+        selectionPanCenter = selectionNavigationCenter()
+        guard let activeTouch, let previous, let center = selectionPanCenter, center != previous else { return false }
+        let origin = CGPoint(
+            x: camera.x - (center.x - previous.x) / zoom,
+            y: camera.y - (center.y - previous.y) / zoom
+        )
+        applyViewport(
+            CanvasViewport(origin: origin, zoom: zoom),
+            keepingSelectionAt: activeTouch.preciseLocation(in: self)
+        )
+        return true
+    }
+
+    private func endSelectionPanIfNeeded() {
+        if selectionPanCenter != nil, selectionNavigationCenter() == nil {
+            selectionPanCenter = nil
+            session.commitViewport()
+        }
+    }
+
     @objc private func panCanvas(_ gesture: UIPanGestureRecognizer) {
         let movement = gesture.translation(in: self)
         gesture.setTranslation(.zero, in: self)
         switch gesture.state {
         case .began, .changed:
-            guard activeTouch?.type != .pencil, gesture.numberOfTouches == 2 else { return }
+            guard !isHoldingSelection, activeTouch?.type != .pencil, gesture.numberOfTouches == 2 else { return }
             hidePasteMenu()
             stopFitting()
             cancelEdit()
@@ -498,7 +553,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         gesture.scale = 1
         switch gesture.state {
         case .began, .changed:
-            guard activeTouch?.type != .pencil, gesture.numberOfTouches == 2, scale.isFinite, scale > 0 else { return }
+            guard !isHoldingSelection, activeTouch?.type != .pencil, gesture.numberOfTouches == 2, scale.isFinite, scale > 0 else { return }
             let lowerBound = min(Self.minZoom, zoom)
             let newZoom = min(max(zoom * scale, lowerBound), Self.maxZoom)
             guard newZoom != zoom else { return }
@@ -528,7 +583,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleFilesSwipe(_ gesture: UISwipeGestureRecognizer) {
-        guard gesture.state == .ended else { return }
+        guard gesture.state == .ended, !isHoldingSelection else { return }
         hidePasteMenu()
         cancelEdit()
         onOpenFiles?()
@@ -536,7 +591,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     @objc private func handlePasteLongPress(_ gesture: UILongPressGestureRecognizer) {
         guard gesture.state == .began else { return }
-        guard activeTouch?.type != .pencil, activeFingerCount(event: nil) <= 1 else {
+        guard !isHoldingSelection, activeTouch?.type != .pencil, activeFingerCount(event: nil) <= 1 else {
             return
         }
         cancelEdit()
@@ -640,9 +695,12 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    private func applyViewport(_ viewport: CanvasViewport) {
+    private func applyViewport(_ viewport: CanvasViewport, keepingSelectionAt screen: CGPoint? = nil) {
         camera = viewport.origin
         zoom = viewport.zoom
+        if let screen {
+            updateSelection(at: worldPoint(at: screen), screen: screen)
+        }
         session.updateViewport(viewport)
         updateSelectionMenu()
         setCanvasNeedsDisplay()
@@ -790,6 +848,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             || cancelledPDFErase
             || isTransformingSelection
         activeTouch = nil
+        selectionPanCenter = nil
         draft = nil
         erased.removeAll()
         pendingPDFErasePatches.removeAll(keepingCapacity: true)
@@ -810,9 +869,10 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             let screenBox = selectionScreenRect(for: worldBox)
             let screenCornersList = corners(of: screenBox)
             let worldCornersList = corners(of: worldBox)
+            let handleHitRadius = min(24, min(screenBox.width, screenBox.height) / 2)
             for index in screenCornersList.indices {
                 let corner = screenCornersList[index]
-                if hypot(screen.x - corner.x, screen.y - corner.y) <= 24 {
+                if hypot(screen.x - corner.x, screen.y - corner.y) <= handleHitRadius {
                     let worldCorner = worldCornersList[index]
                     let opposite = worldCornersList[(index + 2) % 4]
                     let offset = CGPoint(x: point.x - worldCorner.x, y: point.y - worldCorner.y)

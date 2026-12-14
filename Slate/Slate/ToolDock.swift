@@ -63,11 +63,6 @@ private enum DockPosition: String, CaseIterable {
 }
 
 struct ToolDock: View {
-    private enum ToolPopover: Equatable {
-        case picker
-        case options
-    }
-
     fileprivate static let longSide: CGFloat = 206
     fileprivate static let shortSide: CGFloat = 60
     fileprivate static let edgeInset: CGFloat = 20
@@ -84,7 +79,8 @@ struct ToolDock: View {
     @Environment(\.colorScheme) private var colorScheme
     @Namespace private var dragSpace
     @AppStorage("Toolbar Dock Position") private var dock: DockPosition = .top
-    @State private var activePopover: ToolPopover?
+    @State private var isPickerOpen = false
+    @State private var optionsTool: WritingTool?
     @State private var hoveredTool: WritingTool?
     @State private var wasPickerOpenAtTouchDown = false
     @State private var pickerButtonFrames: [WritingTool: CGRect] = [:]
@@ -125,9 +121,8 @@ struct ToolDock: View {
                 onViewportChange(newViewport)
             }
             .onChange(of: translation) { _, newTranslation in
-                if newTranslation != .zero, activePopover != nil {
-                    activePopover = nil
-                    hoveredTool = nil
+                if newTranslation != .zero, isPickerOpen {
+                    dismissMenu()
                 }
             }
         }
@@ -203,16 +198,6 @@ struct ToolDock: View {
             showSwatch = false
         }
 
-        let popoverBinding = Binding<Bool>(
-            get: { activePopover != nil },
-            set: {
-                if !$0 {
-                    activePopover = nil
-                    hoveredTool = nil
-                }
-            }
-        )
-
         return toolIconView(for: tool)
             .foregroundStyle(Color(white: 0.12))
             .frame(width: 38, height: 38)
@@ -234,18 +219,16 @@ struct ToolDock: View {
                 PencilTriggerView(
                     enableForcePress: false,
                     onTouchDown: {
-                        wasPickerOpenAtTouchDown = (activePopover == .picker)
+                        wasPickerOpenAtTouchDown = isPickerOpen
                         hoveredTool = nil
-                        if activePopover != .picker {
-                            activePopover = .picker
-                        }
+                        isPickerOpen = true
                     },
                     toolForGlobalPoint: { globalPoint in
-                        guard activePopover == .picker else { return nil }
+                        guard isPickerOpen, optionsTool == nil else { return nil }
                         return hitPickerTool(at: globalPoint)
                     },
                     isGlobalPointOverTool: { globalPoint, choice in
-                        guard activePopover == .picker,
+                        guard isPickerOpen, optionsTool == nil,
                               let rect = pickerButtonFrames[choice] else { return false }
                         return rect.insetBy(dx: -8, dy: -20).contains(globalPoint)
                     },
@@ -254,29 +237,18 @@ struct ToolDock: View {
                             hoveredTool = next
                         }
                     },
-                    onHoverHoldTool: { choice in
-                        withAnimation(.snappy(duration: 0.24)) {
-                            hoveredTool = nil
-                            tool = choice
-                            activePopover = .options
-                        }
-                    },
+                    onHoverHoldTool: showOptions,
                     onSlideEnd: { globalPoint, slidOut in
                         let target = hoveredTool ?? (slidOut ? hitPickerTool(at: globalPoint) : nil)
                         hoveredTool = nil
                         if let target {
                             tool = target
-                            activePopover = nil
+                            dismissMenu()
                         } else if slidOut || wasPickerOpenAtTouchDown {
-                            activePopover = nil
+                            dismissMenu()
                         }
                     },
-                    onForceOrLongPress: tool == .eraser ? nil : {
-                        withAnimation(.snappy(duration: 0.24)) {
-                            hoveredTool = nil
-                            activePopover = .options
-                        }
-                    },
+                    onForceOrLongPress: tool == .eraser ? nil : { showOptions(for: tool) },
                     onCancel: {
                         hoveredTool = nil
                     }
@@ -289,23 +261,21 @@ struct ToolDock: View {
         .accessibilityValue(valueDescription)
         .accessibilityAddTraits([.isButton, .isSelected])
         .accessibilityAction {
-            activePopover = (activePopover == .picker) ? nil : .picker
+            if isPickerOpen {
+                dismissMenu()
+            } else {
+                isPickerOpen = true
+            }
         }
         .accessibilityAction(named: "\(title) options") {
-            if tool != .eraser {
-                activePopover = .options
-            }
+            showOptions(for: tool)
         }
-        .popover(isPresented: popoverBinding, attachmentAnchor: .rect(.bounds), arrowEdge: dock.popoverEdge) {
-            Group {
-                switch activePopover {
-                case .picker:
-                    toolPickerPopover
-                case .options, .none:
-                    toolOptionsPopover
-                }
-            }
-            .presentationCompactAdaptation(.popover)
+        .popover(isPresented: $isPickerOpen, attachmentAnchor: .rect(.bounds), arrowEdge: dock.popoverEdge) {
+            toolPickerPopover
+                .presentationCompactAdaptation(.popover)
+        }
+        .onChange(of: isPickerOpen) { _, isOpen in
+            if !isOpen { dismissMenu() }
         }
     }
 
@@ -338,7 +308,7 @@ struct ToolDock: View {
         }
     }
 
-    var toolPickerPopover: some View {
+    private var toolPickerPopover: some View {
         HStack(spacing: 8) {
             toolModeOptionButton(choice: .pencil, label: "Pencil") {
                 Image(systemName: "pencil")
@@ -359,13 +329,13 @@ struct ToolDock: View {
     }
 
     @ViewBuilder
-    var toolOptionsPopover: some View {
+    private func toolOptionsPopover(for choice: WritingTool) -> some View {
         let isDark = colorScheme == .dark
         let activeInkColor = Color(uiColor: inkColor.uiColor(dark: isDark))
         let activeHighlighterColor = Color(uiColor: highlighterColor.swatchColor(dark: isDark))
 
         VStack(spacing: 12) {
-            switch tool {
+            switch choice {
             case .pencil:
                 thicknessPresetsRow(
                     presets: InkStroke.widthPresets,
@@ -384,7 +354,7 @@ struct ToolDock: View {
                     spacing: 10
                 ) { choice in
                     inkColor = choice
-                    dismissMenu()
+                    optionsTool = nil
                 }
 
             case .highlighter:
@@ -405,7 +375,7 @@ struct ToolDock: View {
                     spacing: 10
                 ) { choice in
                     highlighterColor = choice
-                    dismissMenu()
+                    optionsTool = nil
                 }
 
             case .eraser:
@@ -442,13 +412,7 @@ struct ToolDock: View {
                         dismissMenu()
                     }
                 },
-                onForceOrLongPress: choice == .eraser ? nil : {
-                    withAnimation(.snappy(duration: 0.24)) {
-                        hoveredTool = nil
-                        tool = choice
-                        activePopover = .options
-                    }
-                }
+                onForceOrLongPress: choice == .eraser ? nil : { showOptions(for: choice) }
             )
         }
         .frame(width: 38, height: 38)
@@ -464,16 +428,33 @@ struct ToolDock: View {
             dismissMenu()
         }
         .accessibilityAction(named: "\(label) options") {
-            if choice != .eraser {
-                tool = choice
-                activePopover = .options
-            }
+            showOptions(for: choice)
         }
+        .popover(
+            isPresented: Binding(
+                get: { optionsTool == choice },
+                set: { if !$0, optionsTool == choice { optionsTool = nil } }
+            ),
+            attachmentAnchor: .rect(.bounds),
+            arrowEdge: dock.isVertical ? .top : dock.popoverEdge
+        ) {
+            toolOptionsPopover(for: choice)
+                .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private func showOptions(for choice: WritingTool) {
+        guard choice != .eraser else { return }
+        isPickerOpen = true
+        hoveredTool = nil
+        tool = choice
+        optionsTool = choice
     }
 
     private func dismissMenu() {
         hoveredTool = nil
-        activePopover = nil
+        optionsTool = nil
+        isPickerOpen = false
     }
 
     private func thicknessPresetsRow(
@@ -494,7 +475,7 @@ struct ToolDock: View {
                 }
                 Button {
                     selectedWidth.wrappedValue = width
-                    dismissMenu()
+                    optionsTool = nil
                 } label: {
                     Circle()
                         .fill(swatch)
