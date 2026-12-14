@@ -956,7 +956,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                     let page = session.pdfPages[index]
                     let pageBox = page.frame
                     guard pageBox.intersects(lassoBounds) else { continue }
-                    if !page.isCutout, corners(of: pageBox).allSatisfy({ lassoPath.contains($0) }) {
+                    if !page.isCutout, lassoCoversMost(of: pageBox, path: lassoPath, bounds: lassoBounds) {
                         selectedPageIDs.insert(page.id)
                     } else if let extracted = PDFImporter.extractCutout(from: page, lassoWorldPoints: points) {
                         if let erasedPage = extracted.erasedPage {
@@ -1014,6 +1014,34 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             cachedSelectionBounds = nil
             updateSelectionMenu()
         }
+    }
+
+    private func lassoCoversMost(of page: CGRect, path: CGPath, bounds: CGRect) -> Bool {
+        let pageArea = page.width * page.height
+        let overlapBounds = page.intersection(bounds)
+        guard !overlapBounds.isEmpty, overlapBounds.width * overlapBounds.height > pageArea / 2 else { return false }
+
+        let overlap = path.intersection(CGPath(rect: page, transform: nil))
+        var origin = CGPoint.zero
+        var previous = CGPoint.zero
+        var twiceArea: CGFloat = 0
+        // The intersection of these polygons has straight edges. Contours around holes subtract area.
+        overlap.applyWithBlock { pointer in
+            let element = pointer.pointee
+            switch element.type {
+            case .moveToPoint:
+                origin = element.points[0]
+                previous = .zero
+            case .addLineToPoint:
+                let point = element.points[0]
+                let relative = CGPoint(x: point.x - origin.x, y: point.y - origin.y)
+                twiceArea += previous.x * relative.y - relative.x * previous.y
+                previous = relative
+            default:
+                break
+            }
+        }
+        return abs(twiceArea) > pageArea
     }
 
     func selectInkObjects(
