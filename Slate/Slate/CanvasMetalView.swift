@@ -581,7 +581,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             red: Self.srgbColor(InkColor.red.uiColor(dark: dark)),
             blue: Self.srgbColor(InkColor.blue.uiColor(dark: dark))
         )
-        let border = Self.srgbColor(dark ? UIColor(white: 1, alpha: 0.16) : UIColor(white: 0, alpha: 0.14))
+        let border = Self.srgbColor(Self.pdfPageBorderColor(dark: dark))
 
         var visibleBase: [CanvasPDFPage] = []
         var visibleCutouts: [CanvasPDFPage] = []
@@ -841,7 +841,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
                 red: Self.srgbColor(InkColor.red.uiColor(dark: frame.dark)),
                 blue: Self.srgbColor(InkColor.blue.uiColor(dark: frame.dark))
             )
-            let border = Self.srgbColor(frame.dark ? UIColor(white: 1, alpha: 0.16) : UIColor(white: 0, alpha: 0.14))
+            let border = Self.srgbColor(Self.pdfPageBorderColor(dark: frame.dark))
             var selectedBase: [CanvasPDFPage] = []
             var selectedCutouts: [CanvasPDFPage] = []
             for page in frame.session.pdfPages where frame.selectedPageIDs.contains(page.id) {
@@ -1035,8 +1035,12 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
 
     private static let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 
-    private static func canvasBackgroundColor(dark: Bool) -> UIColor {
+    static func canvasBackgroundColor(dark: Bool) -> UIColor {
         dark ? UIColor(white: 0.10, alpha: 1) : UIColor(red: 0.985, green: 0.980, blue: 0.966, alpha: 1)
+    }
+
+    static func pdfPageBorderColor(dark: Bool) -> UIColor {
+        dark ? UIColor(white: 1, alpha: 0.16) : UIColor(white: 0, alpha: 0.14)
     }
 
     private static func srgbColor(_ color: UIColor) -> SIMD4<Float> {

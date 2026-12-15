@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 import UIKit
-import Vision
+import UniformTypeIdentifiers
 
 final class HandwritingClipboard {
     static let shared = HandwritingClipboard()
@@ -14,13 +14,17 @@ final class HandwritingClipboard {
     }
 
     private var copiedContent: CopiedContent?
-    private var recognitionGeneration = 0
 
     private init() {}
 
     var hasInk: Bool { copiedContent != nil }
 
-    func copy(strokes: [InkStroke], pages: [CanvasPDFPage] = [], pdfDocuments: [UUID: Data] = [:]) {
+    func copy(
+        strokes: [InkStroke],
+        pages: [CanvasPDFPage] = [],
+        pdfDocuments: [UUID: Data] = [:],
+        dark: Bool = false
+    ) {
         guard !strokes.isEmpty || !pages.isEmpty else { return }
         var box = strokes.reduce(CGRect.null) { $0.union($1.bounds) }
         box = pages.reduce(box) { $0.union($1.frame) }
@@ -40,26 +44,8 @@ final class HandwritingClipboard {
             center: CGPoint(x: box.midX, y: box.midY)
         )
 
-        recognitionGeneration += 1
-        let penStrokes = encodedStrokes.filter { $0.highlighterColor == nil }
-        guard !penStrokes.isEmpty else {
-            if !encodedStrokes.isEmpty {
-                UIPasteboard.general.items = []
-            }
-            return
-        }
-        let generation = recognitionGeneration
-        let strokeBounds = strokes.filter { !$0.isHighlighter }.reduce(CGRect.null) { $0.union($1.bounds) }
-        Task.detached(priority: .userInitiated) {
-            let recognized = await Self.recognizeText(from: penStrokes, bounds: strokeBounds)
-            await MainActor.run {
-                guard self.recognitionGeneration == generation else { return }
-                if !recognized.isEmpty {
-                    UIPasteboard.general.string = recognized
-                } else {
-                    UIPasteboard.general.items = []
-                }
-            }
+        if let png = Self.selectionPNG(strokes: strokes, pages: pages, bounds: box, dark: dark) {
+            UIPasteboard.general.items = [[UTType.png.identifier: png]]
         }
     }
 
@@ -95,102 +81,76 @@ final class HandwritingClipboard {
         }
     }
 
-    nonisolated static func recognizeText(from strokes: [EncodedStroke], bounds: CGRect? = nil) async -> String {
-        guard !strokes.isEmpty else { return "" }
-        var resolvedBounds = bounds ?? .null
-        if resolvedBounds.isNull {
+    private static func selectionPNG(
+        strokes: [InkStroke], pages: [CanvasPDFPage], bounds: CGRect, dark: Bool
+    ) -> Data? {
+        guard !bounds.isEmpty, bounds.width.isFinite, bounds.height.isFinite else { return nil }
+        let padded = bounds.insetBy(dx: -12, dy: -12)
+        let scale = min(3, 4096 / max(padded.width, padded.height), sqrt(8_000_000 / (padded.width * padded.height)))
+        guard scale > 0 else { return nil }
+        let size = CGSize(width: ceil(padded.width * scale), height: ceil(padded.height * scale))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        format.preferredRange = .standard
+        let background = CanvasMetalView.canvasBackgroundColor(dark: dark).cgColor
+
+        return UIGraphicsImageRenderer(size: size, format: format).pngData { renderer in
+            let context = renderer.cgContext
+            context.setFillColor(background)
+            context.fill(CGRect(origin: .zero, size: size))
+            context.scaleBy(x: scale, y: scale)
+            context.translateBy(x: -padded.minX, y: -padded.minY)
+            context.interpolationQuality = .high
+
+            for page in pages where !page.isCutout {
+                context.setFillColor(background)
+                context.fill(page.frame)
+                drawPDFInk(page, in: context, dark: dark)
+                context.setStrokeColor(CanvasMetalView.pdfPageBorderColor(dark: dark).cgColor)
+                context.setLineWidth(0.75)
+                context.stroke(page.frame.insetBy(dx: 0.375, dy: 0.375))
+            }
+            for page in pages where page.isCutout {
+                drawPDFInk(page, in: context, dark: dark)
+            }
+
+            context.setBlendMode(dark ? .screen : .multiply)
             for stroke in strokes {
-                for point in stroke.points {
-                    let ptBox = CGRect(x: point.x, y: point.y, width: 0, height: 0).insetBy(dx: -stroke.width / 2, dy: -stroke.width / 2)
-                    resolvedBounds = resolvedBounds.union(ptBox)
-                }
+                guard let color = stroke.highlighterColor else { continue }
+                context.setFillColor(color.uiColor(dark: dark).cgColor)
+                context.addPath(stroke.path(forZoom: 1))
+                context.fillPath()
+            }
+
+            context.setBlendMode(.normal)
+            context.setLineCap(.round)
+            context.setLineJoin(.round)
+            for stroke in strokes where !stroke.isHighlighter {
+                context.setStrokeColor(stroke.color.uiColor(dark: dark).cgColor)
+                context.setLineWidth(stroke.width)
+                context.addPath(stroke.path(forZoom: 1))
+                context.strokePath()
             }
         }
-        guard !resolvedBounds.isNull, resolvedBounds.width > 0.5, resolvedBounds.height > 0.5 else { return "" }
+    }
 
-        let margin = max(28, min(resolvedBounds.width, resolvedBounds.height) * 0.25)
-        let padded = resolvedBounds.insetBy(dx: -margin, dy: -margin)
-        let maxSide = max(padded.width, padded.height)
-        let scale = min(max(3.0, 420 / maxSide), 1800 / maxSide)
-        let pixelW = max(32, Int((padded.width * scale).rounded()))
-        let pixelH = max(32, Int((padded.height * scale).rounded()))
+    private static func drawPDFInk(_ page: CanvasPDFPage, in context: CGContext, dark: Bool) {
+        guard let mask = page.inkMask else { return }
+        let frame = page.frame
+        let swapsAxes = page.rotation % 2 != 0
+        let width = swapsAxes ? frame.height : frame.width
+        let height = swapsAxes ? frame.width : frame.height
+        let maskRect = CGRect(x: -width / 2, y: -height / 2, width: width, height: height)
 
-        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
-                  data: nil,
-                  width: pixelW,
-                  height: pixelH,
-                  bitsPerComponent: 8,
-                  bytesPerRow: pixelW * 4,
-                  space: srgb,
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-              ) else {
-            return ""
-        }
-
-        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-        context.fill(CGRect(x: 0, y: 0, width: pixelW, height: pixelH))
-        // Flip Y so canvas top-down strokes draw upright for Vision OCR.
-        context.translateBy(x: 0, y: CGFloat(pixelH))
-        context.scaleBy(x: scale, y: -scale)
-        context.translateBy(x: -padded.minX, y: -padded.minY)
-        context.setStrokeColor(red: 0, green: 0, blue: 0, alpha: 1)
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-
-        for stroke in strokes {
-            guard let first = stroke.points.first else { continue }
-            let path = CGMutablePath()
-            path.move(to: first)
-            var last = first
-            for point in stroke.points.dropFirst() where point != last {
-                let midpoint = CGPoint(x: (last.x + point.x) / 2, y: (last.y + point.y) / 2)
-                path.addQuadCurve(to: midpoint, control: last)
-                last = point
-            }
-            let end = stroke.points.count > 1 ? last : CGPoint(x: last.x + 0.01, y: last.y)
-            path.addLine(to: end)
-            context.setLineWidth(max(stroke.width, 2.4))
-            context.addPath(path)
-            context.strokePath()
-        }
-
-        guard let image = context.makeImage() else { return "" }
-
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            return ""
-        }
-
-        let candidates: [(box: CGRect, text: String)] = (request.results ?? []).compactMap { observation in
-            guard let top = observation.topCandidates(1).first else { return nil }
-            let trimmed = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            return (observation.boundingBox, trimmed)
-        }
-        guard !candidates.isEmpty else { return "" }
-
-        // Group detections into top-to-bottom horizontal lines, then left-to-right within each line.
-        let topDown = candidates.sorted { $0.box.midY > $1.box.midY }
-        var lines: [[(box: CGRect, text: String)]] = []
-        for item in topDown {
-            if let lastIndex = lines.indices.last,
-               let anchor = lines[lastIndex].first,
-               abs(item.box.midY - anchor.box.midY) <= max(item.box.height, anchor.box.height) * 0.5 {
-                lines[lastIndex].append(item)
-            } else {
-                lines.append([item])
-            }
-        }
-
-        return lines
-            .map { line in line.sorted { $0.box.minX < $1.box.minX }.map(\.text).joined(separator: " ") }
-            .joined(separator: "\n")
+        context.saveGState()
+        context.translateBy(x: frame.midX, y: frame.midY)
+        context.rotate(by: CGFloat(page.rotation) * .pi / 2)
+        // Core Graphics image masks use the opposite Y axis from the canvas.
+        context.scaleBy(x: 1, y: -1)
+        context.clip(to: maskRect, mask: mask)
+        context.setFillColor(page.color.uiColor(dark: dark).cgColor)
+        context.fill(maskRect)
+        context.restoreGState()
     }
 }

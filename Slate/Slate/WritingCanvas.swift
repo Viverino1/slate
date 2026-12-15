@@ -1215,7 +1215,12 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         let strokes = selectedStrokes()
         let pages = selectedPages() + selectedCutouts.map(\.cutout)
         guard !strokes.isEmpty || !pages.isEmpty else { return }
-        HandwritingClipboard.shared.copy(strokes: strokes, pages: pages, pdfDocuments: session.pdfDocuments)
+        HandwritingClipboard.shared.copy(
+            strokes: strokes,
+            pages: pages,
+            pdfDocuments: session.pdfDocuments,
+            dark: traitCollection.userInterfaceStyle == .dark
+        )
         selectedIDs.removeAll()
         selectedPageIDs.removeAll()
         selectedCutouts.removeAll()
