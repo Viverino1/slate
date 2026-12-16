@@ -170,6 +170,111 @@ nonisolated enum PDFImporter {
     }
 
     @MainActor
+    static func extractTappedElement(
+        from page: CanvasPDFPage,
+        at point: CGPoint,
+        tolerance: CGFloat,
+        sourcePDF: Data?
+    ) -> (cutout: CanvasPDFPage, erasedPage: CanvasPDFPage?)? {
+        guard page.frame.contains(point), page.frame.width > 0, page.frame.height > 0,
+              let decoded = cachedOrDecodeGrayscaleBitmap(for: page) else { return nil }
+
+        let uv = worldPointToNormalizedUV(point, in: page)
+        let swapsAxes = !page.rotation.isMultiple(of: 2)
+        let pixelScaleX = CGFloat(decoded.width) / (swapsAxes ? page.frame.height : page.frame.width)
+        let pixelScaleY = CGFloat(decoded.height) / (swapsAxes ? page.frame.width : page.frame.height)
+        let center = CGPoint(x: uv.x * CGFloat(decoded.width), y: uv.y * CGFloat(decoded.height))
+        let radiusX = max(tolerance * pixelScaleX, 1)
+        let radiusY = max(tolerance * pixelScaleY, 1)
+        let minX = max(0, Int(floor(center.x - radiusX)))
+        let maxX = min(decoded.width - 1, Int(ceil(center.x + radiusX)))
+        let minY = max(0, Int(floor(center.y - radiusY)))
+        let maxY = min(decoded.height - 1, Int(ceil(center.y + radiusY)))
+        guard minX <= maxX, minY <= maxY else { return nil }
+
+        var nearestInk: (index: Int, distance: CGFloat)?
+        var nearestCore: (index: Int, distance: CGFloat)?
+        for y in minY...maxY {
+            let dy = (CGFloat(y) + 0.5 - center.y) / radiusY
+            for x in minX...maxX {
+                let index = y * decoded.width + x
+                let strength = decoded.bytes[index]
+                guard strength >= lightInkThreshold else { continue }
+                let dx = (CGFloat(x) + 0.5 - center.x) / radiusX
+                let distance = dx * dx + dy * dy
+                guard distance <= 1 else { continue }
+                if distance < (nearestInk?.distance ?? .infinity) {
+                    nearestInk = (index, distance)
+                }
+                if strength >= coreThreshold, distance < (nearestCore?.distance ?? .infinity) {
+                    nearestCore = (index, distance)
+                }
+            }
+        }
+        guard let seed = nearestInk?.index else { return nil }
+
+        // Previously lifted PDF content is already a single editable object.
+        if page.isCutout { return (page, nil) }
+
+        let hitUV = CGPoint(x: (CGFloat(seed % decoded.width) + 0.5) / CGFloat(decoded.width),
+                            y: (CGFloat(seed / decoded.width) + 0.5) / CGFloat(decoded.height))
+        if let sourcePDF, let wordBounds = sourceWordBounds(at: hitUV, on: page, pdfData: sourcePDF),
+           let word = extractCutout(from: page, lassoWorldPoints: [
+                CGPoint(x: wordBounds.minX, y: wordBounds.minY),
+                CGPoint(x: wordBounds.maxX, y: wordBounds.minY),
+                CGPoint(x: wordBounds.maxX, y: wordBounds.maxY),
+                CGPoint(x: wordBounds.minX, y: wordBounds.maxY)
+           ]) {
+            return word
+        }
+
+        var bytes = decoded.bytes
+        var scratch = [UInt8](repeating: 0, count: bytes.count)
+        // The nearest pixel can be on the soft edge of a stronger mark.
+        let element = extractConnectedInk(in: &bytes, scratch: &scratch,
+                                          width: decoded.width, height: decoded.height,
+                                          seeds: [seed], captureCutout: true)
+            ?? nearestCore.flatMap {
+                extractConnectedInk(in: &bytes, scratch: &scratch,
+                                    width: decoded.width, height: decoded.height,
+                                    seeds: [$0.index], captureCutout: true)
+            }
+        guard let element else { return nil }
+        return makeCutout(from: page, extracted: element, remainingBytes: bytes,
+                          width: decoded.width, height: decoded.height)
+    }
+
+    @MainActor
+    private static func sourceWordBounds(at uv: CGPoint, on page: CanvasPDFPage, pdfData: Data) -> CGRect? {
+        guard let index = page.sourcePageIndex, let document = PDFDocument(data: pdfData),
+              (0..<document.pageCount).contains(index), let source = document.page(at: index) else { return nil }
+
+        let transform = source.transform(for: .cropBox)
+        let displayRect = source.bounds(for: .cropBox).applying(transform).standardized
+        let sourceUV = page.sourceUVRect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        guard !displayRect.isEmpty, !sourceUV.isEmpty else { return nil }
+
+        let displayPoint = CGPoint(
+            x: displayRect.minX + (sourceUV.minX + uv.x * sourceUV.width) * displayRect.width,
+            y: displayRect.maxY - (sourceUV.minY + uv.y * sourceUV.height) * displayRect.height
+        )
+        guard let selection = source.selectionForWord(at: displayPoint.applying(transform.inverted())),
+              let text = selection.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+
+        let word = selection.bounds(for: source).applying(transform).standardized
+        let wordUV = CGRect(
+            x: ((word.minX - displayRect.minX) / displayRect.width - sourceUV.minX) / sourceUV.width,
+            y: ((displayRect.maxY - word.maxY) / displayRect.height - sourceUV.minY) / sourceUV.height,
+            width: word.width / displayRect.width / sourceUV.width,
+            height: word.height / displayRect.height / sourceUV.height
+        ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard !wordUV.isEmpty, wordUV.contains(uv) else { return nil }
+        return normalizedUVRectToWorldFrame(wordUV, on: page)
+    }
+
+    @MainActor
     static func extractCutout(
         from page: CanvasPDFPage,
         lassoWorldPoints: [CGPoint]
@@ -246,11 +351,23 @@ nonisolated enum PDFImporter {
             width: width,
             height: height,
             seeds: seeds,
-            minimumCoverageDivisor: 3
+            minimumCoverageDivisor: 3,
+            captureCutout: true
         ) else {
             return nil
         }
-        if page.isCutout, !pageBytes.contains(where: { $0 > 0 }) {
+        return makeCutout(from: page, extracted: extracted, remainingBytes: pageBytes, width: width, height: height)
+    }
+
+    @MainActor
+    private static func makeCutout(
+        from page: CanvasPDFPage,
+        extracted: ExtractedInk,
+        remainingBytes: [UInt8],
+        width: Int,
+        height: Int
+    ) -> (cutout: CanvasPDFPage, erasedPage: CanvasPDFPage?)? {
+        if page.isCutout, !remainingBytes.contains(where: { $0 > 0 }) {
             return (page, nil)
         }
 
@@ -266,7 +383,7 @@ nonisolated enum PDFImporter {
             color: page.color,
             pngData: cutoutPNG
         )
-        guard let erasedPage = makeErasedPage(page, bytes: pageBytes, width: width, height: height, editedRegions: [localUV]) else {
+        guard let erasedPage = makeErasedPage(page, bytes: remainingBytes, width: width, height: height, editedRegions: [localUV]) else {
             return nil
         }
         return (cutoutPage, erasedPage)
@@ -332,7 +449,8 @@ nonisolated enum PDFImporter {
             cleanupProfile: page.isCutout ? nil : page.cleanupProfile,
             erasedPolygons: page.isCutout ? [] : page.erasedPolygons,
             erasedCutouts: page.isCutout ? [] : page.erasedCutouts,
-            erasedInkRegions: page.isCutout ? [] : page.erasedInkRegions + editedRegions
+            erasedInkRegions: page.isCutout ? [] : page.erasedInkRegions + editedRegions,
+            sourceUVRect: page.isCutout ? nil : page.sourceUVRect
         )
         storeDecodedBitmap(storage: erasedPage.storage, bytes: remainingBytes, width: remainingWidth, height: remainingHeight)
         return erasedPage
@@ -524,7 +642,8 @@ nonisolated enum PDFImporter {
         width: Int,
         height: Int,
         seeds: [Int],
-        minimumCoverageDivisor: Int? = nil
+        minimumCoverageDivisor: Int? = nil,
+        captureCutout: Bool = false
     ) -> ExtractedInk? {
         guard !seeds.isEmpty else { return nil }
         let seedMark: UInt8 = 1
@@ -632,7 +751,7 @@ nonisolated enum PDFImporter {
         let cropWidth = maxX - minX + 1
         let cropHeight = maxY - minY + 1
         var cutout: [UInt8] = []
-        if minimumCoverageDivisor != nil {
+        if captureCutout {
             cutout = [UInt8](repeating: 0, count: cropWidth * cropHeight)
             for index in selected {
                 let x = index % width - minX

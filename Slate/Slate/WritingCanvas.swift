@@ -23,6 +23,14 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    private struct PanGestureState {
+        let initialZoom: CGFloat
+        var translation: CGPoint = .zero
+        var velocity: CGPoint = .zero
+        var lastMotion: CFTimeInterval = 0
+        var didPinch = false
+    }
+
     private enum SelectionAction {
         case lasso(startScreen: CGPoint, points: [CGPoint], maxDragDistance: CGFloat)
         case move(startWorld: CGPoint, translation: CGPoint)
@@ -71,6 +79,9 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var fitAnimation: FitAnimation?
     private var fitDisplayLink: CADisplayLink?
     private var panGesture: UIPanGestureRecognizer?
+    private var panGestureState: PanGestureState?
+    private var panMomentum: (motion: CanvasPanMomentum, startedAt: CFTimeInterval)?
+    private var panDisplayLink: CADisplayLink?
     private var pinchGesture: UIPinchGestureRecognizer?
     private var pasteLongPressGesture: UILongPressGestureRecognizer?
     private var filesSwipeGesture: UISwipeGestureRecognizer?
@@ -214,6 +225,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         cachedSelectionBounds = nil
         hidePasteMenu()
         stopFitting()
+        stopPanMomentum(commit: false)
         cancelEdit()
         selectedIDs.formIntersection(Set(session.strokes.map(\.id)))
         selectedPageIDs.formIntersection(Set(session.pdfPages.map(\.id)))
@@ -251,6 +263,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         super.didMoveToWindow()
         if window == nil {
             stopFitting()
+            stopPanMomentum()
             cancelShapeHold()
         }
     }
@@ -387,6 +400,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        stopPanMomentum()
         hidePasteMenu()
         let liveFingers = activeFingerCount(event: event, adding: touches)
         if let active = activeTouch, active.phase == .ended || active.phase == .cancelled {
@@ -536,25 +550,71 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func panCanvas(_ gesture: UIPanGestureRecognizer) {
-        let movement = gesture.translation(in: self)
-        gesture.setTranslation(.zero, in: self)
+        let translation = gesture.translation(in: self)
+        let velocity = gesture.velocity(in: self)
+
         switch gesture.state {
         case .began, .changed:
             guard !isHoldingSelection, activeTouch?.type != .pencil, gesture.numberOfTouches == 2 else { return }
             hidePasteMenu()
             stopFitting()
+            stopPanMomentum()
             cancelEdit()
-            camera.x -= movement.x / zoom
-            camera.y -= movement.y / zoom
-            session.updateViewport(CanvasViewport(origin: camera, zoom: zoom))
-            updateSelectionMenu()
-            setCanvasNeedsDisplay()
-            invalidateOverlayIfActive()
-        case .ended, .cancelled:
+            var state = panGestureState ?? PanGestureState(initialZoom: zoom)
+            let movement = CGPoint(x: translation.x - state.translation.x, y: translation.y - state.translation.y)
+            state.translation = translation
+            state.velocity = velocity
+            state.lastMotion = CACurrentMediaTime()
+            panGestureState = state
+            applyViewport(CanvasViewport(
+                origin: CGPoint(x: camera.x - movement.x / zoom, y: camera.y - movement.y / zoom),
+                zoom: zoom
+            ))
+        case .ended:
+            let state = panGestureState
+            panGestureState = nil
+            if let state, !state.didPinch, CACurrentMediaTime() - state.lastMotion <= 0.10 {
+                // UIKit can zero the velocity after one of the two fingers lifts.
+                let releaseVelocity = velocity == .zero ? state.velocity : velocity
+                if startPanMomentum(screenVelocity: releaseVelocity) { return }
+            }
+            session.commitViewport()
+        case .cancelled, .failed:
+            panGestureState = nil
             session.commitViewport()
         default:
             break
         }
+    }
+
+    private func startPanMomentum(screenVelocity: CGPoint) -> Bool {
+        guard window != nil, let motion = CanvasPanMomentum(
+            origin: camera, screenVelocity: screenVelocity, zoom: zoom,
+            decelerationRate: Double(UIScrollView.DecelerationRate.normal.rawValue)
+        ) else { return false }
+
+        panMomentum = (motion, CACurrentMediaTime())
+        let link = CADisplayLink(target: self, selector: #selector(updatePanMomentum(_:)))
+        panDisplayLink = link
+        link.add(to: .main, forMode: .common)
+        return true
+    }
+
+    @objc private func updatePanMomentum(_ link: CADisplayLink) {
+        guard let panMomentum else { return }
+        let elapsed = link.targetTimestamp - panMomentum.startedAt
+        applyViewport(CanvasViewport(origin: panMomentum.motion.origin(after: elapsed), zoom: zoom))
+        if elapsed >= panMomentum.motion.duration {
+            stopPanMomentum()
+        }
+    }
+
+    private func stopPanMomentum(commit: Bool = true) {
+        guard panMomentum != nil else { return }
+        panDisplayLink?.invalidate()
+        panDisplayLink = nil
+        panMomentum = nil
+        if commit { session.commitViewport() }
     }
 
     @objc private func pinchCanvas(_ gesture: UIPinchGestureRecognizer) {
@@ -566,8 +626,12 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             let lowerBound = min(Self.minZoom, zoom)
             let newZoom = min(max(zoom * scale, lowerBound), Self.maxZoom)
             guard newZoom != zoom else { return }
+            if let initialZoom = panGestureState?.initialZoom, abs(log(newZoom / initialZoom)) > 0.04 {
+                panGestureState?.didPinch = true
+            }
             hidePasteMenu()
             stopFitting()
+            stopPanMomentum()
             cancelEdit()
             let focus = gesture.location(in: self)
             let worldFocus = worldPoint(at: focus)
@@ -674,6 +738,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private func animateViewport(to destination: CanvasViewport, anchor: CGPoint) {
         cancelEdit()
         stopFitting()
+        stopPanMomentum()
         guard camera != destination.origin || zoom != destination.zoom else { return }
         if UIAccessibility.isReduceMotionEnabled || window == nil {
             applyViewport(destination)
@@ -738,7 +803,9 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         cancelShapeHold()
         activeTouch = touch
         let point = worldPoint(for: touch)
-        if touch.type == .direct {
+        let pointerSelects = touch.type == .indirectPointer && tool != .eraser
+            && (object(at: point) != nil || baseSelectionWorldBounds()?.contains(point) == true)
+        if touch.type == .direct || pointerSelects {
             beginSelection(at: point, screen: touch.preciseLocation(in: self))
             if isTransformingSelection {
                 setCanvasNeedsDisplay()
@@ -966,15 +1033,14 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                         }
                     }
                 }
-            } else {
-                selectedIDs.removeAll()
-                selectedPageIDs.removeAll()
-                selectedCutouts.removeAll()
+            } else if let point = points.first {
+                selectObject(at: point)
             }
             session.commitViewport()
             updateSelectionMenu()
+            setCanvasNeedsDisplay()
             invalidateOverlayIfActive()
-        case .move(_, let translation):
+        case .move(let start, let translation):
             if hypot(translation.x * zoom, translation.y * zoom) >= 1.5 {
                 if !selectedCutouts.isEmpty {
                     let inserted = session.commitPDFCutoutsTransform(
@@ -989,6 +1055,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                     session.transform(strokeIDs: selectedIDs, pageIDs: selectedPageIDs, translation: translation)
                 }
             } else {
+                if object(at: start) != nil { selectObject(at: start) }
                 session.commitViewport()
             }
             cachedSelectionBounds = nil
@@ -1086,96 +1153,77 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             }
         }
 
-        let selectedIndices = expandTouchingStrokes(from: seedIndices, using: grid)
-        return Set(selectedIndices.map { session.strokes[$0].id })
+        return inkObjectIDs(from: seedIndices, using: grid)
     }
 
-    private func expandTouchingStrokes(from seedIndices: Set<Int>, using grid: SpatialGrid) -> Set<Int> {
-        var expanded = seedIndices
-        for idx in seedIndices {
-            let a = session.strokes[idx]
-            guard !a.isHighlighter else { continue }
-            let queryPad = a.width * 0.5 + 4
-            for candIdx in grid.strokeIndices(in: a.bounds.insetBy(dx: -queryPad, dy: -queryPad)) {
-                guard !expanded.contains(candIdx) else { continue }
-                let b = session.strokes[candIdx]
-                guard !b.isHighlighter else { continue }
-                let tol = (a.width + b.width) * 0.42
-                if a.bounds.insetBy(dx: -tol, dy: -tol).intersects(b.bounds),
-                   Self.strokesIntersect(a, b, tolerance: tol) {
-                    expanded.insert(candIdx)
+    private enum CanvasObject {
+        case stroke(Int)
+        case pdf([CanvasPDFPage])
+    }
+
+    private func object(at point: CGPoint) -> CanvasObject? {
+        let grid = ensureGrid()
+        for radius in [2 / zoom, 8 / zoom] {
+            let bounds = CGRect(origin: point, size: .zero).insetBy(dx: -radius, dy: -radius)
+            for index in grid.strokeIndices(in: bounds).reversed() {
+                if session.strokes[index].intersectsEraser(from: point, to: point, radius: radius) {
+                    return .stroke(index)
                 }
             }
         }
-        return expanded
+
+        let bounds = CGRect(origin: point, size: .zero).insetBy(dx: -1 / zoom, dy: -1 / zoom)
+        let pages = grid.pageIndices(in: bounds).reversed().compactMap { index -> CanvasPDFPage? in
+            let page = session.pdfPages[index]
+            return page.frame.contains(point) ? page : nil
+        }
+        guard !pages.isEmpty else { return nil }
+        var visiblePages = pages.filter(\.isCutout)
+        if let backing = pages.first(where: { !$0.isCutout }) {
+            visiblePages.append(backing)
+        }
+        return .pdf(visiblePages)
     }
 
-    private static func strokesIntersect(_ a: InkStroke, _ b: InkStroke, tolerance: CGFloat) -> Bool {
-        let ptsA = a.points
-        let ptsB = b.points
-        guard !ptsA.isEmpty, !ptsB.isEmpty else { return false }
-        let tolSq = tolerance * tolerance
-
-        let segACount = max(1, ptsA.count - 1)
-        let segBCount = max(1, ptsB.count - 1)
-        for i in 0..<segACount {
-            let a0 = ptsA[i]
-            let a1 = i + 1 < ptsA.count ? ptsA[i + 1] : a0
-            let aMinX = min(a0.x, a1.x) - tolerance
-            let aMaxX = max(a0.x, a1.x) + tolerance
-            let aMinY = min(a0.y, a1.y) - tolerance
-            let aMaxY = max(a0.y, a1.y) + tolerance
-            for j in 0..<segBCount {
-                let b0 = ptsB[j]
-                let b1 = j + 1 < ptsB.count ? ptsB[j + 1] : b0
-                if max(b0.x, b1.x) < aMinX || min(b0.x, b1.x) > aMaxX
-                    || max(b0.y, b1.y) < aMinY || min(b0.y, b1.y) > aMaxY {
-                    continue
+    private func selectObject(at point: CGPoint) {
+        selectedIDs.removeAll()
+        selectedPageIDs.removeAll()
+        selectedCutouts.removeAll()
+        switch object(at: point) {
+        case .stroke(let index):
+            selectedIDs = inkObjectIDs(from: [index], using: ensureGrid())
+        case .pdf(let pages):
+            for page in pages {
+                let sourcePDF = session.pdfDocuments[page.sourceDocumentID ?? page.documentID]
+                guard let hit = PDFImporter.extractTappedElement(from: page, at: point, tolerance: 6 / zoom,
+                                                                 sourcePDF: sourcePDF) else { continue }
+                if let erasedPage = hit.erasedPage {
+                    selectedCutouts = [(sourceID: page.id, erasedSource: erasedPage, cutout: hit.cutout)]
+                } else if page.isCutout {
+                    selectedPageIDs = [page.id]
                 }
-                if segmentDistanceSquared(a0, a1, b0, b1) <= tolSq {
-                    return true
-                }
+                break
             }
+        case nil:
+            break
         }
-        return false
     }
 
-    private static func segmentDistanceSquared(_ p1: CGPoint, _ q1: CGPoint, _ p2: CGPoint, _ q2: CGPoint) -> CGFloat {
-        let d1x = q1.x - p1.x, d1y = q1.y - p1.y
-        let d2x = q2.x - p2.x, d2y = q2.y - p2.y
-        let rx = p1.x - p2.x, ry = p1.y - p2.y
-        let a = d1x * d1x + d1y * d1y
-        let e = d2x * d2x + d2y * d2y
-        let f = d2x * rx + d2y * ry
-        var s: CGFloat = 0
-        var t: CGFloat = 0
-        if a <= 1e-9 && e <= 1e-9 {
-            return rx * rx + ry * ry
-        } else if a <= 1e-9 {
-            t = max(0, min(1, f / e))
-        } else {
-            let c = d1x * rx + d1y * ry
-            if e <= 1e-9 {
-                s = max(0, min(1, -c / a))
-            } else {
-                let b = d1x * d2x + d1y * d2y
-                let denom = a * e - b * b
-                if abs(denom) > 1e-9 {
-                    s = max(0, min(1, (b * f - c * e) / denom))
-                }
-                t = (b * s + f) / e
-                if t < 0 {
-                    t = 0
-                    s = max(0, min(1, -c / a))
-                } else if t > 1 {
-                    t = 1
-                    s = max(0, min(1, (b - c) / a))
-                }
+    private func inkObjectIDs(from seeds: Set<Int>, using grid: SpatialGrid) -> Set<UUID> {
+        func expand(_ seeds: Set<Int>, vertical: Bool) -> Set<Int> {
+            guard !seeds.isEmpty else { return [] }
+            func orient(_ rect: CGRect) -> CGRect {
+                vertical ? CGRect(x: rect.minY, y: rect.minX, width: rect.height, height: rect.width) : rect
             }
+            return HandwrittenWords.expand(seeds) { index in
+                let stroke = session.strokes[index]
+                guard stroke.isHandwriting, stroke.verticalWriting == vertical else { return nil }
+                return HandwrittenWords.Stroke(bounds: orient(stroke.bounds), width: stroke.width)
+            } nearby: { grid.strokeIndices(in: orient($0)) }
         }
-        let cx = rx + d1x * s - d2x * t
-        let cy = ry + d1y * s - d2y * t
-        return cx * cx + cy * cy
+        let vertical = Set(seeds.filter { session.strokes[$0].verticalWriting })
+        let members = expand(seeds.subtracting(vertical), vertical: false).union(expand(vertical, vertical: true))
+        return Set(members.map { session.strokes[$0].id })
     }
 
     private func selectedStrokes() -> [InkStroke] {
@@ -1387,42 +1435,37 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         let grid = ensureGrid()
         var hitAny = false
 
-        if eraserMode == .precision {
-            for index in grid.strokeIndices(in: sweepBounds) {
-                let stroke = session.strokes[index]
-                guard stroke.bounds.intersects(sweepBounds) else { continue }
-                let candidates = precisionFragments[stroke.id] ?? [stroke]
-                var remaining: [InkStroke] = []
-                var didCut = false
-                for candidate in candidates {
-                    if candidate.bounds.intersects(sweepBounds),
-                       let fragments = candidate.removingInk(from: start, to: end, radius: radius) {
-                        remaining.append(contentsOf: fragments)
-                        didCut = true
-                    } else {
-                        remaining.append(candidate)
-                    }
-                }
-                if didCut {
-                    erased.insert(stroke.id)
-                    precisionFragments[stroke.id] = remaining
-                    hitAny = true
-                }
-            }
-        } else {
-            var strokeSeeds = Set<Int>()
-            for index in grid.strokeIndices(in: sweepBounds) {
-                let stroke = session.strokes[index]
-                guard !erased.contains(stroke.id) else { continue }
-                if stroke.intersectsEraser(from: start, to: end, radius: radius) {
+        var strokeSeeds = Set<Int>()
+        for index in grid.strokeIndices(in: sweepBounds) {
+            let stroke = session.strokes[index]
+            if eraserMode != .precision || stroke.isHandwriting {
+                if !erased.contains(stroke.id), stroke.intersectsEraser(from: start, to: end, radius: radius) {
                     strokeSeeds.insert(index)
                 }
+                continue
             }
-            for index in expandTouchingStrokes(from: strokeSeeds, using: grid) {
-                if erased.insert(session.strokes[index].id).inserted {
-                    hitAny = true
+
+            guard stroke.bounds.intersects(sweepBounds) else { continue }
+            let candidates = precisionFragments[stroke.id] ?? [stroke]
+            var remaining: [InkStroke] = []
+            var didCut = false
+            for candidate in candidates {
+                if candidate.bounds.intersects(sweepBounds),
+                   let fragments = candidate.removingInk(from: start, to: end, radius: radius) {
+                    remaining.append(contentsOf: fragments)
+                    didCut = true
+                } else {
+                    remaining.append(candidate)
                 }
             }
+            if didCut {
+                erased.insert(stroke.id)
+                precisionFragments[stroke.id] = remaining
+                hitAny = true
+            }
+        }
+        for id in inkObjectIDs(from: strokeSeeds, using: grid) where erased.insert(id).inserted {
+            hitAny = true
         }
 
         for index in grid.pageIndices(in: sweepBounds) {

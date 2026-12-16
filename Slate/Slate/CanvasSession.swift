@@ -153,11 +153,12 @@ nonisolated struct EncodedStroke: Codable, Sendable {
     var width: CGFloat
     var highlighterColor: HighlighterColor?
     var smooth: Bool?
+    var verticalWriting: Bool?
     var highlighterEraseSweeps: [HighlighterEraseSweep]?
     var highlighterOutline: HighlighterOutline?
 
     private enum CodingKeys: String, CodingKey {
-        case points, color, width, highlighterColor, smooth, highlighterEraseSweeps, highlighterOutline
+        case points, color, width, highlighterColor, smooth, verticalWriting, highlighterEraseSweeps, highlighterOutline
     }
 
     init(
@@ -166,6 +167,7 @@ nonisolated struct EncodedStroke: Codable, Sendable {
         width: CGFloat = InkStroke.defaultWidth,
         highlighterColor: HighlighterColor? = nil,
         smooth: Bool? = nil,
+        verticalWriting: Bool? = nil,
         highlighterOutline: HighlighterOutline? = nil
     ) {
         self.points = points
@@ -173,6 +175,7 @@ nonisolated struct EncodedStroke: Codable, Sendable {
         self.width = (width.isFinite && width > 0) ? width : InkStroke.defaultWidth
         self.highlighterColor = highlighterColor
         self.smooth = smooth
+        self.verticalWriting = verticalWriting
         self.highlighterOutline = highlighterOutline
     }
 
@@ -184,6 +187,7 @@ nonisolated struct EncodedStroke: Codable, Sendable {
         width = (decodedWidth.isFinite && decodedWidth > 0) ? decodedWidth : InkStroke.defaultWidth
         highlighterColor = try container.decodeIfPresent(HighlighterColor.self, forKey: .highlighterColor)
         smooth = try container.decodeIfPresent(Bool.self, forKey: .smooth)
+        verticalWriting = try container.decodeIfPresent(Bool.self, forKey: .verticalWriting)
         highlighterEraseSweeps = try container.decodeIfPresent([HighlighterEraseSweep].self, forKey: .highlighterEraseSweeps)
         highlighterOutline = try container.decodeIfPresent(HighlighterOutline.self, forKey: .highlighterOutline)
     }
@@ -876,6 +880,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
     let width: CGFloat
     let highlighterColor: HighlighterColor?
     let smooth: Bool
+    let verticalWriting: Bool
     let path: CGPath
     let clippedHighlighterPath: CGPath?
     private let mediumPath: CGPath
@@ -887,8 +892,9 @@ nonisolated final class InkStroke: @unchecked Sendable {
     private var eraserTarget: (radius: CGFloat, path: CGPath)?
 
     var isHighlighter: Bool { highlighterColor != nil }
+    var isHandwriting: Bool { smooth && !isHighlighter }
 
-    init(draft: StrokeDraft, id: UUID = UUID(), highlighterOutline: CGPath? = nil,
+    init(draft: StrokeDraft, id: UUID = UUID(), verticalWriting: Bool = false, highlighterOutline: CGPath? = nil,
          legacyEraseSweeps: [HighlighterEraseSweep] = []) {
         self.id = id
         let pts = draft.points
@@ -897,6 +903,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
         width = draft.width
         highlighterColor = draft.highlighterColor
         smooth = draft.smooth
+        self.verticalWriting = verticalWriting
         let fullPath = draft.completedPath()
         path = fullPath
         let sweeps = draft.isHighlighter ? legacyEraseSweeps.filter(\.isValid) : []
@@ -968,6 +975,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
         width = highlighter.width
         highlighterColor = highlighter.highlighterColor
         smooth = false
+        verticalWriting = false
         path = visiblePath
         clippedHighlighterPath = visiblePath
         mediumPath = visiblePath
@@ -1106,6 +1114,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
         highlighterColor: HighlighterColor? = nil,
         smooth: Bool = true,
         id: UUID = UUID(),
+        verticalWriting: Bool = false,
         highlighterOutline: CGPath? = nil,
         legacyEraseSweeps: [HighlighterEraseSweep] = []
     ) {
@@ -1118,7 +1127,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
         } else {
             draft.applyGeometricPoints(points)
         }
-        self.init(draft: draft, id: id, highlighterOutline: highlighterOutline, legacyEraseSweeps: legacyEraseSweeps)
+        self.init(draft: draft, id: id, verticalWriting: verticalWriting, highlighterOutline: highlighterOutline, legacyEraseSweeps: legacyEraseSweeps)
     }
 
     convenience init?(encoded: EncodedStroke, translation: CGPoint = .zero) {
@@ -1134,6 +1143,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
             width: encoded.width,
             highlighterColor: encoded.highlighterColor,
             smooth: encoded.smooth ?? true,
+            verticalWriting: encoded.verticalWriting ?? false,
             highlighterOutline: translation == .zero ? outline : outline?.copy(using: &offset),
             legacyEraseSweeps: translation == .zero ? sweeps : sweeps.map {
                 HighlighterEraseSweep(start: translated($0.start), end: translated($0.end), radius: $0.radius)
@@ -1145,6 +1155,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
         EncodedStroke(
             points: points, color: color, width: width, highlighterColor: highlighterColor,
             smooth: smooth ? nil : false,
+            verticalWriting: verticalWriting ? true : nil,
             highlighterOutline: clippedHighlighterPath.map { HighlighterOutline(path: $0) }
         )
     }
@@ -1170,6 +1181,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
             highlighterColor: highlighterColor,
             smooth: smooth,
             id: newID ?? id,
+            verticalWriting: verticalWriting,
             highlighterOutline: clippedHighlighterPath?.copy(using: &outlineTransform)
         ) ?? self
     }
@@ -1199,13 +1211,14 @@ nonisolated final class InkStroke: @unchecked Sendable {
             highlighterColor: highlighterColor,
             smooth: smooth,
             id: id,
+            verticalWriting: isHandwriting && (normalized.isMultiple(of: 2) ? verticalWriting : !verticalWriting),
             highlighterOutline: clippedHighlighterPath?.copy(using: &outlineTransform)
         ) ?? self
     }
 
     func recolored(_ newColor: InkColor) -> InkStroke {
         guard !isHighlighter, newColor != color else { return self }
-        return InkStroke(points: points, color: newColor, width: width, highlighterColor: nil, smooth: smooth, id: id) ?? self
+        return InkStroke(points: points, color: newColor, width: width, highlighterColor: nil, smooth: smooth, id: id, verticalWriting: verticalWriting) ?? self
     }
 
     func removingInk(from start: CGPoint, to end: CGPoint, radius: CGFloat) -> [InkStroke]? {
