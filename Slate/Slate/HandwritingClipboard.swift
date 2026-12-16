@@ -50,13 +50,15 @@ final class HandwritingClipboard {
         return true
     }
 
-    func pasteContent(centeredAt targetCenter: CGPoint) -> (strokes: [InkStroke], pages: [CanvasPDFPage], pdfDocuments: [UUID: Data]) {
+    func pasteContent(centeredAt targetCenter: CGPoint, workbookPart: Int? = nil) -> (strokes: [InkStroke], pages: [CanvasPDFPage], pdfDocuments: [UUID: Data]) {
         guard let copiedContent else { return ([], [], [:]) }
         let offset = CGPoint(x: targetCenter.x - copiedContent.center.x, y: targetCenter.y - copiedContent.center.y)
         let strokes = copiedContent.strokes.compactMap {
-            InkStroke(encoded: $0, translation: offset)
+            InkStroke(encoded: $0, translation: offset)?.assigningWorkbookPart(workbookPart)
         }
-        let pages = Self.clonePages(copiedContent.pages, offset: offset)
+        let pages = Self.clonePages(copiedContent.pages, offset: offset).map {
+            $0.assigningWorkbookPart(workbookPart)
+        }
         return (strokes, pages, copiedContent.pdfDocuments)
     }
 
@@ -104,7 +106,7 @@ final class HandwritingClipboard {
             context.translateBy(x: -padded.minX, y: -padded.minY)
             context.interpolationQuality = .high
 
-            for page in pages where !page.isCutout {
+            for page in pages where !page.rendersAsInkOnly {
                 context.setFillColor(background)
                 context.fill(page.frame)
                 drawPDFInk(page, in: context, dark: dark)
@@ -112,7 +114,7 @@ final class HandwritingClipboard {
                 context.setLineWidth(0.75)
                 context.stroke(page.frame.insetBy(dx: 0.375, dy: 0.375))
             }
-            for page in pages where page.isCutout {
+            for page in pages where page.rendersAsInkOnly {
                 drawPDFInk(page, in: context, dark: dark)
             }
 

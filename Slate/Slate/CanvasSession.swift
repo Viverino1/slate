@@ -157,9 +157,10 @@ nonisolated struct EncodedStroke: Codable, Sendable {
     var verticalWriting: Bool?
     var highlighterEraseSweeps: [HighlighterEraseSweep]?
     var highlighterOutline: HighlighterOutline?
+    var workbookPart: Int?
 
     private enum CodingKeys: String, CodingKey {
-        case points, color, width, highlighterColor, smooth, verticalWriting, highlighterEraseSweeps, highlighterOutline
+        case points, color, width, highlighterColor, smooth, verticalWriting, highlighterEraseSweeps, highlighterOutline, workbookPart
     }
 
     init(
@@ -169,7 +170,8 @@ nonisolated struct EncodedStroke: Codable, Sendable {
         highlighterColor: HighlighterColor? = nil,
         smooth: Bool? = nil,
         verticalWriting: Bool? = nil,
-        highlighterOutline: HighlighterOutline? = nil
+        highlighterOutline: HighlighterOutline? = nil,
+        workbookPart: Int? = nil
     ) {
         self.points = points
         self.color = color
@@ -178,6 +180,7 @@ nonisolated struct EncodedStroke: Codable, Sendable {
         self.smooth = smooth
         self.verticalWriting = verticalWriting
         self.highlighterOutline = highlighterOutline
+        self.workbookPart = workbookPart
     }
 
     init(from decoder: Decoder) throws {
@@ -191,6 +194,7 @@ nonisolated struct EncodedStroke: Codable, Sendable {
         verticalWriting = try container.decodeIfPresent(Bool.self, forKey: .verticalWriting)
         highlighterEraseSweeps = try container.decodeIfPresent([HighlighterEraseSweep].self, forKey: .highlighterEraseSweeps)
         highlighterOutline = try container.decodeIfPresent(HighlighterOutline.self, forKey: .highlighterOutline)
+        workbookPart = try container.decodeIfPresent(Int.self, forKey: .workbookPart)
     }
 }
 
@@ -220,6 +224,7 @@ nonisolated struct EncodedPDFPage: Codable, Sendable {
     var erasedInkRegions: [CGRect]?
     var sourceUVRect: CGRect?
     var originalColor: Bool? = nil
+    var workbookPart: Int? = nil
 }
 
 nonisolated struct DrawingSnapshot: Codable, Sendable {
@@ -886,6 +891,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
     let highlighterColor: HighlighterColor?
     let smooth: Bool
     let verticalWriting: Bool
+    let workbookPart: Int?
     let path: CGPath
     let clippedHighlighterPath: CGPath?
     private let mediumPath: CGPath
@@ -900,8 +906,9 @@ nonisolated final class InkStroke: @unchecked Sendable {
     var isHandwriting: Bool { smooth && !isHighlighter }
 
     init(draft: StrokeDraft, id: UUID = UUID(), verticalWriting: Bool = false, highlighterOutline: CGPath? = nil,
-         legacyEraseSweeps: [HighlighterEraseSweep] = []) {
+         legacyEraseSweeps: [HighlighterEraseSweep] = [], workbookPart: Int? = nil) {
         self.id = id
+        self.workbookPart = workbookPart
         let pts = draft.points
         points = pts
         color = draft.color
@@ -974,6 +981,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
 
     private init(highlighter: InkStroke, visiblePath: CGPath, id: UUID) {
         self.id = id
+        self.workbookPart = highlighter.workbookPart
         let inkBounds = visiblePath.boundingBoxOfPath
         points = [CGPoint(x: inkBounds.midX, y: inkBounds.midY)]
         color = highlighter.color
@@ -1121,7 +1129,8 @@ nonisolated final class InkStroke: @unchecked Sendable {
         id: UUID = UUID(),
         verticalWriting: Bool = false,
         highlighterOutline: CGPath? = nil,
-        legacyEraseSweeps: [HighlighterEraseSweep] = []
+        legacyEraseSweeps: [HighlighterEraseSweep] = [],
+        workbookPart: Int? = nil
     ) {
         guard let first = points.first else { return nil }
         let draft = StrokeDraft(at: first, color: color, width: width, highlighterColor: highlighterColor)
@@ -1132,7 +1141,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
         } else {
             draft.applyGeometricPoints(points)
         }
-        self.init(draft: draft, id: id, verticalWriting: verticalWriting, highlighterOutline: highlighterOutline, legacyEraseSweeps: legacyEraseSweeps)
+        self.init(draft: draft, id: id, verticalWriting: verticalWriting, highlighterOutline: highlighterOutline, legacyEraseSweeps: legacyEraseSweeps, workbookPart: workbookPart)
     }
 
     convenience init?(encoded: EncodedStroke, translation: CGPoint = .zero) {
@@ -1152,7 +1161,8 @@ nonisolated final class InkStroke: @unchecked Sendable {
             highlighterOutline: translation == .zero ? outline : outline?.copy(using: &offset),
             legacyEraseSweeps: translation == .zero ? sweeps : sweeps.map {
                 HighlighterEraseSweep(start: translated($0.start), end: translated($0.end), radius: $0.radius)
-            }
+            },
+            workbookPart: encoded.workbookPart
         )
     }
 
@@ -1161,7 +1171,8 @@ nonisolated final class InkStroke: @unchecked Sendable {
             points: points, color: color, width: width, highlighterColor: highlighterColor,
             smooth: smooth ? nil : false,
             verticalWriting: verticalWriting ? true : nil,
-            highlighterOutline: clippedHighlighterPath.map { HighlighterOutline(path: $0) }
+            highlighterOutline: clippedHighlighterPath.map { HighlighterOutline(path: $0) },
+            workbookPart: workbookPart
         )
     }
 
@@ -1187,7 +1198,8 @@ nonisolated final class InkStroke: @unchecked Sendable {
             smooth: smooth,
             id: newID ?? id,
             verticalWriting: verticalWriting,
-            highlighterOutline: clippedHighlighterPath?.copy(using: &outlineTransform)
+            highlighterOutline: clippedHighlighterPath?.copy(using: &outlineTransform),
+            workbookPart: workbookPart
         ) ?? self
     }
 
@@ -1217,13 +1229,19 @@ nonisolated final class InkStroke: @unchecked Sendable {
             smooth: smooth,
             id: id,
             verticalWriting: isHandwriting && (normalized.isMultiple(of: 2) ? verticalWriting : !verticalWriting),
-            highlighterOutline: clippedHighlighterPath?.copy(using: &outlineTransform)
+            highlighterOutline: clippedHighlighterPath?.copy(using: &outlineTransform),
+            workbookPart: workbookPart
         ) ?? self
     }
 
     func recolored(_ newColor: InkColor) -> InkStroke {
         guard !isHighlighter, newColor != color else { return self }
-        return InkStroke(points: points, color: newColor, width: width, highlighterColor: nil, smooth: smooth, id: id, verticalWriting: verticalWriting) ?? self
+        return InkStroke(points: points, color: newColor, width: width, highlighterColor: nil, smooth: smooth, id: id, verticalWriting: verticalWriting, workbookPart: workbookPart) ?? self
+    }
+
+    func assigningWorkbookPart(_ part: Int?) -> InkStroke {
+        guard workbookPart != part else { return self }
+        return InkStroke(points: points, color: color, width: width, highlighterColor: highlighterColor, smooth: smooth, id: id, verticalWriting: verticalWriting, highlighterOutline: clippedHighlighterPath, legacyEraseSweeps: [], workbookPart: part) ?? self
     }
 
     func removingInk(from start: CGPoint, to end: CGPoint, radius: CGFloat) -> [InkStroke]? {
@@ -1267,7 +1285,7 @@ nonisolated final class InkStroke: @unchecked Sendable {
         guard didCut else { return nil }
         if current.count > 1 { retained.append(current) }
         return retained.compactMap {
-            InkStroke(points: $0, color: color, width: width, highlighterColor: highlighterColor, smooth: false)
+            InkStroke(points: $0, color: color, width: width, highlighterColor: highlighterColor, smooth: false, workbookPart: workbookPart)
         }
     }
 
@@ -1433,9 +1451,11 @@ final class CanvasPDFPage: Identifiable {
     let erasedCutouts: [PDFErasedCutout]
     let erasedInkRegions: [CGRect]
     let sourceUVRect: CGRect?
+    let workbookPart: Int?
 
     var pngData: Data { storage.pngData }
     var originalColor: Bool { storage.originalColor }
+    var rendersAsInkOnly: Bool { isCutout || workbookPart != nil }
     var colorImage: CGImage? { originalColor ? CGImageSourceCreateWithData(pngData as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) } : nil }
     var inkMask: CGImage? { storage.mask }
 
@@ -1454,7 +1474,8 @@ final class CanvasPDFPage: Identifiable {
         erasedPolygons: [[CGPoint]] = [],
         erasedCutouts: [PDFErasedCutout] = [],
         erasedInkRegions: [CGRect] = [],
-        sourceUVRect: CGRect? = nil
+        sourceUVRect: CGRect? = nil,
+        workbookPart: Int? = nil
     ) {
         self.id = id
         self.documentID = documentID
@@ -1470,6 +1491,7 @@ final class CanvasPDFPage: Identifiable {
         self.erasedCutouts = erasedCutouts
         self.erasedInkRegions = erasedInkRegions
         self.sourceUVRect = sourceUVRect
+        self.workbookPart = workbookPart
     }
 
     init(
@@ -1486,7 +1508,8 @@ final class CanvasPDFPage: Identifiable {
         erasedPolygons: [[CGPoint]] = [],
         erasedCutouts: [PDFErasedCutout] = [],
         erasedInkRegions: [CGRect] = [],
-        sourceUVRect: CGRect? = nil
+        sourceUVRect: CGRect? = nil,
+        workbookPart: Int? = nil
     ) {
         self.id = id
         self.documentID = documentID
@@ -1497,6 +1520,7 @@ final class CanvasPDFPage: Identifiable {
         self.storage = storage
         self.sourceDocumentID = sourceDocumentID
         self.sourcePageIndex = sourcePageIndex
+        self.workbookPart = workbookPart
         self.cleanupProfile = cleanupProfile
         self.erasedPolygons = erasedPolygons
         self.erasedCutouts = erasedCutouts
@@ -1519,7 +1543,29 @@ final class CanvasPDFPage: Identifiable {
             erasedPolygons: erasedPolygons,
             erasedCutouts: erasedCutouts,
             erasedInkRegions: erasedInkRegions,
-            sourceUVRect: sourceUVRect
+            sourceUVRect: sourceUVRect,
+            workbookPart: workbookPart
+        )
+    }
+
+    func assigningWorkbookPart(_ part: Int?) -> CanvasPDFPage {
+        guard workbookPart != part else { return self }
+        return CanvasPDFPage(
+            id: id,
+            documentID: documentID,
+            frame: frame,
+            rotation: rotation,
+            isCutout: isCutout,
+            color: color,
+            storage: storage,
+            sourceDocumentID: sourceDocumentID,
+            sourcePageIndex: sourcePageIndex,
+            cleanupProfile: cleanupProfile,
+            erasedPolygons: erasedPolygons,
+            erasedCutouts: erasedCutouts,
+            erasedInkRegions: erasedInkRegions,
+            sourceUVRect: sourceUVRect,
+            workbookPart: part
         )
     }
 
@@ -1571,7 +1617,8 @@ final class CanvasPDFPage: Identifiable {
             erasedPolygons: erasedPolygons,
             erasedCutouts: erasedCutouts,
             erasedInkRegions: erasedInkRegions,
-            sourceUVRect: sourceUVRect
+            sourceUVRect: sourceUVRect,
+            workbookPart: workbookPart
         )
     }
 }
@@ -1634,6 +1681,8 @@ final class CanvasSession {
     @ObservationIgnored var viewport: CanvasViewport
     @ObservationIgnored private var committedViewport: CanvasViewport
     @ObservationIgnored var didEdit: (() -> Void)?
+    @ObservationIgnored var activeWorkbookPart: Int?
+    @ObservationIgnored var activeWorkbookHeaderBottomY: CGFloat?
 
     init(snapshot: DrawingSnapshot = DrawingSnapshot()) {
         viewport = snapshot.viewport
@@ -1661,7 +1710,8 @@ final class CanvasSession {
                 erasedPolygons: $0.erasedPolygons ?? [],
                 erasedCutouts: $0.erasedCutouts ?? [],
                 erasedInkRegions: $0.erasedInkRegions ?? [],
-                sourceUVRect: $0.sourceUVRect
+                sourceUVRect: $0.sourceUVRect,
+                workbookPart: $0.workbookPart
             )
         }
     }
@@ -1701,7 +1751,8 @@ final class CanvasSession {
                     erasedCutouts: $0.erasedCutouts.isEmpty ? nil : $0.erasedCutouts,
                     erasedInkRegions: $0.erasedInkRegions.isEmpty ? nil : $0.erasedInkRegions,
                     sourceUVRect: $0.sourceUVRect,
-                    originalColor: $0.originalColor ? true : nil
+                    originalColor: $0.originalColor ? true : nil,
+                    workbookPart: $0.workbookPart
                 )
             },
             pdfDocuments: encodedDocs,
@@ -1709,11 +1760,38 @@ final class CanvasSession {
         )
     }
 
+    func isStrokeVisible(_ stroke: InkStroke) -> Bool {
+        guard let part = stroke.workbookPart, part >= 0 else { return true }
+        guard let active = activeWorkbookPart else { return true }
+        return part == active
+    }
+
+    func isPageVisible(_ page: CanvasPDFPage) -> Bool {
+        guard let part = page.workbookPart, part >= 0 else { return true }
+        guard let active = activeWorkbookPart else { return true }
+        return part == active
+    }
+
+    func workbookPart(forContentAtY y: CGFloat) -> Int? {
+        guard let active = activeWorkbookPart else { return nil }
+        if let headerBottomY = activeWorkbookHeaderBottomY, y < headerBottomY { return nil }
+        return active
+    }
+
+    func setWorkbookContext(part: Int?, headerBottomY: CGFloat?) {
+        let partChanged = activeWorkbookPart != part
+        activeWorkbookPart = part
+        activeWorkbookHeaderBottomY = headerBottomY
+        if partChanged {
+            recordChange(dirtyRect: nil)
+        }
+    }
+
     var inkBounds: CGRect {
         if let cachedInkBounds {
             return cachedInkBounds
         }
-        let result = strokes.reduce(CGRect.null) { $0.union($1.bounds) }
+        let result = strokes.filter(isStrokeVisible).reduce(CGRect.null) { $0.union($1.bounds) }
         cachedInkBounds = result
         return result
     }
@@ -1722,7 +1800,7 @@ final class CanvasSession {
         if let cachedContentBounds {
             return cachedContentBounds
         }
-        let result = pdfPages.reduce(inkBounds) { $0.union($1.frame) }
+        let result = pdfPages.filter(isPageVisible).reduce(inkBounds) { $0.union($1.frame) }
         cachedContentBounds = result
         return result
     }
@@ -1825,6 +1903,22 @@ final class CanvasSession {
                     cleanupProfile: page.cleanupProfile
                 )
             )
+            for object in page.colorObjects {
+                placed.append(
+                    CanvasPDFPage(
+                        documentID: documentID,
+                        frame: CGRect(
+                            x: frame.minX + object.frame.minX,
+                            y: frame.minY + object.frame.minY,
+                            width: object.frame.width,
+                            height: object.frame.height
+                        ),
+                        isCutout: true,
+                        pngData: object.pngData,
+                        originalColor: true
+                    )
+                )
+            }
             cursorY = frame.maxY + pageGap
         }
         apply(.insert(strokes: [], pages: placed))
@@ -1961,13 +2055,6 @@ final class CanvasSession {
 
     func draw(_ stroke: InkStroke) {
         apply(.insert(strokes: [stroke], pages: []))
-    }
-
-    func installWorkbookObjects(_ pages: [CanvasPDFPage]) {
-        guard !pages.isEmpty else { return }
-        pdfPages.append(contentsOf: pages)
-        recordChange(dirtyRect: nil)
-        didEdit?()
     }
 
     func insert(strokes newStrokes: [InkStroke] = [], pages newPages: [CanvasPDFPage] = [], pdfDocuments extraDocs: [UUID: Data] = [:]) {

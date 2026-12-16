@@ -62,8 +62,7 @@ struct ContentView: View {
             setSystemBarVisible: setSystemBarVisible,
             reference: surface,
             menuModel: menuModel,
-            allowsWorkbookActions: workbook != nil,
-            workbookFocusY: workbook?.focusY
+            workbookFocus: workbook?.focus
         )
         .clipShape(canvasEdge)
         .ignoresSafeArea(.container, edges: canvasSafeAreaEdges)
@@ -89,7 +88,7 @@ struct ContentView: View {
             setSystemBarVisible(!showsSystemBar)
         }
         .overlay {
-            CanvasOverlaysView(menuModel: menuModel, reference: surface, workbook: workbook)
+            CanvasOverlaysView(menuModel: menuModel, reference: surface)
                 .ignoresSafeArea(.container, edges: canvasSafeAreaEdges)
         }
         .overlay {
@@ -101,7 +100,8 @@ struct ContentView: View {
                 highlighterWidth: cgFloatBinding($highlighterWidth, fallback: InkStroke.defaultHighlighterWidth),
                 eraserMode: $eraserMode,
                 showsSizeOptions: showsSizeOptions,
-                session: session
+                session: session,
+                workbook: workbook
             ) { viewport in
                 surface.fitViewport = viewport
                 surface.canvas?.fitViewport = viewport
@@ -204,7 +204,6 @@ struct ContentView: View {
 private struct CanvasOverlaysView: View {
     let menuModel: CanvasMenuModel
     let reference: CanvasReference
-    let workbook: WorkbookSession?
 
     var body: some View {
         GeometryReader { geometry in
@@ -215,38 +214,19 @@ private struct CanvasOverlaysView: View {
                 anchorRect: menuModel.selectionBox,
                 originPoint: nil,
                 preferAbove: false,
-                initialSize: CGSize(width: menuModel.hasRecolorableSelection ? 206 : 94, height: 46),
+                initialSize: CGSize(width: menuModel.hasRecolorableSelection ? 244 : 132, height: 46),
                 container: bounds,
                 safeArea: safe
             ) {
                 LassoSelectionMenu(
                     selectedColor: menuModel.selectionColor,
                     showColorOptions: menuModel.hasRecolorableSelection,
+                    canPaste: menuModel.canPaste,
                     onSelectColor: { reference.canvas?.recolorSelection($0) },
                     onCopy: { reference.canvas?.copySelection() },
+                    onPaste: { reference.canvas?.pasteAtViewportCenter() },
                     onDelete: { reference.canvas?.deleteSelection() }
                 )
-            }
-
-            FloatingAnchoredMenu(
-                anchorRect: menuModel.pastePoint.map { CGRect(x: $0.x - 1, y: $0.y - 12, width: 2, height: 24) },
-                originPoint: menuModel.pastePoint,
-                preferAbove: true,
-                initialSize: CGSize(width: workbook == nil ? 52 : 88, height: 44),
-                container: bounds,
-                safeArea: safe
-            ) {
-                if let workbook {
-                    WorkbookActionsMenu(
-                        onPaste: { reference.canvas?.pasteSelection() },
-                        onSolution: { menuModel.pastePoint = nil; workbook.viewSolution() }
-                    )
-                } else {
-                    LongPressMenu(
-                        canPaste: HandwritingClipboard.shared.hasInk,
-                        onPaste: { reference.canvas?.pasteSelection() }
-                    )
-                }
             }
         }
     }
@@ -350,8 +330,7 @@ private struct WritingSurface: UIViewRepresentable {
     let setSystemBarVisible: (Bool) -> Void
     let reference: CanvasReference
     let menuModel: CanvasMenuModel
-    let allowsWorkbookActions: Bool
-    let workbookFocusY: CGFloat?
+    let workbookFocus: WorkbookFocus?
 
     func makeUIView(context: Context) -> WritingCanvas {
         let canvas = WritingCanvas(session: session)
@@ -364,13 +343,13 @@ private struct WritingSurface: UIViewRepresentable {
         canvas.onSetSystemBarVisible = setSystemBarVisible
         canvas.fitViewport = reference.fitViewport
         canvas.menuModel = menuModel
-        canvas.allowsWorkbookActions = allowsWorkbookActions
-        canvas.setWorkbookFocus(workbookFocusY)
+        canvas.setWorkbookFocus(workbookFocus)
         reference.canvas = canvas
         return canvas
     }
 
     func updateUIView(_ view: WritingCanvas, context: Context) {
+        view.setSession(session)
         view.tool = tool
         view.eraserMode = eraserMode
         view.inkColor = inkColor
@@ -380,8 +359,7 @@ private struct WritingSurface: UIViewRepresentable {
         view.onSetSystemBarVisible = setSystemBarVisible
         view.fitViewport = reference.fitViewport
         view.menuModel = menuModel
-        view.allowsWorkbookActions = allowsWorkbookActions
-        view.setWorkbookFocus(workbookFocusY)
+        view.setWorkbookFocus(workbookFocus)
         view.refreshDrawing(revision: revision)
     }
 }

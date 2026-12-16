@@ -17,7 +17,8 @@ nonisolated final class SpatialGrid: @unchecked Sendable {
     private let strokeCount: Int
     private let pageCount: Int
 
-    init(strokes: [InkStroke], pages: [CanvasPDFPage]) {
+    init(strokes: [InkStroke], pages: [CanvasPDFPage],
+         hiddenStrokeIDs: Set<UUID> = [], hiddenPageIDs: Set<UUID> = []) {
         strokeCount = strokes.count
         pageCount = pages.count
 
@@ -25,7 +26,7 @@ nonisolated final class SpatialGrid: @unchecked Sendable {
         var sGlobal: [Int] = []
         sCells.reserveCapacity(max(8, strokes.count / 6))
 
-        for (index, stroke) in strokes.enumerated() {
+        for (index, stroke) in strokes.enumerated() where !hiddenStrokeIDs.contains(stroke.id) {
             let bounds = stroke.bounds
             let minX = Int(floor(bounds.minX / Self.cellSize))
             let maxX = Int(floor(bounds.maxX / Self.cellSize))
@@ -47,7 +48,7 @@ nonisolated final class SpatialGrid: @unchecked Sendable {
         var pGlobal: [Int] = []
         pCells.reserveCapacity(pages.count * 4)
 
-        for (index, page) in pages.enumerated() {
+        for (index, page) in pages.enumerated() where !hiddenPageIDs.contains(page.id) {
             let frame = page.frame
             let minX = Int(floor(frame.minX / Self.cellSize))
             let maxX = Int(floor(frame.maxX / Self.cellSize))

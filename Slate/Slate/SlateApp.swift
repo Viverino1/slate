@@ -13,7 +13,6 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
         guard builder.system == .main else { return }
         builder.remove(menu: .format)
 
-        let newFileCommand = UIKeyCommand(title: "New File…", action: #selector(newFile(_:)), input: "n", modifierFlags: .command)
         let saveCommand = UIKeyCommand(
             title: "Save",
             image: UIImage(systemName: "square.and.arrow.down"),
@@ -28,25 +27,48 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
             input: "o",
             modifierFlags: .command
         )
-        let newWorkbook = UICommand(title: "New Workbook…", image: UIImage(systemName: "book.closed"), action: #selector(newWorkbook(_:)))
+        let newNoteCommand = UIKeyCommand(
+            title: "Note",
+            image: UIImage(systemName: "doc"),
+            action: #selector(newNote(_:)),
+            input: "n",
+            modifierFlags: .command
+        )
+        let newWorkbookCommand = UIKeyCommand(
+            title: "Workbook",
+            image: UIImage(systemName: "book.closed"),
+            action: #selector(newWorkbook(_:)),
+            input: "n",
+            modifierFlags: [.command, .shift]
+        )
+        let newMenu = UIMenu(
+            title: "New",
+            image: UIImage(systemName: "plus"),
+            children: [newNoteCommand, newWorkbookCommand]
+        )
         let importPDFCommand = UICommand(
             title: "Import",
             image: UIImage(systemName: "doc.badge.plus"),
             action: #selector(importPDF(_:))
         )
-        if let fileMenu = builder.menu(for: .file) {
-            var addedCommands: [UIMenuElement] = []
-            for command in [newFileCommand, openFilesCommand, saveCommand] {
-                if let existing = shortcut(matching: command, in: fileMenu), let action = existing.action {
-                    builder.replace(command: action, propertyList: existing.propertyList, with: [command])
-                } else {
-                    addedCommands.append(command)
+        let recentItems = SlateBrowser.recentNoteItems()
+        let recentChildren: [UIMenuElement] = recentItems.isEmpty
+            ? [UIAction(title: "No Recent Notes", attributes: .disabled) { _ in }]
+            : recentItems.map { item in
+                UIAction(title: item.title, image: UIImage(systemName: "doc.text")) { [weak self] _ in
+                    self?.activeBrowser?.openNote(at: item.url)
                 }
             }
-            addedCommands += [newWorkbook, importPDFCommand]
-            builder.replaceChildren(ofMenu: .file) { $0 + addedCommands }
+        let recentMenu = UIMenu(
+            title: "Recent",
+            image: UIImage(systemName: "clock.arrow.circlepath"),
+            children: recentChildren
+        )
+        let fileCommands: [UIMenuElement] = [recentMenu, openFilesCommand, newMenu, importPDFCommand, saveCommand]
+        if builder.menu(for: .file) != nil {
+            builder.replaceChildren(ofMenu: .file) { _ in fileCommands }
         } else {
-            let fileMenu = UIMenu(title: "File", identifier: .file, children: [newFileCommand, newWorkbook, openFilesCommand, saveCommand, importPDFCommand])
+            let fileMenu = UIMenu(title: "File", identifier: .file, children: fileCommands)
             if builder.menu(for: .edit) != nil {
                 builder.insertSibling(fileMenu, beforeMenu: .edit)
             } else {
@@ -100,6 +122,7 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
         let undo = UIKeyCommand(title: "Undo", action: #selector(undoCanvasEdit(_:)), input: "z", modifierFlags: .command)
         let redo = UIKeyCommand(title: "Redo", action: #selector(redoCanvasEdit(_:)), input: "z", modifierFlags: [.command, .shift])
         let undoRedo = UIMenu(title: "", options: .displayInline, children: [undo, redo])
+        let duplicate = UICommand(title: "Duplicate", image: UIImage(systemName: "plus.square.on.square"), action: #selector(duplicateCanvasSelection(_:)))
         let rotate = UICommand(title: "Rotate Clockwise", image: UIImage(systemName: "rotate.right"), action: #selector(rotateSelection(_:)))
         let existingMenu = builder.menu(for: .edit)
         let removedMenus: Set<UIMenu.Identifier> = [.undoRedo, .find, .findPanel, .autoFill]
@@ -117,7 +140,7 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
         children += (existingMenu?.children ?? []).compactMap {
             filteredMenuElement($0, removing: removedMenus, selectors: removedSelectors)
         }
-        children.append(UIMenu(title: "", options: .displayInline, children: [rotate]))
+        children.append(UIMenu(title: "", options: .displayInline, children: [duplicate, rotate]))
         // Keep the native menu without the system Edit identifier that can supply extra text commands.
         let edit = UIMenu(title: existingMenu?.title ?? "Edit", identifier: Self.canvasEditMenuID, children: children)
         if existingMenu == nil {
@@ -139,19 +162,6 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
         guard !identifiers.contains(menu.identifier) else { return nil }
         let children = menu.children.compactMap { filteredMenuElement($0, removing: identifiers, selectors: selectors) }
         return children.isEmpty ? nil : menu.replacingChildren(children)
-    }
-
-    private func shortcut(matching command: UIKeyCommand, in menu: UIMenu) -> UIKeyCommand? {
-        for child in menu.children {
-            if let shortcut = child as? UIKeyCommand,
-               shortcut.input == command.input, shortcut.modifierFlags == command.modifierFlags {
-                return shortcut
-            }
-            if let submenu = child as? UIMenu, let shortcut = shortcut(matching: command, in: submenu) {
-                return shortcut
-            }
-        }
-        return nil
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
@@ -177,7 +187,7 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
 
     private func noteCommandAvailability(_ action: Selector) -> Bool? {
         switch action {
-        case #selector(newFile(_:)), #selector(newWorkbook(_:)):
+        case #selector(newNote(_:)), #selector(newWorkbook(_:)):
             return activeBrowser?.canCreateNewNote == true
         case #selector(saveActiveNote(_:)), #selector(openFiles(_:)):
             return activeBrowser?.canSaveActiveNote == true
@@ -185,7 +195,7 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
             return activeBrowser?.canImportPDF == true
         case #selector(fitToInk(_:)):
             return activeBrowser?.canFitToInk == true
-        case #selector(rotateSelection(_:)), #selector(cut(_:)), #selector(copy(_:)):
+        case #selector(rotateSelection(_:)), #selector(duplicateCanvasSelection(_:)), #selector(cut(_:)), #selector(copy(_:)):
             return activeBrowser?.canvasForMenuCommands?.canEditSelection == true
         case #selector(paste(_:)):
             return activeBrowser?.canvasForMenuCommands != nil && HandwritingClipboard.shared.hasInk
@@ -222,7 +232,7 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
         activeBrowser?.saveActiveNote()
     }
 
-    @objc private func newFile(_ sender: Any?) {
+    @objc private func newNote(_ sender: Any?) {
         activeBrowser?.newNote()
     }
 
@@ -244,6 +254,10 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
 
     @objc private func rotateSelection(_ sender: Any?) {
         activeBrowser?.canvasForMenuCommands?.rotateSelection()
+    }
+
+    @objc private func duplicateCanvasSelection(_ sender: Any?) {
+        activeBrowser?.canvasForMenuCommands?.duplicateSelection()
     }
 
     override func cut(_ sender: Any?) {
@@ -365,7 +379,20 @@ final class SlateScene: UIResponder, UIWindowSceneDelegate {
     }
 }
 
+struct SlateRecentNoteItem {
+    let title: String
+    let url: URL
+}
+
+private struct SlateRecentNote: Codable {
+    var relativePath: String?
+    var bookmark: Data?
+    var title: String
+}
+
 final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserViewControllerDelegate {
+    private static let recentNotesKey = "Recent Notes"
+    private static let maxRecentNotes = 10
     var startupDocument: URL?
     private var hasStarted = false
     private var isChangingDocument = false
@@ -390,6 +417,75 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("Use init()")
+    }
+
+    static func recentNoteItems() -> [SlateRecentNoteItem] {
+        recentNotes().compactMap { entry in
+            guard let url = resolvedURL(for: entry) else { return nil }
+            if entry.relativePath != nil,
+               !FileManager.default.fileExists(atPath: url.path) {
+                return nil
+            }
+            let filename = url.deletingPathExtension().lastPathComponent
+            return SlateRecentNoteItem(title: filename.isEmpty ? entry.title : filename, url: url)
+        }
+    }
+
+    private static func resolvedURL(for entry: SlateRecentNote) -> URL? {
+        if let relativePath = entry.relativePath {
+            return URL.documentsDirectory.appending(path: relativePath)
+        }
+        guard let bookmark = entry.bookmark else { return nil }
+        var isStale = false
+        return try? URL(
+            resolvingBookmarkData: bookmark,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        )
+    }
+
+    private static func recentNotes() -> [SlateRecentNote] {
+        guard let data = UserDefaults.standard.data(forKey: recentNotesKey),
+              let entries = try? JSONDecoder().decode([SlateRecentNote].self, from: data) else { return [] }
+        return entries
+    }
+
+    private static func saveRecentNotes(_ entries: [SlateRecentNote]) {
+        if let data = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(data, forKey: recentNotesKey)
+        }
+        DispatchQueue.main.async {
+            UIMenuSystem.main.setNeedsRebuild()
+        }
+    }
+
+    private func rememberRecentNote(_ url: URL) {
+        let title = url.deletingPathExtension().lastPathComponent
+        let entry: SlateRecentNote
+        if let relative = localPath(of: url) {
+            entry = SlateRecentNote(relativePath: relative, bookmark: nil, title: title)
+        } else if let bookmark = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+            entry = SlateRecentNote(relativePath: nil, bookmark: bookmark, title: title)
+        } else {
+            return
+        }
+        let target = url.standardizedFileURL
+        var entries = Self.recentNotes()
+        entries.removeAll { existing in
+            if let entryRelative = existing.relativePath, let relative = entry.relativePath {
+                return entryRelative == relative
+            }
+            if let resolved = Self.resolvedURL(for: existing) {
+                return resolved.standardizedFileURL == target
+            }
+            return existing.bookmark == entry.bookmark
+        }
+        entries.insert(entry, at: 0)
+        if entries.count > Self.maxRecentNotes {
+            entries = Array(entries.prefix(Self.maxRecentNotes))
+        }
+        Self.saveRecentNotes(entries)
     }
 
     override var prefersStatusBarHidden: Bool { true }
@@ -498,7 +594,9 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
         session.commitViewport()
         document.update(with: session, workbook: activeWorkbook)
         document.save(to: document.fileURL, for: .forOverwriting) { [weak self] success in
-            if !success {
+            if success {
+                self?.rememberNote(document.fileURL)
+            } else {
                 self?.showError("Note Couldn’t Be Saved", "Try saving again.")
             }
         }
@@ -847,6 +945,7 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
             defaults.set(bookmark, forKey: "Last Note Bookmark")
             defaults.removeObject(forKey: "Last Local Note")
         }
+        rememberRecentNote(url)
     }
 
     private func restoreRememberedExternalNote() -> URL? {

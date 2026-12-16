@@ -12,11 +12,17 @@ nonisolated struct PDFCleanupProfile: Codable, Sendable, Equatable {
     var scannedRegions: [PDFScannedRegion]? = nil
 }
 
+nonisolated struct ImportedPDFColorObject: Sendable {
+    let frame: CGRect
+    let pngData: Data
+}
+
 nonisolated struct ImportedPDFPage: Sendable {
     let size: CGSize
     let pngData: Data
     let pageIndex: Int
     let cleanupProfile: PDFCleanupProfile
+    let colorObjects: [ImportedPDFColorObject]
 }
 
 nonisolated struct ImportedPDFDocument: Sendable {
@@ -41,9 +47,9 @@ nonisolated enum PDFImportError: LocalizedError {
 }
 
 nonisolated enum PDFImporter {
-    private static let minNaturalWidth: CGFloat = 920
-    private static let maxNaturalWidth: CGFloat = 1040
-    private static let normalizedWidth: CGFloat = 980
+    // 12pt text has about 9.25pt of visible ink height. At 2.3 canvas units per PDF point
+    // it fills about 21.3 units, roughly 75% of the 28pt canvas grid box.
+    static let canvasScale: CGFloat = 2.3
     private static let maxRenderedDimension: CGFloat = 4608
     private static let maxRenderedPixels: CGFloat = 19_000_000
 
@@ -83,22 +89,16 @@ nonisolated enum PDFImporter {
                 throw PDFImportError.empty
             }
 
-            let widths = rawPages.map(\.displayRect.width).sorted()
-            let medianWidth = widths[widths.count / 2]
-            let displayScale: CGFloat = (minNaturalWidth...maxNaturalWidth).contains(medianWidth)
-                ? 1
-                : normalizedWidth / medianWidth
-
             var pages: [ImportedPDFPage] = []
             pages.reserveCapacity(rawPages.count)
 
             for (index, item) in rawPages.enumerated() {
                 try Task.checkCancellation()
                 let targetSize = CGSize(
-                    width: max(item.displayRect.width * displayScale, 120),
-                    height: max(item.displayRect.height * displayScale, 120)
+                    width: max(item.displayRect.width * Self.canvasScale, 120),
+                    height: max(item.displayRect.height * Self.canvasScale, 120)
                 )
-                guard let processed = renderAndProcessPage(item.page, displayRect: item.displayRect) else {
+                guard let processed = renderAndProcessPage(item.page, displayRect: item.displayRect, pageSize: targetSize) else {
                     throw PDFImportError.processingFailed
                 }
                 pages.append(
@@ -106,7 +106,8 @@ nonisolated enum PDFImporter {
                         size: targetSize,
                         pngData: processed.pngData,
                         pageIndex: item.pageIndex,
-                        cleanupProfile: processed.profile
+                        cleanupProfile: processed.profile,
+                        colorObjects: processed.colorObjects
                     )
                 )
                 progress?(index + 1, rawPages.count)
@@ -381,7 +382,8 @@ nonisolated enum PDFImporter {
             rotation: page.rotation,
             isCutout: true,
             color: page.color,
-            pngData: cutoutPNG
+            pngData: cutoutPNG,
+            workbookPart: page.workbookPart
         )
         guard let erasedPage = makeErasedPage(page, bytes: remainingBytes, width: width, height: height, editedRegions: [localUV]) else {
             return nil
@@ -450,7 +452,8 @@ nonisolated enum PDFImporter {
             erasedPolygons: page.isCutout ? [] : page.erasedPolygons,
             erasedCutouts: page.isCutout ? [] : page.erasedCutouts,
             erasedInkRegions: page.isCutout ? [] : page.erasedInkRegions + editedRegions,
-            sourceUVRect: page.isCutout ? nil : page.sourceUVRect
+            sourceUVRect: page.isCutout ? nil : page.sourceUVRect,
+            workbookPart: page.workbookPart
         )
         storeDecodedBitmap(storage: erasedPage.storage, bytes: remainingBytes, width: remainingWidth, height: remainingHeight)
         return erasedPage
@@ -925,7 +928,11 @@ nonisolated enum PDFImporter {
         return alphaOutput
     }
 
-    static func renderAndProcessPage(_ page: PDFPage, displayRect: CGRect) -> (pngData: Data, profile: PDFCleanupProfile)? {
+    static func renderAndProcessPage(
+        _ page: PDFPage,
+        displayRect: CGRect,
+        pageSize: CGSize
+    ) -> (pngData: Data, profile: PDFCleanupProfile, colorObjects: [ImportedPDFColorObject])? {
         let maxSideScale = maxRenderedDimension / max(displayRect.width, displayRect.height)
         let pixelBudgetScale = sqrt(maxRenderedPixels / (displayRect.width * displayRect.height))
         let dstScale = max(min(maxSideScale, pixelBudgetScale), 0.25)
@@ -933,6 +940,12 @@ nonisolated enum PDFImporter {
         let dstW = max(1, Int((displayRect.width * dstScale).rounded()))
         let dstH = max(1, Int((displayRect.height * dstScale).rounded()))
         let scanDetection = PDFScanDetector.detect(on: page, displayRect: displayRect)
+        let colorAnalysis = analyzeColorObjects(
+            page: page,
+            displayRect: displayRect,
+            pageSize: pageSize,
+            scanDetection: scanDetection
+        )
 
         // Full-page scan: analyze & clean at native scan DPI, then upscale on Metal GPU BEFORE import!
         if scanDetection.isFullScannedPage, let region = scanDetection.regions.first {
@@ -958,10 +971,12 @@ nonisolated enum PDFImporter {
                 }
                 let finalW = finalAlpha.count == dstW * dstH ? dstW : srcW
                 let finalH = finalAlpha.count == dstW * dstH ? dstH : srcH
-                guard let pngData = encodeGrayscalePNG(bytes: finalAlpha, width: finalW, height: finalH) else {
+                var maskedAlpha = finalAlpha
+                maskColorRegions(&maskedAlpha, width: finalW, height: finalH, uvRegions: colorAnalysis.uvRegions)
+                guard let pngData = encodeGrayscalePNG(bytes: maskedAlpha, width: finalW, height: finalH) else {
                     return nil
                 }
-                return (pngData, profile)
+                return (pngData, profile, colorAnalysis.objects)
             }
         }
 
@@ -984,16 +999,308 @@ nonisolated enum PDFImporter {
                     profile: processed.profile
                 )
             }
+            maskColorRegions(&combinedAlpha, width: dstW, height: dstH, uvRegions: colorAnalysis.uvRegions)
             guard let pngData = encodeGrayscalePNG(bytes: combinedAlpha, width: dstW, height: dstH) else {
                 return nil
             }
-            return (pngData, processed.profile)
+            return (pngData, processed.profile, colorAnalysis.objects)
         }
 
+        maskColorRegions(&processed.alpha, width: dstW, height: dstH, uvRegions: colorAnalysis.uvRegions)
         guard let pngData = encodeGrayscalePNG(bytes: processed.alpha, width: dstW, height: dstH) else {
             return nil
         }
-        return (pngData, processed.profile)
+        return (pngData, processed.profile, colorAnalysis.objects)
+    }
+
+    private struct ColorAnalysis {
+        let objects: [ImportedPDFColorObject]
+        let uvRegions: [CGRect]
+    }
+
+    private static let colorRenderDimension: CGFloat = 2300
+
+    private static func analyzeColorObjects(
+        page: PDFPage,
+        displayRect: CGRect,
+        pageSize: CGSize,
+        scanDetection: PDFScanDetectionResult
+    ) -> ColorAnalysis {
+        let scale = colorRenderDimension / max(displayRect.width, displayRect.height)
+        let width = max(1, Int(ceil(displayRect.width * scale)))
+        let height = max(1, Int(ceil(displayRect.height * scale)))
+        guard let rgba = renderPDFSubRect(page, subRect: displayRect, width: width, height: height),
+              let source = rgbaImage(rgba, width: width, height: height) else {
+            return ColorAnalysis(objects: [], uvRegions: [])
+        }
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        let pageArea = CGFloat(width * height)
+        let fullPage = page.bounds(for: .cropBox).applying(page.transform(for: .cropBox)).standardized
+        let textBoxes = textLineBoxes(on: page, displayRect: displayRect, width: width, height: height)
+        var boxes = detectColoredDiagramBoxes(rgba: rgba, width: width, height: height, textBoxes: textBoxes)
+
+        // Preserve embedded raster images (diagrams, charts, pictures) in their original colors.
+        for region in scanDetection.regions where !region.isFullPage && region.uvRect.width * region.uvRect.height < 0.65 {
+            let uv = region.uvRect
+            let relativeX = (fullPage.minX + uv.minX * fullPage.width - displayRect.minX) / max(displayRect.width, 1)
+            let relativeY = (displayRect.maxY - fullPage.maxY + uv.minY * fullPage.height) / max(displayRect.height, 1)
+            let box = CGRect(
+                x: relativeX * CGFloat(width),
+                y: relativeY * CGFloat(height),
+                width: uv.width * fullPage.width / max(displayRect.width, 1) * CGFloat(width),
+                height: uv.height * fullPage.height / max(displayRect.height, 1) * CGFloat(height)
+            ).integral.insetBy(dx: -4, dy: -4).intersection(bounds)
+            if box.width >= 24, box.height >= 24, box.width * box.height >= pageArea * 0.001 {
+                boxes.append(box)
+            }
+        }
+        boxes = mergeBoxes(boxes, margin: 4)
+
+        var objects: [ImportedPDFColorObject] = []
+        var uvRegions: [CGRect] = []
+        for box in boxes {
+            let clipped = box.intersection(bounds)
+            let pixelRect = CGRect(
+                x: floor(clipped.minX),
+                y: floor(clipped.minY),
+                width: ceil(clipped.maxX) - floor(clipped.minX),
+                height: ceil(clipped.maxY) - floor(clipped.minY)
+            ).intersection(bounds)
+            guard pixelRect.width >= 8, pixelRect.height >= 8,
+                  let crop = source.cropping(to: pixelRect),
+                  let png = encodeRGBPNG(crop) else { continue }
+            let uv = CGRect(
+                x: pixelRect.minX / CGFloat(width),
+                y: pixelRect.minY / CGFloat(height),
+                width: pixelRect.width / CGFloat(width),
+                height: pixelRect.height / CGFloat(height)
+            )
+            let frame = CGRect(
+                x: uv.minX * pageSize.width,
+                y: uv.minY * pageSize.height,
+                width: uv.width * pageSize.width,
+                height: uv.height * pageSize.height
+            )
+            objects.append(ImportedPDFColorObject(frame: frame, pngData: png))
+            uvRegions.append(uv)
+        }
+        return ColorAnalysis(objects: objects, uvRegions: uvRegions)
+    }
+
+    private static func detectColoredDiagramBoxes(
+        rgba: [UInt8],
+        width: Int,
+        height: Int,
+        textBoxes: [CGRect]
+    ) -> [CGRect] {
+        let step = max(width, height) < 600 ? 1 : 2
+        let gridW = (width + step - 1) / step
+        let gridH = (height + step - 1) / step
+        guard gridW > 0, gridH > 0 else { return [] }
+        var marked = [Bool](repeating: false, count: gridW * gridH)
+        var coloredCells = 0
+        for gy in 0..<gridH {
+            let y = min(height - 1, gy * step + step / 2)
+            let row = y * width
+            for gx in 0..<gridW {
+                let x = min(width - 1, gx * step + step / 2)
+                let offset = (row + x) * 4
+                let r = Int(rgba[offset])
+                let g = Int(rgba[offset + 1])
+                let b = Int(rgba[offset + 2])
+                let brightest = max(r, max(g, b))
+                let darkest = min(r, min(g, b))
+                if brightest >= 24, brightest - darkest >= 26 {
+                    marked[gy * gridW + gx] = true
+                    coloredCells += 1
+                }
+            }
+        }
+        guard coloredCells >= 80 else { return [] }
+
+        var visited = [Bool](repeating: false, count: gridW * gridH)
+        var components: [(box: CGRect, cells: Int)] = []
+        for gy in 0..<gridH {
+            for gx in 0..<gridW {
+                let start = gy * gridW + gx
+                guard marked[start], !visited[start] else { continue }
+                visited[start] = true
+                var queue = [start]
+                var head = 0
+                var minX = gx, maxX = gx, minY = gy, maxY = gy
+                while head < queue.count {
+                    let current = queue[head]
+                    head += 1
+                    let cx = current % gridW
+                    let cy = current / gridW
+                    minX = min(minX, cx); maxX = max(maxX, cx)
+                    minY = min(minY, cy); maxY = max(maxY, cy)
+                    for dy in -1...1 {
+                        let ny = cy + dy
+                        guard ny >= 0, ny < gridH else { continue }
+                        for dx in -1...1 {
+                            let nx = cx + dx
+                            guard nx >= 0, nx < gridW else { continue }
+                            let neighbor = ny * gridW + nx
+                            if marked[neighbor], !visited[neighbor] {
+                                visited[neighbor] = true
+                                queue.append(neighbor)
+                            }
+                        }
+                    }
+                }
+                let box = CGRect(
+                    x: CGFloat(minX * step),
+                    y: CGFloat(minY * step),
+                    width: CGFloat((maxX - minX + 1) * step),
+                    height: CGFloat((maxY - minY + 1) * step)
+                )
+                components.append((box: box, cells: queue.count))
+            }
+        }
+
+        let margin = CGFloat(max(width, height)) * 0.015
+        let merged = mergeBoxesWithWeights(components, margin: margin)
+        let pageArea = CGFloat(width * height)
+        let minWidth = max(28, CGFloat(width) * 0.035)
+        let minHeight = max(28, CGFloat(height) * 0.022)
+        var result: [CGRect] = []
+        for item in merged {
+            let box = item.box
+            let area = box.width * box.height
+            guard box.width >= minWidth,
+                  box.height >= minHeight,
+                  area >= pageArea * 0.0008,
+                  area <= pageArea * 0.72,
+                  box.height >= box.width * 0.045 else { continue }
+            let sampledColorArea = CGFloat(item.cells * step * step)
+            guard sampledColorArea >= 300, sampledColorArea >= area * 0.025 else { continue }
+            var textCoverage: CGFloat = 0
+            let expanded = box.insetBy(dx: -2, dy: -2)
+            for line in textBoxes {
+                let intersection = expanded.intersection(line.insetBy(dx: -1, dy: -1))
+                if !intersection.isNull, !intersection.isEmpty {
+                    textCoverage += intersection.width * intersection.height
+                }
+            }
+            guard textCoverage < area * 0.55 else { continue }
+            result.append(box.insetBy(dx: -2, dy: -2).integral)
+        }
+        return result
+    }
+
+    private static func mergeBoxes(_ boxes: [CGRect], margin: CGFloat) -> [CGRect] {
+        var result = boxes
+        var changed = true
+        while changed {
+            changed = false
+            outer: for i in 0..<result.count {
+                for j in (i + 1)..<result.count {
+                    if result[i].insetBy(dx: -margin, dy: -margin).intersects(result[j].insetBy(dx: -margin, dy: -margin)) {
+                        result[i] = result[i].union(result[j])
+                        result.remove(at: j)
+                        changed = true
+                        break outer
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private static func mergeBoxesWithWeights(
+        _ components: [(box: CGRect, cells: Int)],
+        margin: CGFloat
+    ) -> [(box: CGRect, cells: Int)] {
+        var result = components
+        var changed = true
+        while changed {
+            changed = false
+            outer: for i in 0..<result.count {
+                for j in (i + 1)..<result.count {
+                    if result[i].box.insetBy(dx: -margin, dy: -margin).intersects(result[j].box.insetBy(dx: -margin, dy: -margin)) {
+                        result[i] = (box: result[i].box.union(result[j].box), cells: result[i].cells + result[j].cells)
+                        result.remove(at: j)
+                        changed = true
+                        break outer
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private static func textLineBoxes(
+        on page: PDFPage,
+        displayRect: CGRect,
+        width: Int,
+        height: Int
+    ) -> [CGRect] {
+        let crop = page.bounds(for: .cropBox)
+        let lines = page.selection(for: crop)?.selectionsByLine() ?? []
+        var result: [CGRect] = []
+        for line in lines {
+            let rect = line.bounds(for: page)
+            guard rect.width > 0, rect.height > 0 else { continue }
+            let display = rect.applying(page.transform(for: .cropBox)).standardized
+            let relative = CGRect(
+                x: (display.minX - displayRect.minX) / max(displayRect.width, 1) * CGFloat(width),
+                y: (displayRect.maxY - display.maxY) / max(displayRect.height, 1) * CGFloat(height),
+                width: display.width / max(displayRect.width, 1) * CGFloat(width),
+                height: display.height / max(displayRect.height, 1) * CGFloat(height)
+            )
+            guard relative.width > 1, relative.height > 1 else { continue }
+            result.append(relative)
+        }
+        return result
+    }
+
+    private static func maskColorRegions(
+        _ alpha: inout [UInt8],
+        width: Int,
+        height: Int,
+        uvRegions: [CGRect]
+    ) {
+        guard width > 0, height > 0, alpha.count == width * height, !uvRegions.isEmpty else { return }
+        for region in uvRegions {
+            let x0 = max(0, Int(floor(region.minX * CGFloat(width))) - 1)
+            let x1 = min(width, Int(ceil(region.maxX * CGFloat(width))) + 1)
+            let y0 = max(0, Int(floor(region.minY * CGFloat(height))) - 1)
+            let y1 = min(height, Int(ceil(region.maxY * CGFloat(height))) + 1)
+            guard x1 > x0, y1 > y0 else { continue }
+            for y in y0..<y1 {
+                let row = y * width
+                for x in x0..<x1 {
+                    alpha[row + x] = 0
+                }
+            }
+        }
+    }
+
+    private static func rgbaImage(_ rgba: [UInt8], width: Int, height: Int) -> CGImage? {
+        let data = Data(rgba)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    private static func encodeRGBPNG(_ image: CGImage) -> Data? {
+        let data = NSMutableData()
+        guard let encoder = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(encoder, image, nil)
+        return CGImageDestinationFinalize(encoder) ? data as Data : nil
     }
 
     static func renderDetailTile(

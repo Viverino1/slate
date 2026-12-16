@@ -5,7 +5,8 @@ final class CanvasMenuModel {
     var selectionBox: CGRect?
     var selectionColor: InkColor?
     var hasRecolorableSelection = false
-    var pastePoint: CGPoint?
+    var canPaste = false
+    var canEditSelection = false
 }
 
 struct ToolMenuHitTarget: UIViewRepresentable {
@@ -179,8 +180,10 @@ struct HighlighterColorCircles: View {
 struct LassoSelectionMenu: View {
     let selectedColor: InkColor?
     let showColorOptions: Bool
+    let canPaste: Bool
     let onSelectColor: (InkColor) -> Void
     let onCopy: () -> Void
+    let onPaste: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -197,38 +200,11 @@ struct LassoSelectionMenu: View {
                 GlassMenuDivider()
             }
             GlassIconButton(icon: "doc.on.doc", label: "Copy", action: onCopy)
+            GlassIconButton(icon: "doc.on.clipboard", label: "Paste", disabled: !canPaste, action: onPaste)
             GlassIconButton(icon: "trash", label: "Delete", action: onDelete)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .glassEffect(.regular.interactive(), in: .capsule)
-        .fixedSize()
-    }
-}
-
-struct LongPressMenu: View {
-    let canPaste: Bool
-    let onPaste: () -> Void
-
-    var body: some View {
-        GlassIconButton(icon: "doc.on.clipboard", label: "Paste", disabled: !canPaste, action: onPaste)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .glassEffect(.regular.interactive(), in: .capsule)
-            .fixedSize()
-    }
-}
-
-struct WorkbookActionsMenu: View {
-    let onPaste: () -> Void
-    let onSolution: () -> Void
-
-    var body: some View {
-        HStack(spacing: 3) {
-            GlassIconButton(icon: "doc.on.clipboard", label: "Paste", disabled: !HandwritingClipboard.shared.hasInk, action: onPaste)
-            GlassIconButton(icon: "doc.text", label: "Show Answer Key", action: onSolution)
-        }
-        .padding(7)
         .glassEffect(.regular.interactive(), in: .capsule)
         .fixedSize()
     }

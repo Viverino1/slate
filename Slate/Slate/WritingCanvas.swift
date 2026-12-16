@@ -42,7 +42,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private static let fitDuration: CFTimeInterval = 0.36
     private static let shapeHoldDelay: TimeInterval = 0.36
     private static let shapeHoldMoveTolerance: CGFloat = 7
-    private let session: CanvasSession
+    private var session: CanvasSession
     private var metalView: CanvasMetalView?
     private let overlayView = CanvasOverlayView()
     private let eraserCursorLayer = CALayer()
@@ -83,7 +83,6 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var panMomentum: (motion: CanvasPanMomentum, startedAt: CFTimeInterval)?
     private var panDisplayLink: CADisplayLink?
     private var pinchGesture: UIPinchGestureRecognizer?
-    private var pasteLongPressGesture: UILongPressGestureRecognizer?
     private var systemBarSwipeGestures: [UISwipeGestureRecognizer] = []
     private let feedback = UIImpactFeedbackGenerator(style: .light)
 
@@ -116,17 +115,43 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     var highlighterWidth: CGFloat = InkStroke.defaultHighlighterWidth
     var fitViewport: CGRect?
     var menuModel: CanvasMenuModel?
-    var allowsWorkbookActions = false
-    private var workbookFocusY: CGFloat?
+    private var workbookFocus: WorkbookFocus?
 
-    func setWorkbookFocus(_ focusY: CGFloat?) {
-        guard workbookFocusY != focusY else { return }
-        workbookFocusY = focusY
-        guard let focusY else { return }
+    func setWorkbookFocus(_ focus: WorkbookFocus?) {
+        guard workbookFocus != focus else { return }
+        workbookFocus = focus
+        guard let focus else { return }
         stopFitting()
         stopPanMomentum()
-        applyViewport(CanvasViewport(origin: CGPoint(x: camera.x, y: focusY - 96 / zoom), zoom: zoom))
+        applyViewport(CanvasViewport(origin: CGPoint(x: camera.x, y: focus.y - 96 / zoom), zoom: zoom))
         session.commitViewport()
+    }
+
+    func setSession(_ newSession: CanvasSession) {
+        guard newSession !== session else { return }
+        stopFitting()
+        stopPanMomentum(commit: false)
+        cancelEdit()
+        session = newSession
+        drawingRevision = newSession.revision
+        spatialGridRevision = -1
+        pendingPDFErasePatches.removeAll()
+        pdfEraseBuffers.removeAll()
+        erased.removeAll()
+        precisionFragments.removeAll()
+        lastEraserPoint = nil
+        selectedIDs.removeAll()
+        selectedPageIDs.removeAll()
+        selectedCutouts.removeAll()
+        selectionAction = nil
+        cachedSelectionBounds = nil
+        metalView?.clearLivePDFErases()
+        camera = newSession.viewport.origin
+        zoom = newSession.viewport.zoom
+        updateEraserCursorLayer()
+        updateSelectionMenu()
+        setCanvasNeedsDisplay()
+        invalidateOverlayIfActive()
     }
     var onSetSystemBarVisible: ((Bool) -> Void)?
 
@@ -203,16 +228,6 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             addGestureRecognizer(systemBarSwipe)
         }
 
-        let pasteLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handlePasteLongPress(_:)))
-        pasteLongPress.numberOfTouchesRequired = 1
-        pasteLongPress.minimumPressDuration = 0.42
-        pasteLongPress.allowableMovement = 12
-        pasteLongPress.allowedTouchTypes = directType
-        pasteLongPress.cancelsTouchesInView = false
-        pasteLongPress.delegate = self
-        pasteLongPressGesture = pasteLongPress
-        addGestureRecognizer(pasteLongPress)
-
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: WritingCanvas, _) in
             view.setCanvasNeedsDisplay()
             view.invalidateOverlayIfActive()
@@ -237,28 +252,23 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         guard drawingRevision != revision else { return }
         drawingRevision = revision
         cachedSelectionBounds = nil
-        hidePasteMenu()
         stopFitting()
         stopPanMomentum(commit: false)
         cancelEdit()
-        selectedIDs.formIntersection(Set(session.strokes.map(\.id)))
-        selectedPageIDs.formIntersection(Set(session.pdfPages.map(\.id)))
+        selectedIDs.formIntersection(Set(session.strokes.filter(session.isStrokeVisible).map(\.id)))
+        selectedPageIDs.formIntersection(Set(session.pdfPages.filter(session.isPageVisible).map(\.id)))
         selectedCutouts.removeAll()
         applyViewport(session.viewport)
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        if gestureRecognizer === pasteLongPressGesture {
-            return touch.view === self && touch.type == .direct && (allowsWorkbookActions || HandwritingClipboard.shared.hasInk)
-        }
-        return !systemBarSwipeGestures.contains { $0 === gestureRecognizer } || !isHoldingSelection
+        !systemBarSwipeGestures.contains { $0 === gestureRecognizer } || !isHoldingSelection
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if isHoldingSelection,
            gestureRecognizer === panGesture || gestureRecognizer === pinchGesture
-            || systemBarSwipeGestures.contains(where: { $0 === gestureRecognizer })
-            || gestureRecognizer === pasteLongPressGesture {
+            || systemBarSwipeGestures.contains(where: { $0 === gestureRecognizer }) {
             return false
         }
         return super.gestureRecognizerShouldBegin(gestureRecognizer)
@@ -285,7 +295,14 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     private func ensureGrid() -> SpatialGrid {
         if session.revision != spatialGridRevision {
-            spatialGrid = SpatialGrid(strokes: session.strokes, pages: session.pdfPages)
+            let hiddenStrokes = Set(session.strokes.filter { !session.isStrokeVisible($0) }.map(\.id))
+            let hiddenPages = Set(session.pdfPages.filter { !session.isPageVisible($0) }.map(\.id))
+            spatialGrid = SpatialGrid(
+                strokes: session.strokes,
+                pages: session.pdfPages,
+                hiddenStrokeIDs: hiddenStrokes,
+                hiddenPageIDs: hiddenPages
+            )
             spatialGridRevision = session.revision
         }
         return spatialGrid
@@ -297,14 +314,16 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     private func makeMetalFrame() -> CanvasMetalFrame {
         let dark = traitCollection.userInterfaceStyle == .dark
-        let hiddenStrokes = isTransformingSelection ? erased.union(selectedIDs) : erased
+        let hiddenStrokes = (isTransformingSelection ? erased.union(selectedIDs) : erased)
+            .union(session.strokes.filter { !session.isStrokeVisible($0) }.map(\.id))
         // Coalesced Pencil samples can touch the same texture before the next frame.
         for (pageID, patch) in pendingPDFErasePatches {
             guard let buffer = pdfEraseBuffers[pageID] else { continue }
             metalView?.applyLivePDFErase(patch: patch, bytes: buffer.bytes)
         }
         pendingPDFErasePatches.removeAll(keepingCapacity: true)
-        let hiddenPages = isTransformingSelection ? selectedPageIDs : []
+        let hiddenPages = (isTransformingSelection ? selectedPageIDs : [])
+            .union(session.pdfPages.filter { !session.isPageVisible($0) }.map(\.id))
         var overriddenPages: [UUID: CanvasPDFPage] = [:]
         if isTransformingSelection && !selectedCutouts.isEmpty {
             for item in selectedCutouts {
@@ -416,7 +435,6 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         stopPanMomentum()
-        hidePasteMenu()
         let liveFingers = activeFingerCount(event: event, adding: touches)
         if let active = activeTouch, active.phase == .ended || active.phase == .cancelled {
             cancelEdit()
@@ -465,7 +483,11 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                 _ = draft.append(worldPoint(for: touch), minDistance: 0)
             }
         }
-        let ink = draft.map { InkStroke(draft: $0) }
+        let ink = draft.map { draft -> InkStroke in
+            let ys = draft.points.map(\.y)
+            let midY = ((ys.min() ?? 0) + (ys.max() ?? 0)) / 2
+            return InkStroke(draft: draft, workbookPart: session.workbookPart(forContentAtY: midY))
+        }
         let removed = erased
         let strokeFragments = precisionFragments
         var removedPages: Set<UUID> = []
@@ -571,7 +593,6 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         switch gesture.state {
         case .began, .changed:
             guard !isHoldingSelection, activeTouch?.type != .pencil, gesture.numberOfTouches == 2 else { return }
-            hidePasteMenu()
             stopFitting()
             stopPanMomentum()
             cancelEdit()
@@ -644,7 +665,6 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             if let initialZoom = panGestureState?.initialZoom, abs(log(newZoom / initialZoom)) > 0.04 {
                 panGestureState?.didPinch = true
             }
-            hidePasteMenu()
             stopFitting()
             stopPanMomentum()
             cancelEdit()
@@ -660,7 +680,6 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     func fitToInk() {
-        hidePasteMenu()
         cancelEdit()
         selectedIDs.removeAll()
         selectedPageIDs.removeAll()
@@ -672,19 +691,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     @objc private func handleSystemBarSwipe(_ gesture: UISwipeGestureRecognizer) {
         guard gesture.state == .ended, !isHoldingSelection else { return }
-        hidePasteMenu()
         cancelEdit()
         onSetSystemBarVisible?(gesture.direction == .down)
-    }
-
-    @objc private func handlePasteLongPress(_ gesture: UILongPressGestureRecognizer) {
-        guard gesture.state == .began else { return }
-        guard !isHoldingSelection, activeTouch?.type != .pencil, activeFingerCount(event: nil) <= 1 else {
-            return
-        }
-        cancelEdit()
-        menuModel?.pastePoint = gesture.location(in: self)
-        feedback.impactOccurred()
     }
 
     var visibleWritingWorldRect: CGRect {
@@ -1287,17 +1295,16 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     var canSelectAllContent: Bool {
-        !session.strokes.isEmpty || !session.pdfPages.isEmpty
+        session.strokes.contains(where: session.isStrokeVisible) || session.pdfPages.contains(where: session.isPageVisible)
     }
 
     func selectAllContent() {
         guard canSelectAllContent else { return }
-        hidePasteMenu()
         stopFitting()
         stopPanMomentum()
         cancelEdit()
-        selectedIDs = Set(session.strokes.map(\.id))
-        selectedPageIDs = Set(session.pdfPages.map(\.id))
+        selectedIDs = Set(session.strokes.filter(session.isStrokeVisible).map(\.id))
+        selectedPageIDs = Set(session.pdfPages.filter(session.isPageVisible).map(\.id))
         selectedCutouts.removeAll()
         updateSelectionMenu()
         setCanvasNeedsDisplay()
@@ -1321,6 +1328,25 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         selectedCutouts.removeAll()
         selectionAction = nil
         updateSelectionMenu()
+        invalidateOverlayIfActive()
+        feedback.impactOccurred()
+    }
+
+    func duplicateSelection() {
+        guard canEditSelection else { return }
+        let duplicated = HandwritingClipboard.duplicate(
+            strokes: selectedStrokes(),
+            pages: selectedPages() + selectedCutouts.map(\.cutout)
+        )
+        guard !duplicated.strokes.isEmpty || !duplicated.pages.isEmpty else { return }
+        session.insert(strokes: duplicated.strokes, pages: duplicated.pages)
+        drawingRevision = session.revision
+        selectedIDs = Set(duplicated.strokes.map(\.id))
+        selectedPageIDs = Set(duplicated.pages.map(\.id))
+        selectedCutouts.removeAll()
+        selectionAction = nil
+        updateSelectionMenu()
+        setCanvasNeedsDisplay()
         invalidateOverlayIfActive()
         feedback.impactOccurred()
     }
@@ -1355,19 +1381,17 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         feedback.impactOccurred()
     }
 
-    func pasteSelection() {
-        guard let anchor = menuModel?.pastePoint else { return }
-        paste(at: anchor)
-    }
-
     func pasteAtViewportCenter() {
         let viewport = screenWritingViewport()
         paste(at: CGPoint(x: viewport.midX, y: viewport.midY))
     }
 
     private func paste(at anchor: CGPoint) {
-        hidePasteMenu()
-        let pasted = HandwritingClipboard.shared.pasteContent(centeredAt: worldPoint(at: anchor))
+        let center = worldPoint(at: anchor)
+        let pasted = HandwritingClipboard.shared.pasteContent(
+            centeredAt: center,
+            workbookPart: session.workbookPart(forContentAtY: center.y)
+        )
         guard !pasted.strokes.isEmpty || !pasted.pages.isEmpty else { return }
         session.insert(strokes: pasted.strokes, pages: pasted.pages, pdfDocuments: pasted.pdfDocuments)
         drawingRevision = session.revision
@@ -1405,12 +1429,14 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     private func updateSelectionMenu() {
+        menuModel?.canPaste = HandwritingClipboard.shared.hasInk
         guard selectionAction == nil,
               let worldBox = baseSelectionWorldBounds(),
               bounds.width > 0, bounds.height > 0 else {
             menuModel?.selectionBox = nil
             menuModel?.selectionColor = nil
             menuModel?.hasRecolorableSelection = false
+            menuModel?.canEditSelection = false
             return
         }
         let penStrokes = selectedStrokes().filter { !$0.isHighlighter }
@@ -1420,10 +1446,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         menuModel?.selectionBox = selectionScreenRect(for: worldBox)
         menuModel?.selectionColor = commonSelectionColor(selectedColors)
         menuModel?.hasRecolorableSelection = !selectedColors.isEmpty
-    }
-
-    private func hidePasteMenu() {
-        menuModel?.pastePoint = nil
+        menuModel?.canEditSelection = true
     }
 
     private func baseSelectionWorldBounds() -> CGRect? {

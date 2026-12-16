@@ -592,7 +592,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             let rawPage = pages[index]
             let page = overriddenPages[rawPage.id] ?? rawPage
             guard !hiddenPageIDs.contains(page.id), page.frame.intersects(visible) else { continue }
-            if page.isCutout {
+            if page.rendersAsInkOnly {
                 visibleCutouts.append(page)
             } else {
                 visibleBase.append(page)
@@ -863,7 +863,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             var selectedBase: [CanvasPDFPage] = []
             var selectedCutouts: [CanvasPDFPage] = []
             for page in frame.session.pdfPages where frame.selectedPageIDs.contains(page.id) {
-                if page.isCutout { selectedCutouts.append(page) } else { selectedBase.append(page) }
+                if page.rendersAsInkOnly { selectedCutouts.append(page) } else { selectedBase.append(page) }
             }
             selectedCutouts.append(contentsOf: frame.floatingCutoutPages)
 

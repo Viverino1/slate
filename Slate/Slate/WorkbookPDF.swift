@@ -9,27 +9,92 @@ nonisolated struct WorkbookRegion: Codable, Sendable {
     var box: CGRect
 }
 
+nonisolated struct WorkbookObject: Codable, Sendable {
+    var frame: CGRect
+    var png: Data
+    var originalColor: Bool
+    var part: Int
+}
+
 nonisolated struct WorkbookExcerpt: Codable, Sendable {
     var title: String
     var text: String
-    var regions: [WorkbookRegion]
+    var regions: [WorkbookRegion]? = nil
+    var objects: [WorkbookObject]? = nil
 }
 
 nonisolated struct WorkbookProblem: Codable, Sendable {
     var question: WorkbookExcerpt
     var solution: WorkbookExcerpt?
+    var partCount: Int? = nil
+    var headerBottomY: CGFloat? = nil
 }
 
 nonisolated struct WorkbookData: Codable, Sendable {
-    var worksheet: Data
-    var answerKey: Data
     var problems: [WorkbookProblem]
     var drawings: [Int: DrawingSnapshot] = [:]
     var current = 0
     var currentParts: [Int: Int]?
-    var revealedParts: [Int: Int]?
-    var importedParts: [Int: Int]?
     var answerOptions: [WorkbookExcerpt]?
+    var layoutVersion: Int?
+    // Kept only to migrate workbook files made before elements were preloaded.
+    var worksheet: Data? = nil
+    var answerKey: Data? = nil
+}
+
+nonisolated struct WorkbookQuestionLayout: Sendable {
+    var header: [WorkbookRegion]
+    var parts: [[WorkbookRegion]]
+}
+
+nonisolated struct WorkbookPlacedRegion: Sendable {
+    var region: WorkbookRegion
+    var frame: CGRect
+}
+
+nonisolated struct WorkbookPlan: Sendable {
+    static let originX: CGFloat = 20
+    static let startY: CGFloat = 96
+    static let gap: CGFloat = 8
+    static let headerTag = -1
+
+    var header: [WorkbookPlacedRegion]
+    var parts: [[WorkbookPlacedRegion]]
+    var headerBottomY: CGFloat?
+    var partTopY: CGFloat
+
+    static func make(header: [WorkbookRegion], parts: [[WorkbookRegion]]) -> WorkbookPlan {
+        let scale = PDFImporter.canvasScale
+        var y = startY
+        var headerItems: [WorkbookPlacedRegion] = []
+        for region in header {
+            let width = max(region.box.width * scale, 1)
+            let height = max(region.box.height * scale, 1)
+            headerItems.append(WorkbookPlacedRegion(
+                region: region,
+                frame: CGRect(x: originX, y: y, width: width, height: height)
+            ))
+            y += height + gap
+        }
+        let headerBottomY = header.isEmpty ? nil : y - gap
+        let partTopY = header.isEmpty ? startY : y
+        var partItems: [[WorkbookPlacedRegion]] = []
+        for part in parts {
+            var partY = partTopY
+            var items: [WorkbookPlacedRegion] = []
+            for region in part {
+                let width = max(region.box.width * scale, 1)
+                let height = max(region.box.height * scale, 1)
+                items.append(WorkbookPlacedRegion(
+                    region: region,
+                    frame: CGRect(x: originX, y: partY, width: width, height: height)
+                ))
+                partY += height + gap
+            }
+            partItems.append(items)
+        }
+        return WorkbookPlan(header: headerItems, parts: partItems, headerBottomY: headerBottomY, partTopY: partTopY)
+    }
 }
 
 nonisolated struct WorkbookImportedObject: Sendable {
@@ -63,25 +128,54 @@ nonisolated enum WorkbookPDF {
                      progress: @Sendable (String, Int, Int) -> Void = { _, _, _ in }) throws -> WorkbookData {
         let questionData = try read(worksheet)
         let answerData = try read(answerKey)
+        guard let questionDocument = PDFDocument(data: questionData),
+              let answerDocument = PDFDocument(data: answerData) else {
+            throw ImportError.unreadable
+        }
         let questions = try scan(questionData) { progress("Problem set", $0, $1) }
         let answers = try scan(answerData) { progress("Answer key", $0, $1) }
+
+        var preloadedAnswers: [WorkbookExcerpt] = []
+        for (index, item) in answers.items.enumerated() {
+            try Task.checkCancellation()
+            progress("Answer key objects", index + 1, answers.items.count)
+            var excerpt = item.excerpt
+            excerpt.objects = try excerptObjects(regions: excerpt.regions ?? [], in: answerDocument)
+            excerpt.regions = nil
+            preloadedAnswers.append(excerpt)
+        }
+
         let positional = questions.byPage && answers.byPage && questions.items.count == answers.items.count
         let counts = Dictionary(grouping: questions.items, by: \.number).mapValues(\.count)
-        var keys = Dictionary(grouping: answers.items, by: \.number)
+        var keys = Dictionary(grouping: preloadedAnswers.indices, by: { answers.items[$0].number })
         let matchedLabels = Set(keys.keys.filter { keys[$0]?.count == counts[$0] })
-        let problems = questions.items.enumerated().map { index, item in
+        var problems: [WorkbookProblem] = questions.items.enumerated().map { index, item in
             var match: WorkbookExcerpt?
-            if positional {
-                match = answers.items[index].excerpt
+            if positional, preloadedAnswers.indices.contains(index) {
+                match = preloadedAnswers[index]
             } else if !questions.byPage, !answers.byPage, matchedLabels.contains(item.number),
-                      let entries = keys[item.number], !entries.isEmpty {
-                match = entries.first?.excerpt
+                      let entries = keys[item.number], let first = entries.first {
+                match = preloadedAnswers[first]
                 keys[item.number] = Array(entries.dropFirst())
             }
             return WorkbookProblem(question: item.excerpt, solution: match)
         }
-        return WorkbookData(worksheet: questionData, answerKey: answerData, problems: problems,
-                            answerOptions: answers.items.map(\.excerpt))
+
+        var drawings: [Int: DrawingSnapshot] = [:]
+        for index in problems.indices {
+            try Task.checkCancellation()
+            progress("Problem objects", index + 1, problems.count)
+            let layout = parts(problems[index].question, in: questionDocument)
+            let plan = WorkbookPlan.make(header: layout.header, parts: layout.parts)
+            let pages = try encodedQuestionPages(plan: plan, in: questionDocument)
+            problems[index].partCount = max(1, plan.parts.count)
+            problems[index].headerBottomY = plan.headerBottomY
+            problems[index].question.regions = nil
+            drawings[index] = DrawingSnapshot(pdfPages: pages)
+        }
+
+        return WorkbookData(problems: problems, drawings: drawings, current: 0, currentParts: nil,
+                            answerOptions: preloadedAnswers, layoutVersion: 3, worksheet: nil, answerKey: nil)
     }
 
     private static func read(_ url: URL) throws -> Data {
@@ -172,21 +266,44 @@ nonisolated enum WorkbookPDF {
         }
     }
 
-    static func parts(_ excerpt: WorkbookExcerpt, in pdf: Data) -> [[WorkbookRegion]] {
-        guard let document = PDFDocument(data: pdf) else { return [excerpt.regions] }
-        let labels = try! NSRegularExpression(pattern: #"(?m)^[ \t]*(?:\(([a-z])\)|([a-z])[.)])[ \t]+"#)
+    private struct LabelCandidate {
+        var letter: UInt8
+        var top: CGFloat
+        var bottom: CGFloat
+        var x: CGFloat
+        var atLineStart: Bool
+    }
+
+    private static func isAtLineStart(_ string: NSString, tokenStart: Int) -> Bool {
+        guard tokenStart > 0 else { return true }
+        let newline = string.range(of: "\n", options: .backwards, range: NSRange(location: 0, length: tokenStart))
+        let lineStart = newline.location == NSNotFound ? 0 : NSMaxRange(newline)
+        let prefix = string.substring(with: NSRange(location: lineStart, length: tokenStart - lineStart))
+        return prefix.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    static func parts(_ excerpt: WorkbookExcerpt, in document: PDFDocument) -> WorkbookQuestionLayout {
+        let regions = excerpt.regions ?? []
+        let labels = try! NSRegularExpression(pattern: #"(?m)(?:^[ \t]*|(?<=[.:;!?])[ \t]+)(?:\(([a-z])\)|([a-z])[.)])[ \t]+"#)
         var breaks: [(region: Int, y: CGFloat)] = []
         var expected: UInt8 = 97
-        for (index, region) in excerpt.regions.enumerated() {
+        for (index, region) in regions.enumerated() {
             guard let page = document.page(at: region.page) else { continue }
             let string = (page.string ?? "") as NSString
-            var candidates: [(UInt8, CGFloat)] = []
-            for match in labels.matches(in: string as String, range: NSRange(location: 0, length: string.length)) {
-                let label = match.range(at: 1).location == NSNotFound ? match.range(at: 2) : match.range(at: 1)
-                guard let letter = string.substring(with: label).utf8.first,
-                      let box = page.selection(for: label)?.bounds(for: page),
-                      region.box.contains(CGPoint(x: box.midX, y: box.midY)) else { continue }
-                candidates.append((letter, box.maxY))
+            var candidates: [LabelCandidate] = []
+            if string.length >= 24 {
+                for match in labels.matches(in: string as String, range: NSRange(location: 0, length: string.length)) {
+                    let parenthesized = match.range(at: 1).location != NSNotFound
+                    let label = parenthesized ? match.range(at: 1) : match.range(at: 2)
+                    let tokenStart = parenthesized ? label.location - 1 : label.location
+                    guard let letter = string.substring(with: label).utf8.first,
+                          let box = page.selection(for: label)?.bounds(for: page),
+                          region.box.contains(CGPoint(x: box.midX, y: box.midY)) else { continue }
+                    candidates.append(LabelCandidate(
+                        letter: letter, top: box.maxY, bottom: box.minY, x: box.minX,
+                        atLineStart: isAtLineStart(string, tokenStart: tokenStart)
+                    ))
+                }
             }
             if candidates.isEmpty, string.length < 24,
                let image = render(page, region: region.box, longestSide: 1800),
@@ -194,36 +311,99 @@ nonisolated enum WorkbookPDF {
                 for line in lines {
                     let text = line.text as NSString
                     guard let match = labels.firstMatch(in: line.text, range: NSRange(location: 0, length: text.length)) else { continue }
-                    let label = match.range(at: 1).location == NSNotFound ? match.range(at: 2) : match.range(at: 1)
-                    if let letter = text.substring(with: label).utf8.first {
-                        candidates.append((letter, region.box.minY + line.box.maxY * region.box.height))
-                    }
+                    let parenthesized = match.range(at: 1).location != NSNotFound
+                    let label = parenthesized ? match.range(at: 1) : match.range(at: 2)
+                    let tokenStart = parenthesized ? label.location - 1 : label.location
+                    guard let letter = text.substring(with: label).utf8.first else { continue }
+                    let prefix = text.substring(to: tokenStart)
+                    candidates.append(LabelCandidate(
+                        letter: letter,
+                        top: region.box.minY + line.box.maxY * region.box.height,
+                        bottom: region.box.minY + line.box.minY * region.box.height,
+                        x: region.box.minX + line.box.minX * region.box.width,
+                        atLineStart: prefix.trimmingCharacters(in: .whitespaces).isEmpty
+                    ))
                 }
             }
-            for (letter, y) in candidates.sorted(by: { $0.1 > $1.1 }) where letter == expected {
-                if expected > 97 { breaks.append((index, y + 4)) }
+            candidates.sort { abs($0.top - $1.top) > 1 ? $0.top > $1.top : $0.x < $1.x }
+            for candidate in candidates where candidate.letter == expected {
+                let cutY = expected == 97 && !candidate.atLineStart ? candidate.bottom - 2 : candidate.top + 4
+                breaks.append((index, cutY))
                 expected += 1
             }
         }
-        var result: [[WorkbookRegion]] = []
-        var current: [WorkbookRegion] = []
-        for (index, region) in excerpt.regions.enumerated() {
+        guard !breaks.isEmpty else {
+            return WorkbookQuestionLayout(header: [], parts: [regions])
+        }
+        var segments: [[WorkbookRegion]] = [[]]
+        var breakIndex = 0
+        for (index, region) in regions.enumerated() {
             var top = region.box.maxY
-            for cut in breaks where cut.region == index {
-                let y = min(top, max(region.box.minY, cut.y))
-                if top > y {
-                    current.append(WorkbookRegion(page: region.page, box: CGRect(x: region.box.minX, y: y, width: region.box.width, height: top - y)))
+            while breakIndex < breaks.count, breaks[breakIndex].region == index {
+                let cutY = min(top, max(region.box.minY, breaks[breakIndex].y))
+                if top > cutY {
+                    segments[segments.count - 1].append(WorkbookRegion(page: region.page, box: CGRect(x: region.box.minX, y: cutY, width: region.box.width, height: top - cutY)))
                 }
-                if !current.isEmpty { result.append(current) }
-                current = []
-                top = y
+                segments.append([])
+                breakIndex += 1
+                top = cutY
             }
             if top > region.box.minY {
-                current.append(WorkbookRegion(page: region.page, box: CGRect(x: region.box.minX, y: region.box.minY, width: region.box.width, height: top - region.box.minY)))
+                segments[segments.count - 1].append(WorkbookRegion(page: region.page, box: CGRect(x: region.box.minX, y: region.box.minY, width: region.box.width, height: top - region.box.minY)))
             }
         }
-        if !current.isEmpty { result.append(current) }
-        return result.isEmpty ? [excerpt.regions] : result
+        let header = segments[0]
+        let parts = Array(segments.dropFirst())
+        return WorkbookQuestionLayout(header: header, parts: parts.isEmpty ? [regions] : parts)
+    }
+
+    static func excerptObjects(regions: [WorkbookRegion], in document: PDFDocument) throws -> [WorkbookObject] {
+        guard !regions.isEmpty else { return [] }
+        let plan = WorkbookPlan.make(header: regions, parts: [])
+        var result: [WorkbookObject] = []
+        for item in plan.header {
+            try Task.checkCancellation()
+            let rendered = try objects(in: document, region: item.region, frame: item.frame)
+            result += rendered.map {
+                WorkbookObject(frame: $0.frame, png: $0.png, originalColor: $0.originalColor, part: WorkbookPlan.headerTag)
+            }
+        }
+        return result
+    }
+
+    static func encodedQuestionPages(plan: WorkbookPlan, in document: PDFDocument) throws -> [EncodedPDFPage] {
+        var pages: [EncodedPDFPage] = []
+        func append(_ items: [WorkbookPlacedRegion], part: Int) throws {
+            for item in items {
+                try Task.checkCancellation()
+                let rendered = try objects(in: document, region: item.region, frame: item.frame)
+                for object in rendered {
+                    pages.append(EncodedPDFPage(
+                        id: UUID(),
+                        documentID: UUID(),
+                        frame: object.frame,
+                        rotation: nil,
+                        isCutout: object.originalColor ? true : nil,
+                        color: nil,
+                        pngData: object.png,
+                        sourceDocumentID: nil,
+                        sourcePageIndex: nil,
+                        cleanupProfile: nil,
+                        erasedPolygons: nil,
+                        erasedCutouts: nil,
+                        erasedInkRegions: nil,
+                        sourceUVRect: nil,
+                        originalColor: object.originalColor ? true : nil,
+                        workbookPart: part
+                    ))
+                }
+            }
+        }
+        try append(plan.header, part: WorkbookPlan.headerTag)
+        for (part, items) in plan.parts.enumerated() {
+            try append(items, part: part)
+        }
+        return pages
     }
 
     static func objects(in document: PDFDocument, region: WorkbookRegion, frame: CGRect) throws -> [WorkbookImportedObject] {
@@ -232,7 +412,9 @@ nonisolated enum WorkbookPDF {
         let source = region.box
         let display = source.applying(transform).standardized
         guard !display.isEmpty else { throw PDFImportError.processingFailed }
-        let scale = 1800 / max(display.width, display.height)
+        let renderLongestSide: CGFloat = 2800
+        let pixelThresholdScale = renderLongestSide / 1800
+        let scale = renderLongestSide / max(display.width, display.height)
         let width = max(1, Int(ceil(display.width * scale)))
         let height = max(1, Int(ceil(display.height * scale)))
         guard var pixels = PDFImporter.renderPDFSubRect(page, subRect: display, width: width, height: height),
@@ -253,12 +435,12 @@ nonisolated enum WorkbookPDF {
                 return CGRect(x: (line.minX - display.minX) / display.width * CGFloat(width),
                               y: (display.maxY - line.maxY) / display.height * CGFloat(height),
                               width: line.width / display.width * CGFloat(width),
-                              height: line.height / display.height * CGFloat(height)).insetBy(dx: -4, dy: -3)
+                              height: line.height / display.height * CGFloat(height)).insetBy(dx: -4 * pixelThresholdScale, dy: -3 * pixelThresholdScale)
             }
         } else {
             textBoxes = ((try? recognize(original)) ?? []).map {
                 CGRect(x: $0.box.minX * CGFloat(width), y: (1 - $0.box.maxY) * CGFloat(height),
-                       width: $0.box.width * CGFloat(width), height: $0.box.height * CGFloat(height)).insetBy(dx: -4, dy: -3)
+                       width: $0.box.width * CGFloat(width), height: $0.box.height * CGFloat(height)).insetBy(dx: -4 * pixelThresholdScale, dy: -3 * pixelThresholdScale)
             }
         }
 
@@ -273,13 +455,18 @@ nonisolated enum WorkbookPDF {
             var right = 0
             for x in stride(from: 0, to: width, by: 2) {
                 let offset = (y * width + x) * 4
-                guard min(pixels[offset], pixels[offset + 1], pixels[offset + 2]) < 213,
+                let r = Int(pixels[offset])
+                let g = Int(pixels[offset + 1])
+                let b = Int(pixels[offset + 2])
+                let darkest = min(r, min(g, b))
+                let colorfulness = max(r, max(g, b)) - darkest
+                guard (darkest < 213 || colorfulness > 22),
                       !exclusions.contains(where: { CGFloat(x) >= $0.minX && CGFloat(x) < $0.maxX }) else { continue }
                 left = min(left, x)
                 right = max(right, x)
             }
             guard right > left else { continue }
-            if y - lastRow > 26, !active.isNull {
+            if y - lastRow > Int(26 * pixelThresholdScale), !active.isNull {
                 bands.append(active)
                 active = .null
             }
@@ -299,12 +486,13 @@ nonisolated enum WorkbookPDF {
                               height: uv.height * fullPage.height / display.height * CGFloat(height))
             }
         let pixelBoxes = embeddedImages + bands.filter { band in
-            band.width >= 45 && band.height >= 32 && !embeddedImages.contains { $0.insetBy(dx: -8, dy: -8).intersects(band) }
+            band.width >= 45 * pixelThresholdScale && band.height >= 32 * pixelThresholdScale
+                && !embeddedImages.contains { $0.insetBy(dx: -8 * pixelThresholdScale, dy: -8 * pixelThresholdScale).intersects(band) }
         }
         var diagrams: [WorkbookImportedObject] = []
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
         for band in pixelBoxes {
-            let box = band.insetBy(dx: -5, dy: -5).integral.intersection(bounds)
+            let box = band.insetBy(dx: -5 * pixelThresholdScale, dy: -5 * pixelThresholdScale).integral.intersection(bounds)
             guard !box.isEmpty, let crop = original.cropping(to: box),
                   let png = originalPNG(crop) else { continue }
             diagrams.append(WorkbookImportedObject(
@@ -342,11 +530,6 @@ nonisolated enum WorkbookPDF {
             guard let text = $0.topCandidates(1).first?.string else { return nil }
             return Line(text: text, box: $0.boundingBox)
         }
-    }
-
-    static func image(_ data: Data, region: WorkbookRegion, longestSide: CGFloat = 1550) -> CGImage? {
-        guard let document = PDFDocument(data: data), let page = document.page(at: region.page) else { return nil }
-        return withExtendedLifetime(document) { render(page, region: region.box, longestSide: longestSide) }
     }
 
     private static func render(_ page: PDFPage, region: CGRect, longestSide: CGFloat) -> CGImage? {
