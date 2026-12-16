@@ -137,7 +137,9 @@ final class HandwritingClipboard {
     }
 
     private static func drawPDFInk(_ page: CanvasPDFPage, in context: CGContext, dark: Bool) {
-        guard let mask = page.inkMask else { return }
+        let color = page.colorImage
+        let mask = page.originalColor ? nil : page.inkMask
+        guard color != nil || mask != nil else { return }
         let frame = page.frame
         let swapsAxes = page.rotation % 2 != 0
         let width = swapsAxes ? frame.height : frame.width
@@ -149,9 +151,13 @@ final class HandwritingClipboard {
         context.rotate(by: CGFloat(page.rotation) * .pi / 2)
         // Core Graphics image masks use the opposite Y axis from the canvas.
         context.scaleBy(x: 1, y: -1)
-        context.clip(to: maskRect, mask: mask)
-        context.setFillColor(page.color.uiColor(dark: dark).cgColor)
-        context.fill(maskRect)
+        if let color {
+            context.draw(color, in: maskRect)
+        } else if let mask {
+            context.clip(to: maskRect, mask: mask)
+            context.setFillColor(page.color.uiColor(dark: dark).cgColor)
+            context.fill(maskRect)
+        }
         context.restoreGState()
     }
 }

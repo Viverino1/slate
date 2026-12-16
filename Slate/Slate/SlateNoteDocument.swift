@@ -46,14 +46,17 @@ final class SlateNoteDocument: UIDocument {
         }
     }
 
-    func update(with session: CanvasSession) {
-        let updated = session.snapshot
+    func update(with session: CanvasSession, workbook: WorkbookSession? = nil) {
+        var updated = workbook == nil ? session.snapshot : DrawingSnapshot()
+        updated.workbook = workbook?.snapshot
         drawing.withLock { $0 = updated }
         updateChangeCount(.done)
     }
 
-    static func createBlank(at url: URL) throws {
-        try writeNew(JSONEncoder().encode(DrawingSnapshot()), to: url)
+    static func createBlank(at url: URL, workbook: WorkbookData? = nil) throws {
+        var snapshot = DrawingSnapshot()
+        snapshot.workbook = workbook
+        try writeNew(JSONEncoder().encode(snapshot), to: url)
     }
 
     static func writeNew(_ data: Data, to url: URL) throws {

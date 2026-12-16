@@ -16,6 +16,7 @@ final class NoteEditorPresentation {
 struct ContentView: View {
     let session: CanvasSession
     @Bindable var presentation: NoteEditorPresentation
+    var workbook: WorkbookSession? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("Toolbar Active Tool") private var tool: WritingTool = .pencil
     @AppStorage("Toolbar Ink Color") private var inkColor: InkColor = .adaptive
@@ -60,7 +61,9 @@ struct ContentView: View {
             revision: session.revision,
             setSystemBarVisible: setSystemBarVisible,
             reference: surface,
-            menuModel: menuModel
+            menuModel: menuModel,
+            allowsWorkbookActions: workbook != nil,
+            workbookFocusY: workbook?.focusY
         )
         .clipShape(canvasEdge)
         .ignoresSafeArea(.container, edges: canvasSafeAreaEdges)
@@ -86,7 +89,7 @@ struct ContentView: View {
             setSystemBarVisible(!showsSystemBar)
         }
         .overlay {
-            CanvasOverlaysView(menuModel: menuModel, reference: surface)
+            CanvasOverlaysView(menuModel: menuModel, reference: surface, workbook: workbook)
                 .ignoresSafeArea(.container, edges: canvasSafeAreaEdges)
         }
         .overlay {
@@ -201,6 +204,7 @@ struct ContentView: View {
 private struct CanvasOverlaysView: View {
     let menuModel: CanvasMenuModel
     let reference: CanvasReference
+    let workbook: WorkbookSession?
 
     var body: some View {
         GeometryReader { geometry in
@@ -228,14 +232,21 @@ private struct CanvasOverlaysView: View {
                 anchorRect: menuModel.pastePoint.map { CGRect(x: $0.x - 1, y: $0.y - 12, width: 2, height: 24) },
                 originPoint: menuModel.pastePoint,
                 preferAbove: true,
-                initialSize: CGSize(width: 52, height: 44),
+                initialSize: CGSize(width: workbook == nil ? 52 : 88, height: 44),
                 container: bounds,
                 safeArea: safe
             ) {
-                LongPressMenu(
-                    canPaste: HandwritingClipboard.shared.hasInk,
-                    onPaste: { reference.canvas?.pasteSelection() }
-                )
+                if let workbook {
+                    WorkbookActionsMenu(
+                        onPaste: { reference.canvas?.pasteSelection() },
+                        onSolution: { menuModel.pastePoint = nil; workbook.viewSolution() }
+                    )
+                } else {
+                    LongPressMenu(
+                        canPaste: HandwritingClipboard.shared.hasInk,
+                        onPaste: { reference.canvas?.pasteSelection() }
+                    )
+                }
             }
         }
     }
@@ -339,6 +350,8 @@ private struct WritingSurface: UIViewRepresentable {
     let setSystemBarVisible: (Bool) -> Void
     let reference: CanvasReference
     let menuModel: CanvasMenuModel
+    let allowsWorkbookActions: Bool
+    let workbookFocusY: CGFloat?
 
     func makeUIView(context: Context) -> WritingCanvas {
         let canvas = WritingCanvas(session: session)
@@ -351,6 +364,8 @@ private struct WritingSurface: UIViewRepresentable {
         canvas.onSetSystemBarVisible = setSystemBarVisible
         canvas.fitViewport = reference.fitViewport
         canvas.menuModel = menuModel
+        canvas.allowsWorkbookActions = allowsWorkbookActions
+        canvas.setWorkbookFocus(workbookFocusY)
         reference.canvas = canvas
         return canvas
     }
@@ -365,6 +380,8 @@ private struct WritingSurface: UIViewRepresentable {
         view.onSetSystemBarVisible = setSystemBarVisible
         view.fitViewport = reference.fitViewport
         view.menuModel = menuModel
+        view.allowsWorkbookActions = allowsWorkbookActions
+        view.setWorkbookFocus(workbookFocusY)
         view.refreshDrawing(revision: revision)
     }
 }

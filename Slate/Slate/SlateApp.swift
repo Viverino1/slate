@@ -28,6 +28,7 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
             input: "o",
             modifierFlags: .command
         )
+        let newWorkbook = UICommand(title: "New Workbook…", image: UIImage(systemName: "book.closed"), action: #selector(newWorkbook(_:)))
         let importPDFCommand = UICommand(
             title: "Import",
             image: UIImage(systemName: "doc.badge.plus"),
@@ -42,10 +43,10 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
                     addedCommands.append(command)
                 }
             }
-            addedCommands.append(importPDFCommand)
+            addedCommands += [newWorkbook, importPDFCommand]
             builder.replaceChildren(ofMenu: .file) { $0 + addedCommands }
         } else {
-            let fileMenu = UIMenu(title: "File", identifier: .file, children: [newFileCommand, openFilesCommand, saveCommand, importPDFCommand])
+            let fileMenu = UIMenu(title: "File", identifier: .file, children: [newFileCommand, newWorkbook, openFilesCommand, saveCommand, importPDFCommand])
             if builder.menu(for: .edit) != nil {
                 builder.insertSibling(fileMenu, beforeMenu: .edit)
             } else {
@@ -176,7 +177,7 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
 
     private func noteCommandAvailability(_ action: Selector) -> Bool? {
         switch action {
-        case #selector(newFile(_:)):
+        case #selector(newFile(_:)), #selector(newWorkbook(_:)):
             return activeBrowser?.canCreateNewNote == true
         case #selector(saveActiveNote(_:)), #selector(openFiles(_:)):
             return activeBrowser?.canSaveActiveNote == true
@@ -223,6 +224,10 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
 
     @objc private func newFile(_ sender: Any?) {
         activeBrowser?.newNote()
+    }
+
+    @objc private func newWorkbook(_ sender: Any?) {
+        activeBrowser?.newWorkbook()
     }
 
     @objc private func openFiles(_ sender: Any?) {
@@ -365,7 +370,9 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
     private var hasStarted = false
     private var isChangingDocument = false
     private var activeDocument: SlateNoteDocument?
-    private var activeSession: CanvasSession?
+    private var noteSession: CanvasSession?
+    private var activeWorkbook: WorkbookSession?
+    private var activeSession: CanvasSession? { activeWorkbook?.canvas ?? noteSession }
     private var editorPresentation: NoteEditorPresentation?
     private var accessURL: URL?
     private var pendingURL: URL?
@@ -489,7 +496,7 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
     func saveActiveNote() {
         guard !isChangingDocument, let document = activeDocument, let session = activeSession else { return }
         session.commitViewport()
-        document.update(with: session)
+        document.update(with: session, workbook: activeWorkbook)
         document.save(to: document.fileURL, for: .forOverwriting) { [weak self] success in
             if !success {
                 self?.showError("Note Couldn’t Be Saved", "Try saving again.")
@@ -542,7 +549,27 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
         }
     }
 
-    private func createLocalNote(named name: String) {
+    func newWorkbook() {
+        guard canCreateNewNote else { return }
+        let presenter = presentedViewController ?? self
+        let setup = WorkbookSetup { [weak self, weak presenter] name, workbook in
+            guard let self, let presenter else { return }
+            let title = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Workbook" : Self.sanitizedNoteName(name)
+            presenter.dismiss(animated: true) { [weak self] in
+                guard let self else { return }
+                if activeDocument != nil {
+                    closeNote { [weak self] in self?.createLocalNote(named: title, workbook: workbook) }
+                } else {
+                    createLocalNote(named: title, workbook: workbook)
+                }
+            }
+        }
+        let host = UIHostingController(rootView: setup)
+        host.modalPresentationStyle = .formSheet
+        presenter.present(host, animated: true)
+    }
+
+    private func createLocalNote(named name: String, workbook: WorkbookData? = nil) {
         let directory = URL.documentsDirectory
         let fileManager = FileManager.default
         do {
@@ -553,7 +580,7 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
                 note = directory.appending(path: "\(name) \(suffix).\(SlateNoteDocument.filenameExtension)")
                 suffix += 1
             }
-            try SlateNoteDocument.createBlank(at: note)
+            try SlateNoteDocument.createBlank(at: note, workbook: workbook)
             openNote(at: note)
         } catch {
             showError("Note Couldn’t Be Created", error.localizedDescription)
@@ -644,22 +671,31 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
             activeDocument = document
             accessURL = accessed ? url : nil
             rememberNote(document.fileURL)
-            let session = CanvasSession(snapshot: document.snapshot)
-            activeSession = session
-            session.didEdit = { [weak document, weak session] in
-                guard let document, let session else { return }
-                document.update(with: session)
-            }
-            document.setExternalReloadHandler { [weak session] snapshot in
-                session?.reload(from: snapshot)
-            }
-            observeStateChanges(for: document)
+            let snapshot = document.snapshot
             let presentation = NoteEditorPresentation()
             editorPresentation = presentation
-            let editor = UIHostingController(rootView: ContentView(
-                session: session,
-                presentation: presentation
-            ))
+            let editor: UIViewController
+            if let data = snapshot.workbook, data.problems.indices.contains(data.current) {
+                let workbook = WorkbookSession(data: data)
+                activeWorkbook = workbook
+                workbook.didEdit = { [weak document, weak workbook] in
+                    guard let workbook else { return }
+                    document?.update(with: workbook.canvas, workbook: workbook)
+                }
+                editor = UIHostingController(rootView: WorkbookEditor(workbook: workbook, presentation: presentation))
+            } else {
+                let session = CanvasSession(snapshot: snapshot)
+                noteSession = session
+                session.didEdit = { [weak document, weak session] in
+                    guard let session else { return }
+                    document?.update(with: session)
+                }
+                document.setExternalReloadHandler { [weak session] snapshot in
+                    session?.reload(from: snapshot)
+                }
+                editor = UIHostingController(rootView: ContentView(session: session, presentation: presentation))
+            }
+            observeStateChanges(for: document)
             editor.modalPresentationStyle = .fullScreen
             present(editor, animated: animated) { [weak self] in
                 self?.hideLaunchSplash()
@@ -688,7 +724,8 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
             rememberNote(savedURL)
             clearStateObserver()
             activeDocument = nil
-            activeSession = nil
+            noteSession = nil
+            activeWorkbook = nil
             editorPresentation = nil
             accessURL?.stopAccessingSecurityScopedResource()
             accessURL = nil

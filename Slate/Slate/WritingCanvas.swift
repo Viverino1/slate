@@ -116,6 +116,18 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     var highlighterWidth: CGFloat = InkStroke.defaultHighlighterWidth
     var fitViewport: CGRect?
     var menuModel: CanvasMenuModel?
+    var allowsWorkbookActions = false
+    private var workbookFocusY: CGFloat?
+
+    func setWorkbookFocus(_ focusY: CGFloat?) {
+        guard workbookFocusY != focusY else { return }
+        workbookFocusY = focusY
+        guard let focusY else { return }
+        stopFitting()
+        stopPanMomentum()
+        applyViewport(CanvasViewport(origin: CGPoint(x: camera.x, y: focusY - 96 / zoom), zoom: zoom))
+        session.commitViewport()
+    }
     var onSetSystemBarVisible: ((Bool) -> Void)?
 
     override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
@@ -237,7 +249,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         if gestureRecognizer === pasteLongPressGesture {
-            return touch.view === self && touch.type == .direct && HandwritingClipboard.shared.hasInk
+            return touch.view === self && touch.type == .direct && (allowsWorkbookActions || HandwritingClipboard.shared.hasInk)
         }
         return !systemBarSwipeGestures.contains { $0 === gestureRecognizer } || !isHoldingSelection
     }
@@ -1026,7 +1038,11 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                     let page = session.pdfPages[index]
                     let pageBox = page.frame
                     guard pageBox.intersects(lassoBounds) else { continue }
-                    if !page.isCutout, lassoCoversMost(of: pageBox, path: lassoPath, bounds: lassoBounds) {
+                    if page.originalColor {
+                        if lassoPath.contains(CGPoint(x: pageBox.midX, y: pageBox.midY)) {
+                            selectedPageIDs.insert(page.id)
+                        }
+                    } else if !page.isCutout, lassoCoversMost(of: pageBox, path: lassoPath, bounds: lassoBounds) {
                         selectedPageIDs.insert(page.id)
                     } else if let extracted = PDFImporter.extractCutout(from: page, lassoWorldPoints: points) {
                         if let erasedPage = extracted.erasedPage {
@@ -1197,6 +1213,10 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             selectedIDs = inkObjectIDs(from: [index], using: ensureGrid())
         case .pdf(let pages):
             for page in pages {
+                if page.originalColor {
+                    selectedPageIDs = [page.id]
+                    break
+                }
                 let sourcePDF = session.pdfDocuments[page.sourceDocumentID ?? page.documentID]
                 guard let hit = PDFImporter.extractTappedElement(from: page, at: point, tolerance: 6 / zoom,
                                                                  sourcePDF: sourcePDF) else { continue }
@@ -1512,7 +1532,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
         for index in grid.pageIndices(in: sweepBounds) {
             let page = session.pdfPages[index]
-            guard page.frame.intersects(sweepBounds) else { continue }
+            guard !page.originalColor, page.frame.intersects(sweepBounds) else { continue }
             let buffer = pdfEraseBuffers[page.id] ?? {
                 guard let created = PDFImporter.PDFObjectEraseBuffer(page: page) else { return nil }
                 pdfEraseBuffers[page.id] = created

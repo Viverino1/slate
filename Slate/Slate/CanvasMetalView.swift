@@ -57,7 +57,7 @@ private struct PDFUniforms {
     var detailUVRect: SIMD4<Float>
     var detailTexSize: SIMD2<Float>
     var quarterTurns: UInt32
-    var _pad0: UInt32 = 0
+    var colorPage: UInt32 = 0
 }
 
 private struct PenMetalVertex {
@@ -134,6 +134,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
     private let stencilGuardState: MTLDepthStencilState
     private let stencilClearState: MTLDepthStencilState
 
+    private var colorTextures: [UUID: MTLTexture] = [:]
     private let textureCache: PDFTextureCache
     private let detailTileCache: PDFDetailTileCache
     private var prewarmedRevision = -1
@@ -461,7 +462,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         let session = frame.session
         if session.revision != prewarmedRevision {
             prewarmedRevision = session.revision
-            let pagePayloads = session.pdfPages.map { (ObjectIdentifier($0.storage), $0.pngData) }
+            let pagePayloads = session.pdfPages.filter { !$0.originalColor }.map { (ObjectIdentifier($0.storage), $0.pngData) }
             let validKeys = Set(pagePayloads.map(\.0))
             textureCache.pruneUnused(keeping: validKeys)
             textureCache.prewarm(pages: pagePayloads)
@@ -583,6 +584,8 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         )
         let border = Self.srgbColor(Self.pdfPageBorderColor(dark: dark))
 
+        let rgbIDs = Set(pages.filter(\.originalColor).map(\.id))
+        colorTextures = colorTextures.filter { rgbIDs.contains($0.key) }
         var visibleBase: [CanvasPDFPage] = []
         var visibleCutouts: [CanvasPDFPage] = []
         for index in pageIndices {
@@ -647,8 +650,22 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
             case .red: inkPalette.red
             case .blue: inkPalette.blue
             }
-            let (tex, isLiveErase) = textureCache.texture(for: page)
-            let detail: (texture: MTLTexture, uvRect: CGRect)? = allowDetailTiles && !isLiveErase
+            encoder.setRenderPipelineState(page.originalColor ? pdfPipeline : pipeline)
+            let tex: MTLTexture
+            let isLiveErase: Bool
+            if page.originalColor {
+                if colorTextures[page.id] == nil, let image = page.colorImage, let device {
+                    colorTextures[page.id] = try? MTKTextureLoader(device: device).newTexture(
+                        cgImage: image, options: [.SRGB: false, .generateMipmaps: true]
+                    )
+                }
+                guard let colorTexture = colorTextures[page.id] else { continue }
+                tex = colorTexture
+                isLiveErase = false
+            } else {
+                (tex, isLiveErase) = textureCache.texture(for: page)
+            }
+            let detail: (texture: MTLTexture, uvRect: CGRect)? = allowDetailTiles && !isLiveErase && !page.originalColor
                 ? detailTileCache.detailTile(
                     for: page,
                     visibleWorldRect: visibleWorld,
@@ -682,7 +699,8 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
                     Float(uvRect.height)
                 ),
                 detailTexSize: SIMD2<Float>(Float(detailTex.width), Float(detailTex.height)),
-                quarterTurns: UInt32(page.rotation & 3)
+                quarterTurns: UInt32(page.rotation & 3),
+                colorPage: page.originalColor ? 1 : 0
             )
             encoder.setVertexBytes(&pdfUniforms, length: MemoryLayout<PDFUniforms>.stride, index: 1)
             encoder.setFragmentBytes(&pdfUniforms, length: MemoryLayout<PDFUniforms>.stride, index: 1)
@@ -1087,7 +1105,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         float4 detailUVRect;
         float2 detailTexSize;
         uint quarterTurns;
-        uint _pad0;
+        uint colorPage;
     };
 
     struct FullscreenOut {
@@ -1203,7 +1221,11 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
         texture2d<float> detailTex [[texture(1)]]
     ) {
         constexpr sampler pdfSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
-        float inkAlpha = pdfTex.sample(pdfSampler, in.texUV).r;
+        float3 source = pdfTex.sample(pdfSampler, in.texUV).rgb;
+        if (p.colorPage != 0) {
+            return float4(source, 1.0);
+        }
+        float inkAlpha = source.r;
         if (p.detailUVRect.z > 0.0 && p.detailUVRect.w > 0.0) {
             float2 tileUV = (in.texUV - p.detailUVRect.xy) / p.detailUVRect.zw;
             float2 margin = 0.5 / max(p.detailTexSize, float2(1.0));

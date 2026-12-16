@@ -219,6 +219,21 @@ struct LongPressMenu: View {
     }
 }
 
+struct WorkbookActionsMenu: View {
+    let onPaste: () -> Void
+    let onSolution: () -> Void
+
+    var body: some View {
+        HStack(spacing: 3) {
+            GlassIconButton(icon: "doc.on.clipboard", label: "Paste", disabled: !HandwritingClipboard.shared.hasInk, action: onPaste)
+            GlassIconButton(icon: "doc.text", label: "Show Answer Key", action: onSolution)
+        }
+        .padding(7)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .fixedSize()
+    }
+}
+
 private struct GlassMenuDivider: View {
     var body: some View {
         Rectangle()

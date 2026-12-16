@@ -815,7 +815,7 @@ nonisolated enum PDFImporter {
         return ok ? (out, width, height) : nil
     }
 
-    private static func renderPDFSubRect(
+    static func renderPDFSubRect(
         _ page: PDFPage,
         subRect: CGRect,
         width: Int,

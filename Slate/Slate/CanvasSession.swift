@@ -1,3 +1,4 @@
+import ImageIO
 import UIKit
 import simd
 
@@ -218,6 +219,7 @@ nonisolated struct EncodedPDFPage: Codable, Sendable {
     var erasedCutouts: [PDFErasedCutout]?
     var erasedInkRegions: [CGRect]?
     var sourceUVRect: CGRect?
+    var originalColor: Bool? = nil
 }
 
 nonisolated struct DrawingSnapshot: Codable, Sendable {
@@ -226,8 +228,10 @@ nonisolated struct DrawingSnapshot: Codable, Sendable {
     var pdfDocuments: [EncodedPDFDocument] = []
     var viewport = CanvasViewport()
 
+    var workbook: WorkbookData?
+
     private enum CodingKeys: String, CodingKey {
-        case strokes, pdfPages, pdfDocuments, viewport
+        case strokes, pdfPages, pdfDocuments, viewport, workbook
     }
 
     init(
@@ -244,6 +248,7 @@ nonisolated struct DrawingSnapshot: Codable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        workbook = try container.decodeIfPresent(WorkbookData.self, forKey: .workbook)
         viewport = try container.decodeIfPresent(CanvasViewport.self, forKey: .viewport) ?? CanvasViewport()
         pdfPages = try container.decodeIfPresent([EncodedPDFPage].self, forKey: .pdfPages) ?? []
         pdfDocuments = try container.decodeIfPresent([EncodedPDFDocument].self, forKey: .pdfDocuments) ?? []
@@ -1405,10 +1410,12 @@ private nonisolated struct StrokeEraserSweep {
 final class CanvasPDFPage: Identifiable {
     final class MaskStorage {
         let pngData: Data
+        let originalColor: Bool
         lazy var mask: CGImage? = PDFImporter.decodeInkMask(from: pngData)
 
-        init(pngData: Data) {
+        init(pngData: Data, originalColor: Bool = false) {
             self.pngData = pngData
+            self.originalColor = originalColor
         }
     }
 
@@ -1428,6 +1435,8 @@ final class CanvasPDFPage: Identifiable {
     let sourceUVRect: CGRect?
 
     var pngData: Data { storage.pngData }
+    var originalColor: Bool { storage.originalColor }
+    var colorImage: CGImage? { originalColor ? CGImageSourceCreateWithData(pngData as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) } : nil }
     var inkMask: CGImage? { storage.mask }
 
     init(
@@ -1438,6 +1447,7 @@ final class CanvasPDFPage: Identifiable {
         isCutout: Bool = false,
         color: InkColor = .adaptive,
         pngData: Data,
+        originalColor: Bool = false,
         sourceDocumentID: UUID? = nil,
         sourcePageIndex: Int? = nil,
         cleanupProfile: PDFCleanupProfile? = nil,
@@ -1452,7 +1462,7 @@ final class CanvasPDFPage: Identifiable {
         self.rotation = ((rotation % 4) + 4) % 4
         self.isCutout = isCutout
         self.color = color
-        self.storage = MaskStorage(pngData: pngData)
+        self.storage = MaskStorage(pngData: pngData, originalColor: originalColor)
         self.sourceDocumentID = sourceDocumentID
         self.sourcePageIndex = sourcePageIndex
         self.cleanupProfile = cleanupProfile
@@ -1644,6 +1654,7 @@ final class CanvasSession {
                 isCutout: $0.isCutout ?? false,
                 color: $0.color ?? .adaptive,
                 pngData: $0.pngData,
+                originalColor: $0.originalColor ?? false,
                 sourceDocumentID: $0.sourceDocumentID,
                 sourcePageIndex: $0.sourcePageIndex,
                 cleanupProfile: $0.cleanupProfile,
@@ -1689,7 +1700,8 @@ final class CanvasSession {
                     erasedPolygons: $0.erasedPolygons.isEmpty ? nil : $0.erasedPolygons,
                     erasedCutouts: $0.erasedCutouts.isEmpty ? nil : $0.erasedCutouts,
                     erasedInkRegions: $0.erasedInkRegions.isEmpty ? nil : $0.erasedInkRegions,
-                    sourceUVRect: $0.sourceUVRect
+                    sourceUVRect: $0.sourceUVRect,
+                    originalColor: $0.originalColor ? true : nil
                 )
             },
             pdfDocuments: encodedDocs,
@@ -1949,6 +1961,13 @@ final class CanvasSession {
 
     func draw(_ stroke: InkStroke) {
         apply(.insert(strokes: [stroke], pages: []))
+    }
+
+    func installWorkbookObjects(_ pages: [CanvasPDFPage]) {
+        guard !pages.isEmpty else { return }
+        pdfPages.append(contentsOf: pages)
+        recordChange(dirtyRect: nil)
+        didEdit?()
     }
 
     func insert(strokes newStrokes: [InkStroke] = [], pages newPages: [CanvasPDFPage] = [], pdfDocuments extraDocs: [UUID: Data] = [:]) {
