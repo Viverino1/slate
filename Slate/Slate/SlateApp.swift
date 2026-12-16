@@ -5,12 +5,15 @@ import UIKit
 final class SlateApp: UIResponder, UIApplicationDelegate {
     static let showFPSKey = "Show FPS Counter"
     static let showSizeOptionsKey = "Toolbar Show Size Options"
+    private static let canvasEditMenuID = UIMenu.Identifier("com.vivekmaddineni.Slate.edit")
     private var recoveredScenes: [String: SlateScene] = [:]
 
     override func buildMenu(with builder: UIMenuBuilder) {
         super.buildMenu(with: builder)
         guard builder.system == .main else { return }
+        builder.remove(menu: .format)
 
+        let newFileCommand = UIKeyCommand(title: "New File…", action: #selector(newFile(_:)), input: "n", modifierFlags: .command)
         let saveCommand = UIKeyCommand(
             title: "Save",
             image: UIImage(systemName: "square.and.arrow.down"),
@@ -18,11 +21,31 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
             input: "s",
             modifierFlags: .command
         )
-        let saveSection = UIMenu(title: "", options: .displayInline, children: [saveCommand])
-        if builder.menu(for: .file) != nil {
-            builder.insertChild(saveSection, atEndOfMenu: .file)
+        let openFilesCommand = UIKeyCommand(
+            title: "Open",
+            image: UIImage(systemName: "folder"),
+            action: #selector(openFiles(_:)),
+            input: "o",
+            modifierFlags: .command
+        )
+        let importPDFCommand = UICommand(
+            title: "Import",
+            image: UIImage(systemName: "doc.badge.plus"),
+            action: #selector(importPDF(_:))
+        )
+        if let fileMenu = builder.menu(for: .file) {
+            var addedCommands: [UIMenuElement] = []
+            for command in [newFileCommand, openFilesCommand, saveCommand] {
+                if let existing = shortcut(matching: command, in: fileMenu), let action = existing.action {
+                    builder.replace(command: action, propertyList: existing.propertyList, with: [command])
+                } else {
+                    addedCommands.append(command)
+                }
+            }
+            addedCommands.append(importPDFCommand)
+            builder.replaceChildren(ofMenu: .file) { $0 + addedCommands }
         } else {
-            let fileMenu = UIMenu(title: "File", identifier: .file, children: [saveSection])
+            let fileMenu = UIMenu(title: "File", identifier: .file, children: [newFileCommand, openFilesCommand, saveCommand, importPDFCommand])
             if builder.menu(for: .edit) != nil {
                 builder.insertSibling(fileMenu, beforeMenu: .edit)
             } else {
@@ -30,17 +53,28 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
             }
         }
 
+        installCanvasEditMenu(in: builder)
+
         let fpsCommand = UICommand(
             title: "Show FPS Counter",
             image: UIImage(systemName: "speedometer"),
             action: #selector(toggleFPSCounter(_:))
         )
-        let fpsSection = UIMenu(title: "", options: .displayInline, children: [fpsCommand])
+        let fitCommand = UICommand(
+            title: "Fit to Ink",
+            image: UIImage(systemName: "viewfinder"),
+            action: #selector(fitToInk(_:))
+        )
+        let viewSection = UIMenu(title: "", options: .displayInline, children: [fitCommand, fpsCommand])
         if builder.menu(for: .view) != nil {
-            builder.insertChild(fpsSection, atEndOfMenu: .view)
+            builder.replaceChildren(ofMenu: .view) { children in
+                children.compactMap {
+                    filteredMenuElement($0, removing: [.sidebar, .toolbar], selectors: ["runToolbarCustomizationPalette:", "toggleSidebar:"])
+                } + [viewSection]
+            }
         } else {
-            let viewMenu = UIMenu(title: "View", identifier: .view, children: [fpsSection])
-            builder.insertSibling(viewMenu, afterMenu: .edit)
+            let viewMenu = UIMenu(title: "View", identifier: .view, children: [viewSection])
+            builder.insertSibling(viewMenu, afterMenu: Self.canvasEditMenuID)
         }
 
         let sizeOptionsCommand = UICommand(
@@ -54,19 +88,77 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
         )
         if builder.menu(for: .view) != nil {
             builder.insertSibling(toolbarMenu, afterMenu: .view)
-        } else if builder.menu(for: .edit) != nil {
-            builder.insertSibling(toolbarMenu, afterMenu: .edit)
+        } else if builder.menu(for: Self.canvasEditMenuID) != nil {
+            builder.insertSibling(toolbarMenu, afterMenu: Self.canvasEditMenuID)
         } else {
             builder.insertChild(toolbarMenu, atEndOfMenu: .root)
         }
+    }
+
+    private func installCanvasEditMenu(in builder: UIMenuBuilder) {
+        let undo = UIKeyCommand(title: "Undo", action: #selector(undoCanvasEdit(_:)), input: "z", modifierFlags: .command)
+        let redo = UIKeyCommand(title: "Redo", action: #selector(redoCanvasEdit(_:)), input: "z", modifierFlags: [.command, .shift])
+        let undoRedo = UIMenu(title: "", options: .displayInline, children: [undo, redo])
+        let rotate = UICommand(title: "Rotate Clockwise", image: UIImage(systemName: "rotate.right"), action: #selector(rotateSelection(_:)))
+        let existingMenu = builder.menu(for: .edit)
+        let removedMenus: Set<UIMenu.Identifier> = [.undoRedo, .find, .findPanel, .autoFill]
+        let removedSelectors: Set<String> = ["pasteAndMatchStyle:", "startDictation:", "orderFrontCharacterPalette:"]
+        var children: [UIMenuElement] = [undoRedo]
+        if builder.menu(for: .standardEdit) == nil {
+            let clipboardCommands = [
+                UIKeyCommand(title: "Cut", action: #selector(cut(_:)), input: "x", modifierFlags: .command),
+                UIKeyCommand(title: "Copy", action: #selector(copy(_:)), input: "c", modifierFlags: .command),
+                UIKeyCommand(title: "Paste", action: #selector(paste(_:)), input: "v", modifierFlags: .command),
+                UIKeyCommand(title: "Select All", action: #selector(selectAll(_:)), input: "a", modifierFlags: .command)
+            ]
+            children.append(UIMenu(title: "", options: .displayInline, children: clipboardCommands))
+        }
+        children += (existingMenu?.children ?? []).compactMap {
+            filteredMenuElement($0, removing: removedMenus, selectors: removedSelectors)
+        }
+        children.append(UIMenu(title: "", options: .displayInline, children: [rotate]))
+        // Keep the native menu without the system Edit identifier that can supply extra text commands.
+        let edit = UIMenu(title: existingMenu?.title ?? "Edit", identifier: Self.canvasEditMenuID, children: children)
+        if existingMenu == nil {
+            builder.insertSibling(edit, afterMenu: .file)
+        } else {
+            builder.replace(menu: .edit, with: edit)
+        }
+    }
+
+    private func filteredMenuElement(
+        _ element: UIMenuElement,
+        removing identifiers: Set<UIMenu.Identifier>,
+        selectors: Set<String>
+    ) -> UIMenuElement? {
+        if let command = element as? UICommand, selectors.contains(NSStringFromSelector(command.action)) {
+            return nil
+        }
+        guard let menu = element as? UIMenu else { return element }
+        guard !identifiers.contains(menu.identifier) else { return nil }
+        let children = menu.children.compactMap { filteredMenuElement($0, removing: identifiers, selectors: selectors) }
+        return children.isEmpty ? nil : menu.replacingChildren(children)
+    }
+
+    private func shortcut(matching command: UIKeyCommand, in menu: UIMenu) -> UIKeyCommand? {
+        for child in menu.children {
+            if let shortcut = child as? UIKeyCommand,
+               shortcut.input == command.input, shortcut.modifierFlags == command.modifierFlags {
+                return shortcut
+            }
+            if let submenu = child as? UIMenu, let shortcut = shortcut(matching: command, in: submenu) {
+                return shortcut
+            }
+        }
+        return nil
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         if action == #selector(toggleFPSCounter(_:)) || action == #selector(toggleSizeOptions(_:)) {
             return true
         }
-        if action == #selector(saveActiveNote(_:)) {
-            return activeBrowser?.canSaveActiveNote == true
+        if let enabled = noteCommandAvailability(action) {
+            return enabled
         }
         return super.canPerformAction(action, withSender: sender)
     }
@@ -76,10 +168,35 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
             command.state = UserDefaults.standard.bool(forKey: Self.showFPSKey) ? .on : .off
         } else if command.action == #selector(toggleSizeOptions(_:)) {
             command.state = UserDefaults.standard.bool(forKey: Self.showSizeOptionsKey) ? .on : .off
-        } else if command.action == #selector(saveActiveNote(_:)) {
-            command.attributes = activeBrowser?.canSaveActiveNote == true ? [] : [.disabled]
+        } else if let enabled = noteCommandAvailability(command.action) {
+            command.attributes = enabled ? [] : [.disabled]
         }
         super.validate(command)
+    }
+
+    private func noteCommandAvailability(_ action: Selector) -> Bool? {
+        switch action {
+        case #selector(newFile(_:)):
+            return activeBrowser?.canCreateNewNote == true
+        case #selector(saveActiveNote(_:)), #selector(openFiles(_:)):
+            return activeBrowser?.canSaveActiveNote == true
+        case #selector(importPDF(_:)):
+            return activeBrowser?.canImportPDF == true
+        case #selector(fitToInk(_:)):
+            return activeBrowser?.canFitToInk == true
+        case #selector(rotateSelection(_:)), #selector(cut(_:)), #selector(copy(_:)):
+            return activeBrowser?.canvasForMenuCommands?.canEditSelection == true
+        case #selector(paste(_:)):
+            return activeBrowser?.canvasForMenuCommands != nil && HandwritingClipboard.shared.hasInk
+        case #selector(selectAll(_:)):
+            return activeBrowser?.canvasForMenuCommands?.canSelectAllContent == true
+        case #selector(undoCanvasEdit(_:)):
+            return activeBrowser?.sessionForMenuCommands?.canUndo == true
+        case #selector(redoCanvasEdit(_:)):
+            return activeBrowser?.sessionForMenuCommands?.canRedo == true
+        default:
+            return nil
+        }
     }
 
     private var activeBrowser: SlateBrowser? {
@@ -102,6 +219,50 @@ final class SlateApp: UIResponder, UIApplicationDelegate {
 
     @objc private func saveActiveNote(_ sender: Any?) {
         activeBrowser?.saveActiveNote()
+    }
+
+    @objc private func newFile(_ sender: Any?) {
+        activeBrowser?.newNote()
+    }
+
+    @objc private func openFiles(_ sender: Any?) {
+        activeBrowser?.closeNote()
+    }
+
+    @objc private func importPDF(_ sender: Any?) {
+        activeBrowser?.presentPDFImporter()
+    }
+
+    @objc private func fitToInk(_ sender: Any?) {
+        activeBrowser?.fitToInk()
+    }
+
+    @objc private func rotateSelection(_ sender: Any?) {
+        activeBrowser?.canvasForMenuCommands?.rotateSelection()
+    }
+
+    override func cut(_ sender: Any?) {
+        activeBrowser?.canvasForMenuCommands?.cutSelection()
+    }
+
+    override func copy(_ sender: Any?) {
+        activeBrowser?.canvasForMenuCommands?.copySelection()
+    }
+
+    override func paste(_ sender: Any?) {
+        activeBrowser?.canvasForMenuCommands?.pasteAtViewportCenter()
+    }
+
+    override func selectAll(_ sender: Any?) {
+        activeBrowser?.canvasForMenuCommands?.selectAllContent()
+    }
+
+    @objc private func undoCanvasEdit(_ sender: Any?) {
+        activeBrowser?.sessionForMenuCommands?.undo()
+    }
+
+    @objc private func redoCanvasEdit(_ sender: Any?) {
+        activeBrowser?.sessionForMenuCommands?.redo()
     }
 
     @objc private func toggleFPSCounter(_ sender: Any?) {
@@ -193,6 +354,10 @@ final class SlateScene: UIResponder, UIWindowSceneDelegate {
     func sceneDidEnterBackground(_ scene: UIScene) {
         browser?.commitActiveViewport()
     }
+
+    func sceneWillResignActive(_ scene: UIScene) {
+        browser?.hideSystemBar()
+    }
 }
 
 final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserViewControllerDelegate {
@@ -201,6 +366,7 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
     private var isChangingDocument = false
     private var activeDocument: SlateNoteDocument?
     private var activeSession: CanvasSession?
+    private var editorPresentation: NoteEditorPresentation?
     private var accessURL: URL?
     private var pendingURL: URL?
     private var launchSplash: UIView?
@@ -287,6 +453,39 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
         activeDocument != nil && !isChangingDocument
     }
 
+    var canCreateNewNote: Bool {
+        guard !isChangingDocument else { return false }
+        if activeDocument == nil { return presentedViewController == nil }
+        return presentedViewController?.presentedViewController == nil
+    }
+
+    var canImportPDF: Bool {
+        canSaveActiveNote && editorPresentation?.canImportPDF == true && presentedViewController?.presentedViewController == nil
+    }
+
+    var canFitToInk: Bool {
+        canvasForMenuCommands != nil && activeSession?.inkBounds.isNull == false
+    }
+
+    fileprivate var canvasForMenuCommands: WritingCanvas? {
+        guard canSaveActiveNote, presentedViewController?.presentedViewController == nil else { return nil }
+        return editorPresentation?.canvas
+    }
+
+    fileprivate var sessionForMenuCommands: CanvasSession? {
+        canvasForMenuCommands == nil ? nil : activeSession
+    }
+
+    func presentPDFImporter() {
+        guard canImportPDF else { return }
+        editorPresentation?.showsPDFImporter = true
+    }
+
+    func fitToInk() {
+        guard canFitToInk else { return }
+        canvasForMenuCommands?.fitToInk()
+    }
+
     func saveActiveNote() {
         guard !isChangingDocument, let document = activeDocument, let session = activeSession else { return }
         session.commitViewport()
@@ -305,6 +504,10 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
         }
     }
 
+    func hideSystemBar() {
+        editorPresentation?.showsSystemBar = false
+    }
+
     func documentBrowser(_ controller: UIDocumentBrowserViewController, didPickDocumentsAt urls: [URL]) {
         if let url = urls.first { openNote(at: url) }
     }
@@ -313,19 +516,7 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
         _ controller: UIDocumentBrowserViewController,
         didRequestDocumentCreationWithHandler importHandler: @escaping (URL?, UIDocumentBrowserViewController.ImportMode) -> Void
     ) {
-        let alert = UIAlertController(title: "New Note", message: nil, preferredStyle: .alert)
-        alert.addTextField { field in
-            field.placeholder = "Untitled"
-            field.autocapitalizationType = .words
-            field.clearButtonMode = .whileEditing
-            field.returnKeyType = .done
-        }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
-            importHandler(nil, .none)
-        })
-        let create = UIAlertAction(title: "Create", style: .default) { [weak self, weak alert] _ in
-            let raw = alert?.textFields?.first?.text ?? ""
-            let name = Self.sanitizedNoteName(raw)
+        presentNewNotePrompt(onCancel: { importHandler(nil, .none) }) { [weak self] name in
             do {
                 let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -336,6 +527,53 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
                 importHandler(nil, .none)
                 self?.showError("Note Couldn’t Be Created", error.localizedDescription)
             }
+        }
+    }
+
+    func newNote() {
+        guard canCreateNewNote else { return }
+        presentNewNotePrompt { [weak self] name in
+            guard let self else { return }
+            if activeDocument != nil {
+                closeNote { [weak self] in self?.createLocalNote(named: name) }
+            } else {
+                createLocalNote(named: name)
+            }
+        }
+    }
+
+    private func createLocalNote(named name: String) {
+        let directory = URL.documentsDirectory
+        let fileManager = FileManager.default
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            var note = directory.appending(path: "\(name).\(SlateNoteDocument.filenameExtension)")
+            var suffix = 2
+            while fileManager.fileExists(atPath: note.path) {
+                note = directory.appending(path: "\(name) \(suffix).\(SlateNoteDocument.filenameExtension)")
+                suffix += 1
+            }
+            try SlateNoteDocument.createBlank(at: note)
+            openNote(at: note)
+        } catch {
+            showError("Note Couldn’t Be Created", error.localizedDescription)
+        }
+    }
+
+    private func presentNewNotePrompt(onCancel: @escaping () -> Void = {}, onCreate: @escaping (String) -> Void) {
+        let alert = UIAlertController(title: "New Note", message: nil, preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = "Untitled"
+            field.autocapitalizationType = .words
+            field.clearButtonMode = .whileEditing
+            field.returnKeyType = .done
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+            onCancel()
+        })
+        let create = UIAlertAction(title: "Create", style: .default) { [weak alert] _ in
+            let raw = alert?.textFields?.first?.text ?? ""
+            onCreate(Self.sanitizedNoteName(raw))
         }
         alert.addAction(create)
         alert.preferredAction = create
@@ -416,9 +654,12 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
                 session?.reload(from: snapshot)
             }
             observeStateChanges(for: document)
-            let editor = NoteEditorController(rootView: ContentView(session: session) { [weak self] in
-                self?.closeNote()
-            })
+            let presentation = NoteEditorPresentation()
+            editorPresentation = presentation
+            let editor = UIHostingController(rootView: ContentView(
+                session: session,
+                presentation: presentation
+            ))
             editor.modalPresentationStyle = .fullScreen
             present(editor, animated: animated) { [weak self] in
                 self?.hideLaunchSplash()
@@ -428,8 +669,9 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
         }
     }
 
-    private func closeNote(then completion: (() -> Void)? = nil) {
+    fileprivate func closeNote(then completion: (() -> Void)? = nil) {
         guard !isChangingDocument, let document = activeDocument else { return }
+        hideSystemBar()
         isChangingDocument = true
         activeSession?.commitViewport()
         presentedViewController?.view.isUserInteractionEnabled = false
@@ -447,6 +689,7 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
             clearStateObserver()
             activeDocument = nil
             activeSession = nil
+            editorPresentation = nil
             accessURL?.stopAccessingSecurityScopedResource()
             accessURL = nil
             dismiss(animated: true) { [weak self] in
@@ -614,9 +857,4 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
         alert.addAction(UIAlertAction(title: "OK", style: .default))
         presenter.present(alert, animated: true)
     }
-}
-
-private final class NoteEditorController: UIHostingController<ContentView> {
-    override var prefersStatusBarHidden: Bool { true }
-    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .bottom }
 }

@@ -181,7 +181,6 @@ struct LassoSelectionMenu: View {
     let showColorOptions: Bool
     let onSelectColor: (InkColor) -> Void
     let onCopy: () -> Void
-    let onRotate: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -199,7 +198,6 @@ struct LassoSelectionMenu: View {
             }
             GlassIconButton(icon: "doc.on.doc", label: "Copy", action: onCopy)
             GlassIconButton(icon: "trash", label: "Delete", action: onDelete)
-            GlassIconButton(icon: "rotate.right", label: "Rotate", action: onRotate)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
@@ -210,22 +208,14 @@ struct LassoSelectionMenu: View {
 
 struct LongPressMenu: View {
     let canPaste: Bool
-    let isImportingPDF: Bool
-    let canFit: Bool
     let onPaste: () -> Void
-    let onImportPDF: () -> Void
-    let onFitToInk: () -> Void
 
     var body: some View {
-        HStack(spacing: 2) {
-            GlassIconButton(icon: "doc.badge.plus", label: "Import PDF", disabled: isImportingPDF, action: onImportPDF)
-            GlassIconButton(icon: "doc.on.clipboard", label: "Paste", disabled: !canPaste, action: onPaste)
-            GlassIconButton(icon: "viewfinder", label: "Fit to Ink", disabled: !canFit, action: onFitToInk)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .glassEffect(.regular.interactive(), in: .capsule)
-        .fixedSize()
+        GlassIconButton(icon: "doc.on.clipboard", label: "Paste", disabled: !canPaste, action: onPaste)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .glassEffect(.regular.interactive(), in: .capsule)
+            .fixedSize()
     }
 }
 

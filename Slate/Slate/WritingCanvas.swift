@@ -84,7 +84,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var panDisplayLink: CADisplayLink?
     private var pinchGesture: UIPinchGestureRecognizer?
     private var pasteLongPressGesture: UILongPressGestureRecognizer?
-    private var filesSwipeGesture: UISwipeGestureRecognizer?
+    private var systemBarSwipeGestures: [UISwipeGestureRecognizer] = []
     private let feedback = UIImpactFeedbackGenerator(style: .light)
 
     private var isTransformingSelection: Bool {
@@ -116,7 +116,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     var highlighterWidth: CGFloat = InkStroke.defaultHighlighterWidth
     var fitViewport: CGRect?
     var menuModel: CanvasMenuModel?
-    var onOpenFiles: (() -> Void)?
+    var onSetSystemBarVisible: ((Bool) -> Void)?
 
     override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
 
@@ -180,14 +180,16 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         pinchGesture = pinch
         addGestureRecognizer(pinch)
 
-        let filesSwipe = UISwipeGestureRecognizer(target: self, action: #selector(handleFilesSwipe(_:)))
-        filesSwipe.numberOfTouchesRequired = 3
-        filesSwipe.direction = .down
-        filesSwipe.allowedTouchTypes = directType
-        filesSwipe.cancelsTouchesInView = false
-        filesSwipe.delegate = self
-        filesSwipeGesture = filesSwipe
-        addGestureRecognizer(filesSwipe)
+        for direction in [UISwipeGestureRecognizer.Direction.down, .up] {
+            let systemBarSwipe = UISwipeGestureRecognizer(target: self, action: #selector(handleSystemBarSwipe(_:)))
+            systemBarSwipe.numberOfTouchesRequired = 3
+            systemBarSwipe.direction = direction
+            systemBarSwipe.allowedTouchTypes = directType
+            systemBarSwipe.cancelsTouchesInView = false
+            systemBarSwipe.delegate = self
+            systemBarSwipeGestures.append(systemBarSwipe)
+            addGestureRecognizer(systemBarSwipe)
+        }
 
         let pasteLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handlePasteLongPress(_:)))
         pasteLongPress.numberOfTouchesRequired = 1
@@ -235,15 +237,16 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         if gestureRecognizer === pasteLongPressGesture {
-            return touch.view === self && touch.type == .direct
+            return touch.view === self && touch.type == .direct && HandwritingClipboard.shared.hasInk
         }
-        return gestureRecognizer !== filesSwipeGesture || !isHoldingSelection
+        return !systemBarSwipeGestures.contains { $0 === gestureRecognizer } || !isHoldingSelection
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if isHoldingSelection,
            gestureRecognizer === panGesture || gestureRecognizer === pinchGesture
-            || gestureRecognizer === filesSwipeGesture || gestureRecognizer === pasteLongPressGesture {
+            || systemBarSwipeGestures.contains(where: { $0 === gestureRecognizer })
+            || gestureRecognizer === pasteLongPressGesture {
             return false
         }
         return super.gestureRecognizerShouldBegin(gestureRecognizer)
@@ -655,11 +658,11 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         fitDrawing(in: viewport)
     }
 
-    @objc private func handleFilesSwipe(_ gesture: UISwipeGestureRecognizer) {
+    @objc private func handleSystemBarSwipe(_ gesture: UISwipeGestureRecognizer) {
         guard gesture.state == .ended, !isHoldingSelection else { return }
         hidePasteMenu()
         cancelEdit()
-        onOpenFiles?()
+        onSetSystemBarVisible?(gesture.direction == .down)
     }
 
     @objc private func handlePasteLongPress(_ gesture: UILongPressGestureRecognizer) {
@@ -1259,16 +1262,40 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         invalidateOverlayIfActive()
     }
 
-    func copySelection() {
-        let strokes = selectedStrokes()
-        let pages = selectedPages() + selectedCutouts.map(\.cutout)
-        guard !strokes.isEmpty || !pages.isEmpty else { return }
-        HandwritingClipboard.shared.copy(
-            strokes: strokes,
-            pages: pages,
+    var canEditSelection: Bool {
+        selectionAction == nil && baseSelectionWorldBounds() != nil
+    }
+
+    var canSelectAllContent: Bool {
+        !session.strokes.isEmpty || !session.pdfPages.isEmpty
+    }
+
+    func selectAllContent() {
+        guard canSelectAllContent else { return }
+        hidePasteMenu()
+        stopFitting()
+        stopPanMomentum()
+        cancelEdit()
+        selectedIDs = Set(session.strokes.map(\.id))
+        selectedPageIDs = Set(session.pdfPages.map(\.id))
+        selectedCutouts.removeAll()
+        updateSelectionMenu()
+        setCanvasNeedsDisplay()
+        invalidateOverlayIfActive()
+    }
+
+    private func copySelectedContent() -> Bool {
+        guard canEditSelection else { return false }
+        return HandwritingClipboard.shared.copy(
+            strokes: selectedStrokes(),
+            pages: selectedPages() + selectedCutouts.map(\.cutout),
             pdfDocuments: session.pdfDocuments,
             dark: traitCollection.userInterfaceStyle == .dark
         )
+    }
+
+    func copySelection() {
+        guard copySelectedContent() else { return }
         selectedIDs.removeAll()
         selectedPageIDs.removeAll()
         selectedCutouts.removeAll()
@@ -1278,8 +1305,14 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         feedback.impactOccurred()
     }
 
+    func cutSelection() {
+        guard copySelectedContent() else { return }
+        deleteSelection()
+        feedback.impactOccurred()
+    }
+
     func rotateSelection() {
-        guard let box = baseSelectionWorldBounds() else { return }
+        guard selectionAction == nil, let box = baseSelectionWorldBounds() else { return }
         let anchor = CGPoint(x: box.midX, y: box.midY)
         if !selectedCutouts.isEmpty {
             let inserted = session.commitPDFCutoutsRotate(
@@ -1304,6 +1337,15 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
 
     func pasteSelection() {
         guard let anchor = menuModel?.pastePoint else { return }
+        paste(at: anchor)
+    }
+
+    func pasteAtViewportCenter() {
+        let viewport = screenWritingViewport()
+        paste(at: CGPoint(x: viewport.midX, y: viewport.midY))
+    }
+
+    private func paste(at anchor: CGPoint) {
         hidePasteMenu()
         let pasted = HandwritingClipboard.shared.pasteContent(centeredAt: worldPoint(at: anchor))
         guard !pasted.strokes.isEmpty || !pasted.pages.isEmpty else { return }

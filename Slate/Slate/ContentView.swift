@@ -1,9 +1,22 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+@Observable
+final class NoteEditorPresentation {
+    var showsSystemBar = false
+    var showsPDFImporter = false
+    var importProgress: (completed: Int, total: Int)?
+    fileprivate let surface = CanvasReference()
+
+    var canImportPDF: Bool { !showsPDFImporter && importProgress == nil }
+
+    var canvas: WritingCanvas? { surface.canvas }
+}
+
 struct ContentView: View {
     let session: CanvasSession
-    let openFiles: () -> Void
+    @Bindable var presentation: NoteEditorPresentation
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("Toolbar Active Tool") private var tool: WritingTool = .pencil
     @AppStorage("Toolbar Ink Color") private var inkColor: InkColor = .adaptive
     @AppStorage("Toolbar Ink Width") private var inkWidth: Double = Double(InkStroke.defaultWidth)
@@ -11,15 +24,29 @@ struct ContentView: View {
     @AppStorage("Toolbar Highlighter Width") private var highlighterWidth: Double = Double(InkStroke.defaultHighlighterWidth)
     @AppStorage("Toolbar Eraser Mode") private var eraserMode: EraserMode = .object
     @AppStorage(SlateApp.showSizeOptionsKey) private var showsSizeOptions = false
-    @State private var surface = CanvasReference()
     @State private var menuModel = CanvasMenuModel()
-    @State private var showPDFImporter = false
-    @State private var pendingImportWorldPoint: CGPoint?
-    @State private var importProgress: (completed: Int, total: Int)?
     @State private var importErrorMessage: String?
     @AppStorage(SlateApp.showFPSKey) private var showFPSCounter = false
 
+    private var showsSystemBar: Bool { presentation.showsSystemBar }
+    private var surface: CanvasReference { presentation.surface }
+
+    private var canvasSafeAreaEdges: Edge.Set {
+        showsSystemBar ? [.horizontal, .bottom] : .all
+    }
+
+    private var canvasEdge: UnevenRoundedRectangle {
+        let radius: CGFloat = showsSystemBar ? 16 : 0
+        return UnevenRoundedRectangle(topLeadingRadius: radius, topTrailingRadius: radius)
+    }
+
     var body: some View {
+        canvas
+            .statusBarHidden(!showsSystemBar)
+            .defersSystemGestures(on: showsSystemBar ? [] : .bottom)
+    }
+
+    private var canvas: some View {
         WritingSurface(
             session: session,
             tool: tool,
@@ -31,25 +58,36 @@ struct ContentView: View {
                 : InkStroke.defaultHighlighterWidth,
             eraserMode: eraserMode,
             revision: session.revision,
-            openFiles: openFiles,
+            setSystemBarVisible: setSystemBarVisible,
             reference: surface,
             menuModel: menuModel
         )
-        .ignoresSafeArea()
-        .statusBarHidden(true)
+        .clipShape(canvasEdge)
+        .ignoresSafeArea(.container, edges: canvasSafeAreaEdges)
+        .background {
+            if showsSystemBar {
+                Color(uiColor: .secondarySystemBackground).ignoresSafeArea()
+            }
+        }
+        .overlay(alignment: .top) {
+            if showsSystemBar {
+                Color.clear
+                    .frame(height: 18)
+                    .glassEffect(.clear, in: canvasEdge)
+                    .mask {
+                        LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .transition(.opacity)
+            }
+        }
+        .accessibilityAction(named: Text(showsSystemBar ? "Hide Status Bar" : "Show Status Bar")) {
+            setSystemBarVisible(!showsSystemBar)
+        }
         .overlay {
-            CanvasOverlaysView(
-                menuModel: menuModel,
-                reference: surface,
-                isImportingPDF: importProgress != nil,
-                canFit: !session.inkBounds.isNull,
-                onImportPDF: {
-                    let screenAnchor = menuModel.pastePoint
-                    pendingImportWorldPoint = screenAnchor.flatMap { surface.canvas?.worldPoint(at: $0) }
-                    menuModel.pastePoint = nil
-                    showPDFImporter = true
-                }
-            )
+            CanvasOverlaysView(menuModel: menuModel, reference: surface)
+                .ignoresSafeArea(.container, edges: canvasSafeAreaEdges)
         }
         .overlay {
             ToolDock(
@@ -75,7 +113,7 @@ struct ContentView: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if let importProgress {
+            if let importProgress = presentation.importProgress {
                 HStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
@@ -91,18 +129,15 @@ struct ContentView: View {
             }
         }
         .fileImporter(
-            isPresented: $showPDFImporter,
+            isPresented: $presentation.showsPDFImporter,
             allowedContentTypes: [.pdf],
             allowsMultipleSelection: false
         ) { result in
             switch result {
             case .success(let urls):
-                let importAnchor = pendingImportWorldPoint
-                pendingImportWorldPoint = nil
                 guard let url = urls.first else { return }
-                startPDFImport(from: url, anchorWorldPoint: importAnchor)
+                startPDFImport(from: url)
             case .failure(let error):
-                pendingImportWorldPoint = nil
                 importErrorMessage = error.localizedDescription
             }
         }
@@ -113,6 +148,12 @@ struct ContentView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(importErrorMessage ?? "")
+        }
+    }
+
+    private func setSystemBarVisible(_ isVisible: Bool) {
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.24)) {
+            presentation.showsSystemBar = isVisible
         }
     }
 
@@ -127,30 +168,28 @@ struct ContentView: View {
         )
     }
 
-    private func startPDFImport(from url: URL, anchorWorldPoint: CGPoint?) {
-        guard importProgress == nil else { return }
-        importProgress = (0, 0)
+    private func startPDFImport(from url: URL) {
+        guard presentation.importProgress == nil else { return }
+        presentation.importProgress = (0, 0)
         Task {
+            defer { presentation.importProgress = nil }
             do {
                 let importedDocument = try await PDFImporter.importPDF(at: url) { completed, total in
                     Task { @MainActor in
-                        if importProgress != nil {
-                            importProgress = (completed, total)
+                        if presentation.importProgress != nil {
+                            presentation.importProgress = (completed, total)
                         }
                     }
                 }
-                importProgress = nil
                 let visibleRect = surface.canvas?.visibleWritingWorldRect
                     ?? CGRect(origin: session.viewport.origin, size: CGSize(width: 760 / session.viewport.zoom, height: 900 / session.viewport.zoom))
                 if let firstPage = session.importPDFPages(
                     importedDocument,
-                    visibleWorldRect: visibleRect,
-                    anchorWorldPoint: anchorWorldPoint
+                    visibleWorldRect: visibleRect
                 ) {
                     surface.canvas?.revealImportedPage(firstPage)
                 }
             } catch {
-                importProgress = nil
                 if !(error is CancellationError) {
                     importErrorMessage = error.localizedDescription
                 }
@@ -162,9 +201,6 @@ struct ContentView: View {
 private struct CanvasOverlaysView: View {
     let menuModel: CanvasMenuModel
     let reference: CanvasReference
-    let isImportingPDF: Bool
-    let canFit: Bool
-    let onImportPDF: () -> Void
 
     var body: some View {
         GeometryReader { geometry in
@@ -175,7 +211,7 @@ private struct CanvasOverlaysView: View {
                 anchorRect: menuModel.selectionBox,
                 originPoint: nil,
                 preferAbove: false,
-                initialSize: CGSize(width: menuModel.hasRecolorableSelection ? 244 : 132, height: 46),
+                initialSize: CGSize(width: menuModel.hasRecolorableSelection ? 206 : 94, height: 46),
                 container: bounds,
                 safeArea: safe
             ) {
@@ -184,7 +220,6 @@ private struct CanvasOverlaysView: View {
                     showColorOptions: menuModel.hasRecolorableSelection,
                     onSelectColor: { reference.canvas?.recolorSelection($0) },
                     onCopy: { reference.canvas?.copySelection() },
-                    onRotate: { reference.canvas?.rotateSelection() },
                     onDelete: { reference.canvas?.deleteSelection() }
                 )
             }
@@ -193,21 +228,16 @@ private struct CanvasOverlaysView: View {
                 anchorRect: menuModel.pastePoint.map { CGRect(x: $0.x - 1, y: $0.y - 12, width: 2, height: 24) },
                 originPoint: menuModel.pastePoint,
                 preferAbove: true,
-                initialSize: CGSize(width: 128, height: 44),
+                initialSize: CGSize(width: 52, height: 44),
                 container: bounds,
                 safeArea: safe
             ) {
                 LongPressMenu(
                     canPaste: HandwritingClipboard.shared.hasInk,
-                    isImportingPDF: isImportingPDF,
-                    canFit: canFit,
-                    onPaste: { reference.canvas?.pasteSelection() },
-                    onImportPDF: onImportPDF,
-                    onFitToInk: { reference.canvas?.fitToInk() }
+                    onPaste: { reference.canvas?.pasteSelection() }
                 )
             }
         }
-        .ignoresSafeArea()
     }
 }
 
@@ -306,7 +336,7 @@ private struct WritingSurface: UIViewRepresentable {
     let highlighterWidth: CGFloat
     let eraserMode: EraserMode
     let revision: Int
-    let openFiles: () -> Void
+    let setSystemBarVisible: (Bool) -> Void
     let reference: CanvasReference
     let menuModel: CanvasMenuModel
 
@@ -318,7 +348,7 @@ private struct WritingSurface: UIViewRepresentable {
         canvas.inkWidth = inkWidth
         canvas.highlighterColor = highlighterColor
         canvas.highlighterWidth = highlighterWidth
-        canvas.onOpenFiles = openFiles
+        canvas.onSetSystemBarVisible = setSystemBarVisible
         canvas.fitViewport = reference.fitViewport
         canvas.menuModel = menuModel
         reference.canvas = canvas
@@ -332,7 +362,7 @@ private struct WritingSurface: UIViewRepresentable {
         view.inkWidth = inkWidth
         view.highlighterColor = highlighterColor
         view.highlighterWidth = highlighterWidth
-        view.onOpenFiles = openFiles
+        view.onSetSystemBarVisible = setSystemBarVisible
         view.fitViewport = reference.fitViewport
         view.menuModel = menuModel
         view.refreshDrawing(revision: revision)

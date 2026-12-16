@@ -24,11 +24,11 @@ final class HandwritingClipboard {
         pages: [CanvasPDFPage] = [],
         pdfDocuments: [UUID: Data] = [:],
         dark: Bool = false
-    ) {
-        guard !strokes.isEmpty || !pages.isEmpty else { return }
+    ) -> Bool {
+        guard !strokes.isEmpty || !pages.isEmpty else { return false }
         var box = strokes.reduce(CGRect.null) { $0.union($1.bounds) }
         box = pages.reduce(box) { $0.union($1.frame) }
-        guard !box.isNull else { return }
+        guard !box.isNull else { return false }
 
         let encodedStrokes = strokes.map(\.encoded)
         var referencedDocs: [UUID: Data] = [:]
@@ -47,6 +47,7 @@ final class HandwritingClipboard {
         if let png = Self.selectionPNG(strokes: strokes, pages: pages, bounds: box, dark: dark) {
             UIPasteboard.general.items = [[UTType.png.identifier: png]]
         }
+        return true
     }
 
     func pasteContent(centeredAt targetCenter: CGPoint) -> (strokes: [InkStroke], pages: [CanvasPDFPage], pdfDocuments: [UUID: Data]) {
