@@ -1,6 +1,12 @@
 import Metal
 import UIKit
 
+enum SystemBarDragPhase {
+    case changed
+    case ended
+    case cancelled
+}
+
 final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private struct FitAnimation {
         let start: CanvasViewport
@@ -29,6 +35,30 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         var velocity: CGPoint = .zero
         var lastMotion: CFTimeInterval = 0
         var didPinch = false
+    }
+
+    private struct ThreeFingerPan {
+        enum Axis { case vertical, horizontal }
+
+        let startProgress: CGFloat
+        var axis: Axis?
+        var lastVelocityY: CGFloat = 0
+        var lastMotion: CFTimeInterval = 0
+
+        mutating func lockAxis(for translation: CGPoint) {
+            guard axis == nil else { return }
+            let horizontal = abs(translation.x)
+            let vertical = abs(translation.y)
+            if vertical >= 8, vertical >= horizontal * 1.25 {
+                axis = .vertical
+            } else if horizontal >= 8, horizontal >= vertical * 1.25 {
+                axis = .horizontal
+            }
+        }
+
+        func progress(at translationY: CGFloat) -> CGFloat {
+            min(max(startProgress + translationY / 120, 0), 1)
+        }
     }
 
     private enum SelectionAction {
@@ -83,7 +113,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private var panMomentum: (motion: CanvasPanMomentum, startedAt: CFTimeInterval)?
     private var panDisplayLink: CADisplayLink?
     private var pinchGesture: UIPinchGestureRecognizer?
-    private var systemBarSwipeGestures: [UISwipeGestureRecognizer] = []
+    private var systemBarPanGesture: UIPanGestureRecognizer?
+    private var threeFingerPan: ThreeFingerPan?
     private let feedback = UIImpactFeedbackGenerator(style: .light)
 
     private var isTransformingSelection: Bool {
@@ -153,7 +184,13 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         setCanvasNeedsDisplay()
         invalidateOverlayIfActive()
     }
-    var onSetSystemBarVisible: ((Bool) -> Void)?
+    var systemBarProgress: CGFloat = 0
+    var onSystemBarDrag: ((CGFloat, SystemBarDragPhase) -> Void)?
+    var onNavigateProblem: ((_ forward: Bool) -> Void)?
+    var onShowAnswerKey: (() -> Void)? {
+        didSet { answerKeySwipe.isEnabled = onShowAnswerKey != nil }
+    }
+    private lazy var answerKeySwipe = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleAnswerKeySwipe(_:)))
 
     override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
 
@@ -217,16 +254,21 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         pinchGesture = pinch
         addGestureRecognizer(pinch)
 
-        for direction in [UISwipeGestureRecognizer.Direction.down, .up] {
-            let systemBarSwipe = UISwipeGestureRecognizer(target: self, action: #selector(handleSystemBarSwipe(_:)))
-            systemBarSwipe.numberOfTouchesRequired = 3
-            systemBarSwipe.direction = direction
-            systemBarSwipe.allowedTouchTypes = directType
-            systemBarSwipe.cancelsTouchesInView = false
-            systemBarSwipe.delegate = self
-            systemBarSwipeGestures.append(systemBarSwipe)
-            addGestureRecognizer(systemBarSwipe)
-        }
+        let systemBarPan = UIPanGestureRecognizer(target: self, action: #selector(handleSystemBarPan(_:)))
+        systemBarPan.minimumNumberOfTouches = 3
+        systemBarPan.maximumNumberOfTouches = 3
+        systemBarPan.allowedTouchTypes = directType
+        systemBarPan.cancelsTouchesInView = false
+        systemBarPan.delegate = self
+        systemBarPanGesture = systemBarPan
+        addGestureRecognizer(systemBarPan)
+
+        answerKeySwipe.edges = .right
+        answerKeySwipe.maximumNumberOfTouches = 1
+        answerKeySwipe.allowedTouchTypes = directType
+        answerKeySwipe.delegate = self
+        answerKeySwipe.isEnabled = false
+        addGestureRecognizer(answerKeySwipe)
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: WritingCanvas, _) in
             view.setCanvasNeedsDisplay()
@@ -262,13 +304,15 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        !systemBarSwipeGestures.contains { $0 === gestureRecognizer } || !isHoldingSelection
+        gestureRecognizer !== systemBarPanGesture || !isHoldingSelection
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === answerKeySwipe || gestureRecognizer === systemBarPanGesture {
+            return !isHoldingSelection && activeTouch?.type != .pencil
+        }
         if isHoldingSelection,
-           gestureRecognizer === panGesture || gestureRecognizer === pinchGesture
-            || systemBarSwipeGestures.contains(where: { $0 === gestureRecognizer }) {
+           gestureRecognizer === panGesture || gestureRecognizer === pinchGesture {
             return false
         }
         return super.gestureRecognizerShouldBegin(gestureRecognizer)
@@ -440,6 +484,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             cancelEdit()
         }
         if let pencil = touches.first(where: { $0.type == .pencil }), activeTouch?.type != .pencil {
+            cancelSystemBarPan()
             cancelEdit()
             beginEdit(pencil)
         } else if liveFingers > 1 {
@@ -689,10 +734,65 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         fitDrawing(in: viewport)
     }
 
-    @objc private func handleSystemBarSwipe(_ gesture: UISwipeGestureRecognizer) {
-        guard gesture.state == .ended, !isHoldingSelection else { return }
-        cancelEdit()
-        onSetSystemBarVisible?(gesture.direction == .down)
+    @objc private func handleAnswerKeySwipe(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        guard gesture.state == .ended else { return }
+        let movement = gesture.translation(in: self)
+        guard -movement.x >= 40, -movement.x > abs(movement.y) else { return }
+        onShowAnswerKey?()
+    }
+
+    @objc private func handleSystemBarPan(_ gesture: UIPanGestureRecognizer) {
+        // The canvas moves as the bar opens. Measure the swipe in window coordinates.
+        let translation = gesture.translation(in: window)
+        let velocity = gesture.velocity(in: window)
+        switch gesture.state {
+        case .began, .changed:
+            if gesture.state == .began {
+                guard !isHoldingSelection, activeTouch?.type != .pencil else { return }
+                cancelEdit()
+                threeFingerPan = ThreeFingerPan(startProgress: systemBarProgress)
+            }
+            guard var pan = threeFingerPan else { return }
+            pan.lockAxis(for: translation)
+            pan.lastVelocityY = velocity.y
+            pan.lastMotion = CACurrentMediaTime()
+            threeFingerPan = pan
+            if pan.axis == .vertical {
+                onSystemBarDrag?(pan.progress(at: translation.y), .changed)
+            }
+        case .ended:
+            guard var pan = threeFingerPan else { return }
+            threeFingerPan = nil
+            pan.lockAxis(for: translation)
+            switch pan.axis {
+            case .vertical:
+                let releaseVelocity = velocity == .zero && CACurrentMediaTime() - pan.lastMotion <= 0.10
+                    ? pan.lastVelocityY : velocity.y
+                let projectedTravel = translation.y + releaseVelocity * 0.16
+                onSystemBarDrag?(pan.progress(at: projectedTravel), .ended)
+            case .horizontal:
+                let threshold: CGFloat = 70
+                if translation.x <= -threshold || velocity.x <= -500 {
+                    onNavigateProblem?(true)
+                } else if translation.x >= threshold || velocity.x >= 500 {
+                    onNavigateProblem?(false)
+                }
+            case nil:
+                break
+            }
+        case .cancelled, .failed:
+            cancelSystemBarPan()
+        default:
+            break
+        }
+    }
+
+    private func cancelSystemBarPan() {
+        guard let pan = threeFingerPan else { return }
+        threeFingerPan = nil
+        if pan.axis == .vertical {
+            onSystemBarDrag?(pan.startProgress, .cancelled)
+        }
     }
 
     var visibleWritingWorldRect: CGRect {
@@ -1429,7 +1529,6 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     private func updateSelectionMenu() {
-        menuModel?.canPaste = HandwritingClipboard.shared.hasInk
         guard selectionAction == nil,
               let worldBox = baseSelectionWorldBounds(),
               bounds.width > 0, bounds.height > 0 else {

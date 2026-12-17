@@ -44,21 +44,44 @@ private enum DockPosition: String, CaseIterable {
         }
     }
 
-    func writingViewport(in frame: CGRect, scale: CGFloat) -> CGRect {
+    func writingViewport(in frame: CGRect, scale: CGFloat, clearanceFraction: CGFloat) -> CGRect {
         let origin = center(in: frame.size, scale: scale)
         let clearance = ToolDock.shortSide * scale / 2
         var viewport = frame
         switch self {
         case .topLeft, .top, .topRight:
-            viewport = viewport.divided(atDistance: origin.y + clearance, from: .minYEdge).remainder
+            viewport = viewport.divided(atDistance: (origin.y + clearance) * clearanceFraction, from: .minYEdge).remainder
         case .bottomLeft, .bottom, .bottomRight:
-            viewport = viewport.divided(atDistance: frame.height - origin.y + clearance, from: .maxYEdge).remainder
+            viewport = viewport.divided(atDistance: (frame.height - origin.y + clearance) * clearanceFraction, from: .maxYEdge).remainder
         case .left:
-            viewport = viewport.divided(atDistance: origin.x + clearance, from: .minXEdge).remainder
+            viewport = viewport.divided(atDistance: (origin.x + clearance) * clearanceFraction, from: .minXEdge).remainder
         case .right:
-            viewport = viewport.divided(atDistance: frame.width - origin.x + clearance, from: .maxXEdge).remainder
+            viewport = viewport.divided(atDistance: (frame.width - origin.x + clearance) * clearanceFraction, from: .maxXEdge).remainder
         }
         return viewport
+    }
+}
+
+private struct RotatedToolbarCapsule: Shape {
+    var size: CGSize
+    var rotation: Angle
+
+    var animatableData: AnimatablePair<AnimatablePair<CGFloat, CGFloat>, Double> {
+        get { AnimatablePair(AnimatablePair(size.width, size.height), rotation.radians) }
+        set {
+            size = CGSize(width: newValue.first.first, height: newValue.first.second)
+            rotation = .radians(newValue.second)
+        }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let capsule = Capsule().path(in: CGRect(
+            x: -size.width / 2, y: -size.height / 2,
+            width: size.width, height: size.height
+        ))
+        let transform = CGAffineTransform(translationX: rect.midX, y: rect.midY)
+            .rotated(by: rotation.radians)
+        return capsule.applying(transform)
     }
 }
 
@@ -88,10 +111,12 @@ struct ToolDock: View {
 
     fileprivate static let longSide: CGFloat = 206
     fileprivate static let shortSide: CGFloat = 60
-    fileprivate static let navWidth: CGFloat = 160
-    fileprivate static let navGap: CGFloat = 8
     fileprivate static let edgeInset: CGFloat = 20
+    private static let topBarButtonSide: CGFloat = 36
+    private static let buttonSpacing: CGFloat = 2
     private static let snap = Animation.easeOut(duration: 0.22)
+
+    static let topBarWidth = 3 * topBarButtonSide + 2 * buttonSpacing
 
     @Binding var tool: WritingTool
     @Binding var inkColor: InkColor
@@ -101,7 +126,10 @@ struct ToolDock: View {
     @Binding var eraserMode: EraserMode
     let showsSizeOptions: Bool
     let session: CanvasSession
-    let workbook: WorkbookSession?
+    let canvasFrame: CGRect
+    let topBarFrame: CGRect?
+    let topBarProgress: CGFloat
+    let onShowTopBar: () -> Void
     let onViewportChange: (CGRect) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -116,51 +144,68 @@ struct ToolDock: View {
     @State private var pickerTargets = ToolMenuTargets<WritingTool>()
     @GestureState(resetTransaction: Transaction(animation: Self.snap)) private var translation: CGSize = .zero
 
+    private var dockingProgress: CGFloat { topBarFrame == nil ? 0 : topBarProgress }
+    private var floatingFraction: CGFloat { 1 - dockingProgress }
+    private var toolbarRotation: Angle { .degrees(dock.isVertical ? 90 * floatingFraction : 0) }
+    private var popoverEdge: Edge { dockingProgress > 0.5 ? .top : dock.popoverEdge }
+
+    private func dockingSize(from floating: CGFloat, to docked: CGFloat) -> CGFloat {
+        floating + (docked - floating) * dockingProgress
+    }
+
     var body: some View {
         GeometryReader { geometry in
-            let toolbarSize = dock.toolbarSize
-            let scale = scale(for: dock, in: geometry.size)
-            let origin = toolbarCenter(in: geometry.size, scale: scale)
-            let effectiveSize = dock.scaledSize(scale: scale)
-            let layout = dock.isVertical ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 2))
-            let viewport = dock.writingViewport(in: geometry.frame(in: .global), scale: scale)
-            let toolbarPosition = CGPoint(
-                x: clamped(origin.x + translation.width, half: effectiveSize.width / 2, extent: geometry.size.width),
-                y: clamped(origin.y + translation.height, half: effectiveSize.height / 2, extent: geometry.size.height)
+            let size = canvasFrame.size
+            let toolbarSize = CGSize(
+                width: dockingSize(from: Self.longSide, to: Self.topBarWidth),
+                height: dockingSize(from: Self.shortSide, to: Self.topBarButtonSide)
             )
-            let navigationPosition = workbook != nil
-                ? navigationCenter(in: geometry.size, scale: scale, toolbarCenter: toolbarPosition)
-                : nil
-            let answerKeyPosition = navigationPosition.map { position in
-                answerKeyCenter(in: geometry.size, scale: scale, navigationCenter: position)
-            }
-            let answerKeyFrame = answerKeyPosition.map { position in
-                let side = Self.shortSide * scale
-                let offset = geometry.frame(in: .global).origin
-                return CGRect(x: offset.x + position.x - side / 2,
-                              y: offset.y + position.y - side / 2,
-                              width: side, height: side)
-            }
+            let scale = scale(for: dock, in: size)
+            let origin = dock.center(in: size, scale: scale)
+            let effectiveSize = dock.scaledSize(scale: scale)
+            let globalOrigin = geometry.frame(in: .global).origin
+            let globalCanvas = canvasFrame.offsetBy(dx: globalOrigin.x, dy: globalOrigin.y)
+            let viewport = dock.writingViewport(in: globalCanvas, scale: scale, clearanceFraction: floatingFraction)
+            let dockPosition = CGPoint(
+                x: clamped(origin.x + translation.width, half: effectiveSize.width / 2, extent: size.width),
+                y: clamped(origin.y + translation.height, half: effectiveSize.height / 2, extent: size.height)
+            )
+            let floatingCenter = CGPoint(x: dockPosition.x + canvasFrame.minX, y: dockPosition.y + canvasFrame.minY)
+            let toolbarPosition = topBarFrame.map { frame in
+                CGPoint(x: floatingCenter.x + (frame.midX - floatingCenter.x) * dockingProgress,
+                        y: floatingCenter.y + (frame.midY - floatingCenter.y) * dockingProgress)
+            } ?? floatingCenter
 
             ZStack(alignment: .topLeading) {
-                layout {
-                    dragHandle(in: geometry.size, scale: scale)
+                HStack(spacing: 0) {
+                    dragHandle(in: size, scale: scale)
+                        .frame(width: 44 * floatingFraction)
+                        .padding(.trailing, Self.buttonSpacing * floatingFraction)
+                        .opacity(floatingFraction)
+                        .allowsHitTesting(dockingProgress == 0)
+                        .accessibilityHidden(dockingProgress > 0)
                     undoRedoButton("arrow.uturn.backward", title: "Undo", enabled: session.canUndo, action: session.undo)
+                        .padding(.trailing, Self.buttonSpacing)
                     undoRedoButton("arrow.uturn.forward", title: "Redo", enabled: session.canRedo, action: session.redo)
+                        .padding(.trailing, Self.buttonSpacing)
                     Rectangle()
                         .fill(.primary.opacity(0.12))
-                        .frame(width: dock.isVertical ? 27 : 1, height: dock.isVertical ? 1 : 27)
-                        .padding(dock.isVertical ? .vertical : .horizontal, 2)
+                        .frame(width: 1, height: 27)
+                        .frame(width: 5 * floatingFraction)
+                        .padding(.trailing, Self.buttonSpacing * floatingFraction)
+                        .opacity(floatingFraction)
                         .accessibilityHidden(true)
                     activeToolButton
                 }
                 .frame(width: toolbarSize.width, height: toolbarSize.height)
                 .background {
-                    Capsule().fill(.clear).contentShape(.capsule).onTapGesture {}
+                    if dockingProgress == 0 {
+                        Capsule().fill(.clear).contentShape(.capsule).onTapGesture {}
+                    }
                 }
-                .contentShape(.capsule)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .scaleEffect(scale)
+                .rotationEffect(toolbarRotation)
+                .background { toolbarGlass(size: toolbarSize) }
+                .scaleEffect(dockingSize(from: scale, to: 1))
                 .position(x: toolbarPosition.x, y: toolbarPosition.y)
                 .onChange(of: viewport, initial: true) { _, newViewport in
                     onViewportChange(newViewport)
@@ -170,239 +215,44 @@ struct ToolDock: View {
                         dismissMenu()
                     }
                 }
-
-                if let workbook, let navigationPosition {
-                    navigationPill(workbook)
-                        .scaleEffect(scale)
-                        .position(navigationPosition)
-                    if workbook.panel == nil, let answerKeyPosition {
-                        answerKeyButton(workbook)
-                            .scaleEffect(scale)
-                            .position(answerKeyPosition)
-                    }
-                }
+                .onChange(of: dockingProgress == 0) { _, _ in dismissMenu() }
             }
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
-            .onChange(of: answerKeyFrame, initial: true) { _, newFrame in
-                workbook?.answerButtonFrame = newFrame
-            }
         }
         .coordinateSpace(.named(dragSpace))
     }
 
     private func scale(for position: DockPosition, in size: CGSize) -> CGFloat {
         let toolbar = position.toolbarSize
-        guard workbook != nil else {
-            return min(1, size.width / toolbar.width, size.height / toolbar.height)
-        }
-        let tail = Self.navWidth + Self.shortSide + Self.navGap * 2
-        let requiredWidth: CGFloat
-        let requiredHeight: CGFloat
-        if position.isVertical {
-            requiredWidth = max(toolbar.width, Self.shortSide)
-            requiredHeight = toolbar.height + tail
-        } else {
-            requiredWidth = toolbar.width + tail
-            requiredHeight = toolbar.height
-        }
-        return min(1, size.width / (requiredWidth + Self.edgeInset * 2),
-                   size.height / (requiredHeight + Self.edgeInset * 2))
+        return min(1, size.width / toolbar.width, size.height / toolbar.height)
     }
 
-    private func toolbarBaseCenter(for position: DockPosition, in size: CGSize, scale: CGFloat) -> CGPoint {
-        let base = position.center(in: size, scale: scale)
-        guard workbook != nil else { return base }
-        let tail = (Self.navWidth + Self.shortSide + Self.navGap * 2) * scale
-        if position.isVertical {
-            return CGPoint(x: base.x, y: base.y - tail / 2)
-        }
-        let toolbar = position.scaledSize(scale: scale)
-        let inset = Self.edgeInset * scale
-        let x: CGFloat
-        switch position {
-        case .topLeft, .bottomLeft:
-            x = inset + toolbar.width / 2
-        case .topRight, .bottomRight:
-            x = size.width - inset - tail - toolbar.width / 2
-        case .top, .bottom:
-            x = size.width / 2 - tail / 2
-        default:
-            x = base.x
-        }
-        return CGPoint(x: x, y: base.y)
-    }
-
-    private func toolbarCenter(in size: CGSize, scale: CGFloat) -> CGPoint {
-        toolbarBaseCenter(for: dock, in: size, scale: scale)
-    }
-
-    private func navigationCenter(in size: CGSize, scale: CGFloat, toolbarCenter: CGPoint) -> CGPoint {
-        let toolbar = dock.scaledSize(scale: scale)
-        let nav = dock.isVertical
-            ? CGSize(width: Self.shortSide * scale, height: Self.navWidth * scale)
-            : CGSize(width: Self.navWidth * scale, height: Self.shortSide * scale)
-        let gap = Self.navGap * scale
-        let inset = Self.edgeInset * scale
-        func clamp(_ value: CGFloat, _ lower: CGFloat, _ upper: CGFloat) -> CGFloat {
-            min(max(value, lower), max(lower, upper))
-        }
-        if dock.isVertical {
-            let x = clamp(toolbarCenter.x, inset + nav.width / 2, size.width - inset - nav.width / 2)
-            let y = clamp(toolbarCenter.y + toolbar.height / 2 + gap + nav.height / 2,
-                          inset + nav.height / 2, size.height - inset - nav.height / 2)
-            return CGPoint(x: x, y: y)
-        }
-        let x = clamp(toolbarCenter.x + toolbar.width / 2 + gap + nav.width / 2,
-                      inset + nav.width / 2, size.width - inset - nav.width / 2)
-        let y = clamp(toolbarCenter.y, inset + nav.height / 2, size.height - inset - nav.height / 2)
-        return CGPoint(x: x, y: y)
-    }
-
-    private func answerKeyCenter(in size: CGSize, scale: CGFloat, navigationCenter: CGPoint) -> CGPoint {
-        let nav = dock.isVertical
-            ? CGSize(width: Self.shortSide * scale, height: Self.navWidth * scale)
-            : CGSize(width: Self.navWidth * scale, height: Self.shortSide * scale)
-        let answer = Self.shortSide * scale
-        let gap = Self.navGap * scale
-        let inset = Self.edgeInset * scale
-        func clamp(_ value: CGFloat, _ lower: CGFloat, _ upper: CGFloat) -> CGFloat {
-            min(max(value, lower), max(lower, upper))
-        }
-        if dock.isVertical {
-            let x = clamp(navigationCenter.x, inset + answer / 2, size.width - inset - answer / 2)
-            let y = clamp(navigationCenter.y + nav.height / 2 + gap + answer / 2,
-                          inset + answer / 2, size.height - inset - answer / 2)
-            return CGPoint(x: x, y: y)
-        }
-        let x = clamp(navigationCenter.x + nav.width / 2 + gap + answer / 2,
-                      inset + answer / 2, size.width - inset - answer / 2)
-        let y = clamp(navigationCenter.y, inset + answer / 2, size.height - inset - answer / 2)
-        return CGPoint(x: x, y: y)
-    }
-
-    private func navigationPill(_ workbook: WorkbookSession) -> some View {
-        let vertical = dock.isVertical
-        let layout = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
-        return layout {
-            if vertical {
-                navChevron("chevron.up", title: "Next", enabled: workbook.canGoNext, action: workbook.next, vertical: true)
-                problemMenuLabel(workbook, vertical: true)
-                navChevron("chevron.down", title: "Previous", enabled: workbook.canGoBack, action: workbook.previous, vertical: true)
-            } else {
-                navChevron("chevron.left", title: "Previous", enabled: workbook.canGoBack, action: workbook.previous, vertical: false)
-                problemMenuLabel(workbook, vertical: false)
-                navChevron("chevron.right", title: "Next", enabled: workbook.canGoNext, action: workbook.next, vertical: false)
-            }
-        }
-        .padding(vertical ? .vertical : .horizontal, 7)
-        .frame(width: vertical ? Self.shortSide : Self.navWidth,
-               height: vertical ? Self.navWidth : Self.shortSide)
-        .background {
-            Capsule().fill(.clear).contentShape(.capsule).onTapGesture {}
-        }
-        .contentShape(.capsule)
-        .glassEffect(.regular.interactive(), in: .capsule)
-    }
-
-    private func problemMenuLabel(_ workbook: WorkbookSession, vertical: Bool) -> some View {
-        Menu {
-            ForEach(workbook.problems.indices, id: \.self) { problemIndex in
-                let title = workbook.problems[problemIndex].question.title
-                if workbook.partCount(for: problemIndex) > 1 {
-                    Menu {
-                        ForEach(0..<workbook.partCount(for: problemIndex), id: \.self) { partIndex in
-                            Button {
-                                workbook.open(problemIndex, part: partIndex)
-                            } label: {
-                                if problemIndex == workbook.index && partIndex == workbook.part {
-                                    Label("Part \(workbook.partLabel(for: partIndex))", systemImage: "checkmark")
-                                } else {
-                                    Text("Part \(workbook.partLabel(for: partIndex))")
-                                }
-                            }
-                        }
-                    } label: {
-                        if problemIndex == workbook.index {
-                            Label(title, systemImage: "checkmark")
-                        } else {
-                            Text(title)
-                        }
-                    }
-                } else {
-                    Button {
-                        workbook.open(problemIndex)
-                    } label: {
-                        if problemIndex == workbook.index {
-                            Label(title, systemImage: "checkmark")
-                        } else {
-                            Text(title)
-                        }
-                    }
-                }
-            }
-        } label: {
-            Text("\(workbook.index + 1)\(workbook.partLabel)")
-                .font(.system(size: 18, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(Color.primary)
-                .frame(width: vertical ? 60 : 54, height: vertical ? 58 : 60)
-                .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Problem \(workbook.index + 1), part \(workbook.partLabel)")
-    }
-
-    private func navChevron(
-        _ icon: String,
-        title: String,
-        enabled: Bool,
-        action: @escaping () -> Void,
-        vertical: Bool
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 19, weight: .medium))
-                .foregroundStyle(Color.primary)
-                .frame(width: 44, height: 44)
-                .frame(width: vertical ? 60 : 46, height: vertical ? 44 : 60)
-                .contentShape(.rect)
-                .opacity(enabled ? 1 : 0.34)
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-        .accessibilityLabel(title)
-    }
-
-    private func answerKeyButton(_ workbook: WorkbookSession) -> some View {
-        Button {
-            workbook.toggleSolution()
-        } label: {
-            Image(systemName: "doc.text")
-                .font(.system(size: 20, weight: .medium))
-                .foregroundStyle(Color.primary)
-                .frame(width: Self.shortSide, height: Self.shortSide)
-                .contentShape(.circle)
-        }
-        .buttonStyle(.plain)
-        .background {
-            Circle().fill(.clear).contentShape(.circle).onTapGesture {}
-        }
-        .contentShape(.circle)
-        .glassEffect(.regular.interactive(), in: .circle)
-        .accessibilityLabel(workbook.panel == .solution ? "Hide Answer Key" : "Show Answer Key")
+    private func toolbarGlass(size: CGSize) -> some View {
+        let shape = RotatedToolbarCapsule(size: size, rotation: toolbarRotation)
+        // Give the path room to rotate while the toolbar settles.
+        return Color.clear
+            .frame(width: Self.longSide, height: Self.longSide)
+            .glassEffect(.regular.interactive(), in: shape)
+            .opacity(floatingFraction)
+            .allowsHitTesting(false)
     }
 
     private func dragHandle(in size: CGSize, scale: CGFloat) -> some View {
         Image(systemName: "ellipsis")
-            .rotationEffect(.degrees(dock.isVertical ? 0 : 90))
+            .rotationEffect(.degrees(90))
             .font(.system(size: 17, weight: .semibold))
             .foregroundStyle(.secondary)
             .frame(width: 44, height: 44)
             .contentShape(.rect)
-            .accessibilityLabel("Move toolbar")
+            .accessibilityLabel("Show Top Bar")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { onShowTopBar() }
             .accessibilityAction(named: "Next toolbar position") { moveDock(by: 1) }
             .accessibilityAction(named: "Previous toolbar position") { moveDock(by: -1) }
-            .gesture(dragDock(in: size, scale: scale))
+            .gesture(
+                dragDock(in: size, scale: scale)
+                    .exclusively(before: TapGesture().onEnded { onShowTopBar() })
+            )
     }
 
     private func dragDock(in size: CGSize, scale: CGFloat) -> some Gesture {
@@ -411,7 +261,7 @@ struct ToolDock: View {
                 offset = value.translation
             }
             .onEnded { value in
-                let origin = toolbarCenter(in: size, scale: scale)
+                let origin = dock.center(in: size, scale: scale)
                 let landing = CGPoint(
                     x: releasePosition(origin.x, value.translation.width, value.predictedEndTranslation.width),
                     y: releasePosition(origin.y, value.translation.height, value.predictedEndTranslation.height)
@@ -419,8 +269,8 @@ struct ToolDock: View {
                 let closest = DockPosition.allCases.min { first, second in
                     let firstScale = self.scale(for: first, in: size)
                     let secondScale = self.scale(for: second, in: size)
-                    return distance(toolbarBaseCenter(for: first, in: size, scale: firstScale), landing)
-                        < distance(toolbarBaseCenter(for: second, in: size, scale: secondScale), landing)
+                    return distance(first.center(in: size, scale: firstScale), landing)
+                        < distance(second.center(in: size, scale: secondScale), landing)
                 }
                 withAnimation(Self.snap) {
                     dock = closest ?? dock
@@ -457,11 +307,15 @@ struct ToolDock: View {
             swatch = nil
         }
 
+        let iconSide = dockingSize(from: 38, to: Self.topBarButtonSide)
+        let buttonSide = dockingSize(from: 44, to: Self.topBarButtonSide)
+        let highlightOpacity = floatingFraction * floatingFraction
+        let iconWhite = isDark ? 1 - 0.88 * highlightOpacity * floatingFraction : 0.12 * floatingFraction
         return toolIconView(for: tool)
-            .foregroundStyle(Color(white: 0.12))
-            .frame(width: 38, height: 38)
+            .foregroundStyle(Color(white: iconWhite))
+            .frame(width: iconSide, height: iconSide)
             .background {
-                selectionHighlight(dark: isDark)
+                selectionHighlight(dark: isDark).opacity(highlightOpacity)
             }
             .overlay(alignment: .bottomTrailing) {
                 if let swatch {
@@ -478,10 +332,10 @@ struct ToolDock: View {
                         .accessibilityHidden(true)
                 }
             }
-            .frame(width: 44, height: 44)
+            .frame(width: buttonSide, height: buttonSide)
             .contentShape(.rect)
             .overlay {
-                PencilTriggerView(
+                PencilTriggerView<WritingTool>(
                     enableForcePress: false,
                     onTouchDown: {
                         wasPickerOpenAtTouchDown = isPickerOpen
@@ -521,8 +375,11 @@ struct ToolDock: View {
                         hoveredOption = nil
                     }
                 )
-                .frame(width: dock.isVertical ? 60 : 66, height: dock.isVertical ? 66 : 60)
-                .offset(x: dock.isVertical ? 0 : 7, y: dock.isVertical ? 7 : 0)
+                .frame(
+                    width: dockingSize(from: dock.isVertical ? 60 : 66, to: Self.topBarButtonSide),
+                    height: dockingSize(from: dock.isVertical ? 66 : 60, to: Self.topBarButtonSide)
+                )
+                .offset(x: dock.isVertical ? 0 : 7 * floatingFraction, y: dock.isVertical ? 7 * floatingFraction : 0)
             }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
@@ -538,13 +395,14 @@ struct ToolDock: View {
         .accessibilityAction(named: "\(title) options") {
             showOptions(for: tool)
         }
-        .popover(isPresented: $isPickerOpen, attachmentAnchor: .rect(.bounds), arrowEdge: dock.popoverEdge) {
+        .popover(isPresented: $isPickerOpen, attachmentAnchor: .rect(.bounds), arrowEdge: popoverEdge) {
             toolPickerPopover
                 .presentationCompactAdaptation(.popover)
         }
         .onChange(of: isPickerOpen) { _, isOpen in
             if !isOpen { dismissMenu() }
         }
+        .rotationEffect(-toolbarRotation)
     }
 
     private func hitPickerTool(at globalPoint: CGPoint) -> WritingTool? {
@@ -642,9 +500,9 @@ struct ToolDock: View {
         }
         .padding(12)
         .overlay {
-            PencilTriggerView(
+            PencilTriggerView<WritingTool>(
                 enableForcePress: false,
-                slideDistance: PencilPressControl.optionDragDistance,
+                slideDistance: PencilPressControl<WritingTool>.optionDragDistance,
                 onOptionsMove: highlightOption,
                 onSlideEnd: finishOptionDrag,
                 onCancel: { hoveredOption = nil }
@@ -700,7 +558,7 @@ struct ToolDock: View {
                 .scaleEffect(isHovered ? 1.08 : 1)
                 .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isHovered)
 
-            PencilTriggerView(
+            PencilTriggerView<WritingTool>(
                 onOptionsMove: highlightOption,
                 onOptionsEnd: finishOptionDrag,
                 onTap: {
@@ -734,7 +592,7 @@ struct ToolDock: View {
                 set: { if !$0, optionsTool == choice { closeOptions() } }
             ),
             attachmentAnchor: .rect(.bounds),
-            arrowEdge: dock.isVertical ? .top : dock.popoverEdge
+            arrowEdge: dock.isVertical ? .top : popoverEdge
         ) {
             toolOptionsPopover(for: choice)
                 .presentationCompactAdaptation(.popover)
@@ -835,12 +693,13 @@ struct ToolDock: View {
     }
 
     private func undoRedoButton(_ icon: String, title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
-        let hitWidth: CGFloat = dock.isVertical ? 60 : 46
-        let hitHeight: CGFloat = dock.isVertical ? 46 : 60
+        let hitWidth = dockingSize(from: dock.isVertical ? 60 : 46, to: Self.topBarButtonSide)
+        let hitHeight = dockingSize(from: dock.isVertical ? 46 : 60, to: Self.topBarButtonSide)
+        let buttonSide = dockingSize(from: 44, to: Self.topBarButtonSide)
         return Image(systemName: icon)
-            .font(.system(size: 19, weight: .medium))
+            .font(.system(size: dockingSize(from: 19, to: 18), weight: .medium))
             .foregroundStyle(Color.primary)
-            .frame(width: 44, height: 44)
+            .frame(width: buttonSide, height: buttonSide)
             .opacity(enabled ? 1 : 0.34)
             .overlay {
                 Button(action: action) {
@@ -858,6 +717,7 @@ struct ToolDock: View {
             .accessibilityAction {
                 if enabled { action() }
             }
+            .rotationEffect(-toolbarRotation)
     }
 
     private struct SnapButtonStyle: ButtonStyle {
@@ -891,14 +751,14 @@ struct ToolDock: View {
     }
 }
 
-private struct PencilTriggerView: UIViewRepresentable {
+struct PencilTriggerView<Choice: Hashable>: UIViewRepresentable {
     var enableForcePress = true
     var slideDistance: CGFloat = 12
     var onTouchDown: (() -> Void)? = nil
-    var toolForGlobalPoint: ((CGPoint) -> WritingTool?)? = nil
-    var isGlobalPointOverTool: ((CGPoint, WritingTool) -> Bool)? = nil
-    var onHoverToolChange: ((WritingTool?) -> Void)? = nil
-    var onHoverHoldTool: ((WritingTool) -> Void)? = nil
+    var toolForGlobalPoint: ((CGPoint) -> Choice?)? = nil
+    var isGlobalPointOverTool: ((CGPoint, Choice) -> Bool)? = nil
+    var onHoverToolChange: ((Choice?) -> Void)? = nil
+    var onHoverHoldTool: ((Choice) -> Void)? = nil
     var onOptionsMove: ((CGPoint) -> Void)? = nil
     var onOptionsEnd: ((CGPoint, Bool) -> Void)? = nil
     var onSlideEnd: ((CGPoint, Bool) -> Void)? = nil
@@ -906,17 +766,17 @@ private struct PencilTriggerView: UIViewRepresentable {
     var onForceOrLongPress: (() -> Void)? = nil
     var onCancel: (() -> Void)? = nil
 
-    func makeUIView(context: Context) -> PencilPressControl {
-        let control = PencilPressControl()
+    func makeUIView(context: Context) -> PencilPressControl<Choice> {
+        let control = PencilPressControl<Choice>()
         apply(to: control)
         return control
     }
 
-    func updateUIView(_ view: PencilPressControl, context: Context) {
+    func updateUIView(_ view: PencilPressControl<Choice>, context: Context) {
         apply(to: view)
     }
 
-    private func apply(to view: PencilPressControl) {
+    private func apply(to view: PencilPressControl<Choice>) {
         view.enableForcePress = enableForcePress
         view.slideDistance = slideDistance
         view.onTouchDown = onTouchDown
@@ -933,16 +793,16 @@ private struct PencilTriggerView: UIViewRepresentable {
     }
 }
 
-final class PencilPressControl: UIView {
-    static let optionDragDistance: CGFloat = 4
+final class PencilPressControl<Choice: Hashable>: UIView {
+    static var optionDragDistance: CGFloat { 4 }
 
     var enableForcePress = true
     var slideDistance: CGFloat = 12
     var onTouchDown: (() -> Void)?
-    var toolForGlobalPoint: ((CGPoint) -> WritingTool?)?
-    var isGlobalPointOverTool: ((CGPoint, WritingTool) -> Bool)?
-    var onHoverToolChange: ((WritingTool?) -> Void)?
-    var onHoverHoldTool: ((WritingTool) -> Void)?
+    var toolForGlobalPoint: ((CGPoint) -> Choice?)?
+    var isGlobalPointOverTool: ((CGPoint, Choice) -> Bool)?
+    var onHoverToolChange: ((Choice?) -> Void)?
+    var onHoverHoldTool: ((Choice) -> Void)?
     var onOptionsMove: ((CGPoint) -> Void)?
     var onOptionsEnd: ((CGPoint, Bool) -> Void)?
     var onSlideEnd: ((CGPoint, Bool) -> Void)?
@@ -955,7 +815,7 @@ final class PencilPressControl: UIView {
     private var optionsStart: CGPoint?
     private var didDragInOptions = false
     private var didSlideOut = false
-    private var currentHoverTool: WritingTool?
+    private var currentHoverTool: Choice?
     private var holdTask: Task<Void, Never>?
     private var hoverHoldTask: Task<Void, Never>?
     private let feedback = UIImpactFeedbackGenerator(style: .light)
@@ -1052,7 +912,7 @@ final class PencilPressControl: UIView {
         }
     }
 
-    private func scheduleHoverHold(for hovered: WritingTool) {
+    private func scheduleHoverHold(for hovered: Choice) {
         guard onHoverHoldTool != nil else { return }
         hoverHoldTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(420))

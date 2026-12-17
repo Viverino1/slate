@@ -1,8 +1,10 @@
 import CoreGraphics
 import Foundation
+import Observation
 import UIKit
 import UniformTypeIdentifiers
 
+@Observable
 final class HandwritingClipboard {
     static let shared = HandwritingClipboard()
 

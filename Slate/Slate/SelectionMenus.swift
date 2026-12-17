@@ -5,7 +5,7 @@ final class CanvasMenuModel {
     var selectionBox: CGRect?
     var selectionColor: InkColor?
     var hasRecolorableSelection = false
-    var canPaste = false
+    var canPaste: Bool { HandwritingClipboard.shared.hasInk }
     var canEditSelection = false
 }
 

@@ -137,6 +137,7 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
     private var colorTextures: [UUID: MTLTexture] = [:]
     private let textureCache: PDFTextureCache
     private let detailTileCache: PDFDetailTileCache
+    private weak var syncedSession: CanvasSession?
     private var prewarmedRevision = -1
 
     private var syncedRevision = -1
@@ -460,6 +461,16 @@ final class CanvasMetalView: MTKView, MTKViewDelegate {
 
     private func syncCaches(with frame: CanvasMetalFrame) {
         let session = frame.session
+        if syncedSession !== session {
+            syncedSession = session
+            prewarmedRevision = -1
+            syncedRevision = -1
+            syncedHiddenStrokes = []
+            indexedPenStrokes = []
+            penBatches = []
+            highlightBuffers = [:]
+            colorTextures = [:]
+        }
         if session.revision != prewarmedRevision {
             prewarmedRevision = session.revision
             let pagePayloads = session.pdfPages.filter { !$0.originalColor }.map { (ObjectIdentifier($0.storage), $0.pngData) }

@@ -604,13 +604,21 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
 
     func commitActiveViewport() {
         activeSession?.commitViewport()
+        if let document = activeDocument, let session = activeSession {
+            document.update(with: session, workbook: activeWorkbook)
+            document.save(to: document.fileURL, for: .forOverwriting) { [weak self] success in
+                if success {
+                    self?.rememberNote(document.fileURL)
+                }
+            }
+        }
         if let url = activeDocument?.fileURL {
             rememberNote(url)
         }
     }
 
     func hideSystemBar() {
-        editorPresentation?.showsSystemBar = false
+        editorPresentation?.systemBarProgress = 0
     }
 
     func documentBrowser(_ controller: UIDocumentBrowserViewController, didPickDocumentsAt urls: [URL]) {
@@ -635,6 +643,24 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
         }
     }
 
+    func newWorkbookFromToolbar() {
+        whenPresentable { [weak self] in self?.newWorkbook() }
+    }
+
+    private func whenPresentable(_ action: @escaping () -> Void, attempts: Int = 30) {
+        guard !isChangingDocument else { return }
+        let blocked = activeDocument == nil
+            ? presentedViewController != nil
+            : presentedViewController?.presentedViewController != nil
+        if !blocked {
+            action()
+        } else if attempts > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.whenPresentable(action, attempts: attempts - 1)
+            }
+        }
+    }
+
     func newNote() {
         guard canCreateNewNote else { return }
         presentNewNotePrompt { [weak self] name in
@@ -650,7 +676,7 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
     func newWorkbook() {
         guard canCreateNewNote else { return }
         let presenter = presentedViewController ?? self
-        let setup = WorkbookSetup { [weak self, weak presenter] name, workbook in
+        let setup = WorkbookSetup(onClose: { [weak presenter] in presenter?.dismiss(animated: true) }) { [weak self, weak presenter] name, workbook in
             guard let self, let presenter else { return }
             let title = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Workbook" : Self.sanitizedNoteName(name)
             presenter.dismiss(animated: true) { [weak self] in
@@ -663,7 +689,10 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
             }
         }
         let host = UIHostingController(rootView: setup)
-        host.modalPresentationStyle = .formSheet
+        host.modalPresentationStyle = .overFullScreen
+        host.modalTransitionStyle = .crossDissolve
+        host.view.backgroundColor = .clear
+        host.view.accessibilityViewIsModal = true
         presenter.present(host, animated: true)
     }
 
@@ -771,6 +800,9 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
             rememberNote(document.fileURL)
             let snapshot = document.snapshot
             let presentation = NoteEditorPresentation()
+            presentation.openDocument = { [weak self] in self?.closeNote() }
+            presentation.createWorkbook = { [weak self] in self?.newWorkbookFromToolbar() }
+            presentation.importDocument = { [weak self] in self?.presentPDFImporter() }
             editorPresentation = presentation
             let editor: UIViewController
             if let data = snapshot.workbook, data.problems.indices.contains(data.current) {
@@ -808,6 +840,9 @@ final class SlateBrowser: UIDocumentBrowserViewController, UIDocumentBrowserView
         hideSystemBar()
         isChangingDocument = true
         activeSession?.commitViewport()
+        if let session = activeSession {
+            document.update(with: session, workbook: activeWorkbook)
+        }
         presentedViewController?.view.isUserInteractionEnabled = false
         document.close { [weak self] success in
             guard let self else { return }

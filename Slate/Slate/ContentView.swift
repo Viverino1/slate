@@ -3,9 +3,12 @@ import UniformTypeIdentifiers
 
 @Observable
 final class NoteEditorPresentation {
-    var showsSystemBar = false
+    var systemBarProgress: CGFloat = 0
     var showsPDFImporter = false
     var importProgress: (completed: Int, total: Int)?
+    @ObservationIgnored var openDocument: (() -> Void)?
+    @ObservationIgnored var createWorkbook: (() -> Void)?
+    @ObservationIgnored var importDocument: (() -> Void)?
     fileprivate let surface = CanvasReference()
 
     var canImportPDF: Bool { !showsPDFImporter && importProgress == nil }
@@ -29,26 +32,80 @@ struct ContentView: View {
     @State private var importErrorMessage: String?
     @AppStorage(SlateApp.showFPSKey) private var showFPSCounter = false
 
-    private var showsSystemBar: Bool { presentation.showsSystemBar }
-    private var surface: CanvasReference { presentation.surface }
+    private static let systemBarHeight: CGFloat = 64
 
-    private var canvasSafeAreaEdges: Edge.Set {
-        showsSystemBar ? [.horizontal, .bottom] : .all
+    private var systemBarProgress: CGFloat {
+        presentation.systemBarProgress
     }
 
+    private var visibleProgress: CGFloat {
+        min(max(systemBarProgress, 0), 1)
+    }
+
+    private var showsSystemBar: Bool { systemBarProgress > 0.001 }
+    private var surface: CanvasReference { presentation.surface }
+
     private var canvasEdge: UnevenRoundedRectangle {
-        let radius: CGFloat = showsSystemBar ? 16 : 0
+        let radius: CGFloat = 30 * visibleProgress
         return UnevenRoundedRectangle(topLeadingRadius: radius, topTrailingRadius: radius)
     }
 
     var body: some View {
-        canvas
-            .statusBarHidden(!showsSystemBar)
-            .defersSystemGestures(on: showsSystemBar ? [] : .bottom)
+        GeometryReader { geometry in
+            editor(topInset: geometry.safeAreaInsets.top)
+        }
+        .statusBarHidden(true)
+        .defersSystemGestures(on: showsSystemBar ? [] : .bottom)
+    }
+
+    private func editor(topInset: CGFloat) -> some View {
+        ZStack(alignment: .top) {
+            Color(uiColor: .secondarySystemBackground).ignoresSafeArea()
+
+            SystemBarControls(
+                workbook: workbook,
+                menuModel: menuModel,
+                surface: surface,
+                canOpen: presentation.openDocument != nil,
+                canImport: presentation.importDocument != nil && presentation.canImportPDF,
+                onOpen: { presentation.openDocument?() },
+                onNewWorkbook: presentation.createWorkbook,
+                onImport: { presentation.importDocument?() }
+            )
+            .allowsHitTesting(showsSystemBar && systemBarProgress > 0.5)
+            .accessibilityHidden(!showsSystemBar)
+
+            canvas
+                .anchorPreference(key: EditorLayoutAnchors.self, value: .bounds) { [.canvas: $0] }
+                .padding(.top, (topInset + Self.systemBarHeight) * visibleProgress)
+                .ignoresSafeArea(.container)
+        }
+        .overlayPreferenceValue(EditorLayoutAnchors.self) { anchors in
+            GeometryReader { geometry in
+                ToolDock(
+                    tool: $tool,
+                    inkColor: $inkColor,
+                    inkWidth: cgFloatBinding($inkWidth, fallback: InkStroke.defaultWidth),
+                    highlighterColor: $highlighterColor,
+                    highlighterWidth: cgFloatBinding($highlighterWidth, fallback: InkStroke.defaultHighlighterWidth),
+                    eraserMode: $eraserMode,
+                    showsSizeOptions: showsSizeOptions,
+                    session: session,
+                    canvasFrame: anchors[.canvas].map { geometry[$0] } ?? CGRect(origin: .zero, size: geometry.size),
+                    topBarFrame: anchors[.toolbar].map { geometry[$0] },
+                    topBarProgress: visibleProgress,
+                    onShowTopBar: { setSystemBarVisible(true) }
+                ) { viewport in
+                    surface.fitViewport = viewport
+                    surface.canvas?.fitViewport = viewport
+                }
+            }
+        }
     }
 
     private var canvas: some View {
-        WritingSurface(
+        let answerKeyWorkbook = workbook.flatMap { $0.panel == nil && !$0.isMigrating ? $0 : nil }
+        return WritingSurface(
             session: session,
             tool: tool,
             inkColor: inkColor,
@@ -59,53 +116,30 @@ struct ContentView: View {
                 : InkStroke.defaultHighlighterWidth,
             eraserMode: eraserMode,
             revision: session.revision,
-            setSystemBarVisible: setSystemBarVisible,
+            systemBarProgress: visibleProgress,
+            onSystemBarDrag: handleSystemBarDrag,
+            onNavigateProblem: { forward in
+                guard let workbook else { return }
+                if forward { workbook.next() } else { workbook.previous() }
+            },
+            onShowAnswerKey: answerKeyWorkbook.map { $0.viewSolution },
             reference: surface,
             menuModel: menuModel,
             workbookFocus: workbook?.focus
         )
         .clipShape(canvasEdge)
-        .ignoresSafeArea(.container, edges: canvasSafeAreaEdges)
-        .background {
-            if showsSystemBar {
-                Color(uiColor: .secondarySystemBackground).ignoresSafeArea()
-            }
-        }
         .overlay(alignment: .top) {
-            if showsSystemBar {
-                Color.clear
-                    .frame(height: 18)
-                    .glassEffect(.clear, in: canvasEdge)
-                    .mask {
-                        LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                    }
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                    .transition(.opacity)
-            }
+            CanvasTopBorder(radius: 30 * visibleProgress)
+                .stroke(Color.primary.opacity(0.16 * visibleProgress), lineWidth: 1)
+                .frame(height: max(1, 30 * visibleProgress))
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
         .accessibilityAction(named: Text(showsSystemBar ? "Hide Status Bar" : "Show Status Bar")) {
             setSystemBarVisible(!showsSystemBar)
         }
         .overlay {
             CanvasOverlaysView(menuModel: menuModel, reference: surface)
-                .ignoresSafeArea(.container, edges: canvasSafeAreaEdges)
-        }
-        .overlay {
-            ToolDock(
-                tool: $tool,
-                inkColor: $inkColor,
-                inkWidth: cgFloatBinding($inkWidth, fallback: InkStroke.defaultWidth),
-                highlighterColor: $highlighterColor,
-                highlighterWidth: cgFloatBinding($highlighterWidth, fallback: InkStroke.defaultHighlighterWidth),
-                eraserMode: $eraserMode,
-                showsSizeOptions: showsSizeOptions,
-                session: session,
-                workbook: workbook
-            ) { viewport in
-                surface.fitViewport = viewport
-                surface.canvas?.fitViewport = viewport
-            }
         }
         .overlay(alignment: .topLeading) {
             if showFPSCounter {
@@ -155,8 +189,23 @@ struct ContentView: View {
     }
 
     private func setSystemBarVisible(_ isVisible: Bool) {
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.24)) {
-            presentation.showsSystemBar = isVisible
+        animateSystemBar(to: isVisible ? 1 : 0)
+    }
+
+    private func animateSystemBar(to progress: CGFloat) {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 1)) {
+            presentation.systemBarProgress = progress
+        }
+    }
+
+    private func handleSystemBarDrag(progress: CGFloat, phase: SystemBarDragPhase) {
+        switch phase {
+        case .changed:
+            presentation.systemBarProgress = progress
+        case .ended:
+            setSystemBarVisible(progress > 0.5)
+        case .cancelled:
+            animateSystemBar(to: progress)
         }
     }
 
@@ -198,6 +247,284 @@ struct ContentView: View {
                 }
             }
         }
+    }
+}
+
+private struct EditorLayoutAnchors: PreferenceKey {
+    enum Region: Hashable { case canvas, toolbar }
+
+    static var defaultValue: [Region: Anchor<CGRect>] { [:] }
+
+    static func reduce(value: inout [Region: Anchor<CGRect>], nextValue: () -> [Region: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+private struct ProblemSelector: View {
+    let workbook: WorkbookSession
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Namespace private var selection
+    @State private var browsing: Int?
+
+    private var primaryInk: Color { Color(uiColor: InkColor.adaptive.uiColor(dark: colorScheme == .dark)) }
+    private var selected: Int { browsing ?? workbook.index }
+
+    var body: some View {
+        let count = workbook.problems.count
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 6), spacing: 6) {
+                    ForEach(0..<count, id: \.self) { index in
+                        let hasParts = workbook.partCount(for: index) > 1
+                        cell("\(index + 1)", selected: index == selected, dot: hasParts) {
+                            if hasParts {
+                                withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                                    browsing = index
+                                }
+                            } else {
+                                jump(index)
+                            }
+                        }
+                        .accessibilityLabel(workbook.problems[index].question.title)
+                        .accessibilityHint(hasParts ? "Shows parts" : "Opens problem")
+                        .popover(isPresented: Binding(
+                            get: { browsing == index },
+                            set: { if !$0 && browsing == index { browsing = nil } }
+                        )) {
+                            partSelector(for: index)
+                                .presentationCompactAdaptation(.popover)
+                        }
+                        .id(index)
+                    }
+                }
+            }
+            .frame(height: CGFloat(max(1, min(5, (count + 5) / 6))) * 50 - 6)
+            .scrollBounceBehavior(.basedOnSize)
+            .onAppear { proxy.scrollTo(workbook.index, anchor: .center) }
+        }
+        .frame(width: 308)
+        .padding(14)
+    }
+
+    private func partSelector(for index: Int) -> some View {
+        let count = workbook.partCount(for: index)
+        let columns = min(count, 7)
+        return LazyVGrid(columns: Array(repeating: GridItem(.fixed(44), spacing: 0), count: columns), spacing: 2) {
+            ForEach(0..<count, id: \.self) { part in
+                let letter = workbook.partLabel(for: part)
+                cell(letter, isPart: true, selected: index == workbook.index && part == workbook.part) {
+                    jump(index, part: part)
+                }
+                .accessibilityLabel("Problem \(index + 1), part \(letter)")
+            }
+        }
+        .frame(width: CGFloat(columns) * 44)
+        .padding(10)
+    }
+
+    private func cell(_ label: String, isPart: Bool = false, selected: Bool, dot: Bool = false,
+                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 18, weight: selected ? .semibold : .regular, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(selected ? primaryInk : Color.primary.opacity(0.8))
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .overlay(alignment: .bottom) {
+                    if dot {
+                        Circle()
+                            .fill(selected ? primaryInk : Color.secondary.opacity(0.55))
+                            .frame(width: 3, height: 3)
+                            .padding(.bottom, 6)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .background {
+                    if selected {
+                        Circle()
+                            .fill(.clear)
+                            .frame(width: 40, height: 40)
+                            .glassEffect(.regular.tint(primaryInk.opacity(0.16)).interactive(), in: .circle)
+                            .matchedGeometryEffect(id: isPart ? "part" : "problem", in: selection)
+                    }
+                }
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func jump(_ index: Int, part: Int? = nil) {
+        dismiss()
+        workbook.open(index, part: part)
+    }
+}
+
+private struct SystemBarControls: View {
+    let workbook: WorkbookSession?
+    let menuModel: CanvasMenuModel
+    let surface: CanvasReference
+    let canOpen: Bool
+    let canImport: Bool
+    let onOpen: () -> Void
+    let onNewWorkbook: (() -> Void)?
+    let onImport: () -> Void
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            controlRow.fixedSize(horizontal: true, vertical: false)
+            ScrollView(.horizontal) {
+                controlRow
+            }
+            .scrollIndicators(.hidden)
+            .frame(height: 44)
+        }
+        .padding(.top, 14)
+    }
+
+    private var controlRow: some View {
+        HStack(spacing: 10) {
+            control("Open", symbol: "folder", enabled: canOpen, action: onOpen)
+            control("New Workbook", symbol: "book.closed", enabled: onNewWorkbook != nil) { onNewWorkbook?() }
+            control("Import", symbol: "square.and.arrow.down", enabled: canImport, action: onImport)
+
+            sectionDivider
+            Color.clear
+                .frame(width: ToolDock.topBarWidth, height: 36)
+                .anchorPreference(key: EditorLayoutAnchors.self, value: .bounds) { [.toolbar: $0] }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+
+            if let workbook {
+                sectionDivider
+                navigationControls(workbook)
+            }
+
+            sectionDivider
+            editingControls
+        }
+    }
+
+    private var sectionDivider: some View {
+        Rectangle()
+            .fill(.primary.opacity(0.12))
+            .frame(width: 1, height: 24)
+            .accessibilityHidden(true)
+    }
+
+    private var editingControls: some View {
+        HStack(spacing: 4) {
+            control("Cut", symbol: "scissors", enabled: menuModel.canEditSelection) {
+                surface.canvas?.cutSelection()
+            }
+            control("Copy", symbol: "doc.on.doc", enabled: menuModel.canEditSelection) {
+                surface.canvas?.copySelection()
+            }
+            control("Paste", symbol: "doc.on.clipboard", enabled: menuModel.canPaste) {
+                surface.canvas?.pasteAtViewportCenter()
+            }
+            control("Delete", symbol: "trash", enabled: menuModel.canEditSelection) {
+                surface.canvas?.deleteSelection()
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Editing")
+    }
+
+    private func navigationControls(_ workbook: WorkbookSession) -> some View {
+        HStack(spacing: 0) {
+            navChevron("chevron.left", title: "Previous", enabled: workbook.canGoBack, action: workbook.previous)
+            problemMenuLabel(workbook)
+            navChevron("chevron.right", title: "Next", enabled: workbook.canGoNext, action: workbook.next)
+        }
+    }
+
+    private func navChevron(
+        _ icon: String,
+        title: String,
+        enabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(Color.primary)
+                .frame(width: 36, height: 36)
+                .contentShape(.rect)
+                .opacity(enabled ? 1 : 0.3)
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(title)
+    }
+
+    @State private var showingProblems = false
+
+    private func problemMenuLabel(_ workbook: WorkbookSession) -> some View {
+        Button {
+            showingProblems = true
+        } label: {
+            Text("\(workbook.index + 1)\(workbook.partLabel)")
+                .font(.system(size: 18, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(Color.primary)
+                .frame(width: 54, height: 36)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Problem \(workbook.index + 1), part \(workbook.partLabel)")
+        .popover(isPresented: $showingProblems, arrowEdge: .top) {
+            ProblemSelector(workbook: workbook)
+                .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private func control(_ title: String, symbol: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            icon(symbol, enabled: enabled)
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(title)
+    }
+
+    private func icon(_ symbol: String, enabled: Bool) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 18, weight: .medium))
+            .foregroundStyle(Color.primary)
+            .frame(width: 36, height: 36)
+            .contentShape(.rect)
+            .opacity(enabled ? 1 : 0.3)
+    }
+}
+
+private struct CanvasTopBorder: Shape {
+    var radius: CGFloat = 30
+
+    func path(in rect: CGRect) -> Path {
+        let radius = min(max(radius, 0), min(rect.width / 2, rect.height))
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + radius))
+        path.addArc(
+            center: CGPoint(x: rect.minX + radius, y: rect.minY + radius),
+            radius: radius,
+            startAngle: .degrees(180),
+            endAngle: .degrees(270),
+            clockwise: false
+        )
+        path.addLine(to: CGPoint(x: rect.maxX - radius, y: rect.minY))
+        path.addArc(
+            center: CGPoint(x: rect.maxX - radius, y: rect.minY + radius),
+            radius: radius,
+            startAngle: .degrees(270),
+            endAngle: .degrees(360),
+            clockwise: false
+        )
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        return path
     }
 }
 
@@ -327,7 +654,10 @@ private struct WritingSurface: UIViewRepresentable {
     let highlighterWidth: CGFloat
     let eraserMode: EraserMode
     let revision: Int
-    let setSystemBarVisible: (Bool) -> Void
+    let systemBarProgress: CGFloat
+    let onSystemBarDrag: (CGFloat, SystemBarDragPhase) -> Void
+    let onNavigateProblem: (Bool) -> Void
+    let onShowAnswerKey: (() -> Void)?
     let reference: CanvasReference
     let menuModel: CanvasMenuModel
     let workbookFocus: WorkbookFocus?
@@ -340,7 +670,10 @@ private struct WritingSurface: UIViewRepresentable {
         canvas.inkWidth = inkWidth
         canvas.highlighterColor = highlighterColor
         canvas.highlighterWidth = highlighterWidth
-        canvas.onSetSystemBarVisible = setSystemBarVisible
+        canvas.systemBarProgress = systemBarProgress
+        canvas.onSystemBarDrag = onSystemBarDrag
+        canvas.onNavigateProblem = onNavigateProblem
+        canvas.onShowAnswerKey = onShowAnswerKey
         canvas.fitViewport = reference.fitViewport
         canvas.menuModel = menuModel
         canvas.setWorkbookFocus(workbookFocus)
@@ -356,7 +689,10 @@ private struct WritingSurface: UIViewRepresentable {
         view.inkWidth = inkWidth
         view.highlighterColor = highlighterColor
         view.highlighterWidth = highlighterWidth
-        view.onSetSystemBarVisible = setSystemBarVisible
+        view.systemBarProgress = systemBarProgress
+        view.onSystemBarDrag = onSystemBarDrag
+        view.onNavigateProblem = onNavigateProblem
+        view.onShowAnswerKey = onShowAnswerKey
         view.fitViewport = reference.fitViewport
         view.menuModel = menuModel
         view.setWorkbookFocus(workbookFocus)

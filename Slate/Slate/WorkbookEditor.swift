@@ -27,20 +27,20 @@ final class WorkbookSession {
     private(set) var isMigrating = false
     private(set) var headerBottomY: CGFloat?
     var importFailure: String?
-    var panel: WorkbookPanel?
-    var answerButtonFrame: CGRect?
+    private(set) var panel: WorkbookPanel?
     private var recentCanvases: [(index: Int, canvas: CanvasSession)] = []
 
     init(data: WorkbookData) {
         var loaded = data
-        loaded.current = 0
-        loaded.currentParts = [:]
+        if !loaded.problems.indices.contains(loaded.current) {
+            loaded.current = 0
+        }
         let needsMigration = Self.needsMigration(loaded)
         self.data = loaded
-        canvas = CanvasSession(snapshot: loaded.drawings[0] ?? DrawingSnapshot())
+        canvas = CanvasSession(snapshot: loaded.drawings[loaded.current] ?? DrawingSnapshot())
+        panel = loaded.answerKeyOpen == true ? .solution : nil
         bindCanvas()
         configureCurrentCanvas()
-        requestFocus()
         if needsMigration { migrateLegacyWorkbook() }
     }
 
@@ -53,6 +53,7 @@ final class WorkbookSession {
     var snapshot: WorkbookData {
         var updated = data
         updated.drawings[data.current] = canvas.snapshot
+        updated.answerKeyOpen = panel == .solution
         updated.layoutVersion = Self.layoutVersion
         return updated
     }
@@ -130,10 +131,16 @@ final class WorkbookSession {
 
     func retryMigration() { migrateLegacyWorkbook() }
 
-    func viewSolution() { panel = .solution }
+    func viewSolution() {
+        guard panel != .solution else { return }
+        panel = .solution
+        didEdit?()
+    }
 
-    func toggleSolution() {
-        panel = panel == .solution ? nil : .solution
+    func closeSolution() {
+        guard panel != nil else { return }
+        panel = nil
+        didEdit?()
     }
 
     func open(_ index: Int, part: Int? = nil) {
@@ -285,9 +292,7 @@ struct WorkbookEditor: View {
     let presentation: NoteEditorPresentation
     @State private var panelOrigin: CGPoint?
     @State private var panelSize = CGSize(width: 400, height: 340)
-    @State private var answerKeyShown = false
-    @State private var answerKeyProgress: CGFloat = 0
-    @State private var answerKeyHideTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let panelMargin: CGFloat = 10
     private static let cornerRadius: CGFloat = 24
@@ -304,45 +309,7 @@ struct WorkbookEditor: View {
 
     var body: some View {
         ContentView(session: workbook.canvas, presentation: presentation, workbook: workbook)
-            .overlay {
-                if answerKeyShown {
-                    GeometryReader { geometry in
-                        let container = geometry.size
-                        let aspect = answerAspectRatio
-                        let committedSize = clampedSize(panelSize, aspect: aspect, in: container)
-                        let defaultOrigin = CGPoint(
-                            x: container.width - committedSize.width - 16,
-                            y: container.height - committedSize.height - 76
-                        )
-                        let committedOrigin = clampedOrigin(panelOrigin ?? defaultOrigin, size: committedSize, in: container)
-                        let panelRect = CGRect(origin: committedOrigin, size: committedSize)
-                        let overlayOrigin = geometry.frame(in: .global).origin
-                        let buttonRect = workbook.answerButtonFrame.map { frame in
-                            CGRect(x: frame.minX - overlayOrigin.x, y: frame.minY - overlayOrigin.y,
-                                   width: frame.width, height: frame.height)
-                        }
-                        let progress = min(max(answerKeyProgress, 0), 1)
-                        let animatedRect = interpolatedRect(from: buttonRect, to: panelRect, progress: progress)
-                        let startSide = min(buttonRect?.width ?? panelRect.width,
-                                            buttonRect?.height ?? panelRect.height)
-                        let radius = startSide / 2 + (Self.cornerRadius - startSide / 2) * progress
-                        let interactionEnabled = workbook.panel == .solution && progress >= 0.999
-                        floatingAnswerKey(
-                            size: animatedRect.size,
-                            radius: radius,
-                            container: container,
-                            committedOrigin: committedOrigin,
-                            committedSize: committedSize,
-                            aspectRatio: aspect,
-                            interactionEnabled: interactionEnabled
-                        )
-                        .frame(width: animatedRect.width, height: animatedRect.height)
-                        .position(x: animatedRect.midX, y: animatedRect.midY)
-                        .opacity(0.25 + 0.75 * progress)
-                        .allowsHitTesting(interactionEnabled)
-                    }
-                }
-            }
+            .overlay { answerKeyOverlay }
             .overlay {
                 if workbook.isMigrating {
                     ZStack {
@@ -372,58 +339,103 @@ struct WorkbookEditor: View {
             } message: {
                 Text(workbook.importFailure ?? "")
             }
-            .onChange(of: workbook.panel, initial: true) { _, panel in
-                handlePanelChange(panel)
-            }
     }
 
-    private func floatingAnswerKey(
-        size: CGSize,
-        radius: CGFloat,
-        container: CGSize,
-        committedOrigin: CGPoint,
-        committedSize: CGSize,
-        aspectRatio: CGFloat,
-        interactionEnabled: Bool
-    ) -> some View {
-        answerKeyContent
-            .frame(width: size.width, height: size.height)
-            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay {
-                AnswerKeyGestureView(
-                    origin: Binding(
-                        get: { panelOrigin ?? committedOrigin },
-                        set: { panelOrigin = $0 }
-                    ),
-                    size: Binding(
-                        get: { committedSize },
-                        set: { panelSize = $0 }
-                    ),
-                    container: container,
-                    aspectRatio: aspectRatio,
-                    minimumSize: Self.minimumSize,
-                    margin: Self.panelMargin,
-                    isEnabled: interactionEnabled
-                )
-            }
-            .overlay(alignment: .topTrailing) {
-                Button {
-                    workbook.panel = nil
-                } label: {
-                    Image(systemName: "minus")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(Color.black.opacity(0.8))
-                        .frame(width: 34, height: 34)
-                        .background {
-                            Circle().fill(Color.black.opacity(0.08))
-                        }
-                        .contentShape(.circle)
+    private var answerKeyOverlay: some View {
+        GeometryReader { geometry in
+            let container = geometry.size
+            let aspect = answerAspectRatio
+            let size = clampedSize(panelSize, aspect: aspect, in: container)
+            let defaultOrigin = CGPoint(x: container.width - size.width - 16,
+                                        y: container.height - size.height - 76)
+            let origin = clampedOrigin(panelOrigin ?? defaultOrigin, size: size, in: container)
+            let panel = CGRect(origin: origin, size: size)
+            let launchY = container.height / 2
+            let warpTop = min(panel.minY, launchY - 1)
+            let warpBounds = CGRect(x: panel.minX, y: warpTop,
+                                    width: container.width - panel.minX,
+                                    height: max(panel.maxY, launchY + 1) - warpTop)
+            let localPanel = panel.offsetBy(dx: -warpBounds.minX, dy: -warpBounds.minY)
+
+            ZStack {
+                ZStack {
+                    if workbook.panel == .solution {
+                        answerKeyContent
+                            .frame(width: size.width, height: size.height)
+                            .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius))
+                            .overlay(alignment: .topTrailing) {
+                                minimizeIcon
+                                    .padding(8)
+                                    .accessibilityHidden(true)
+                            }
+                            .position(x: localPanel.midX, y: localPanel.midY)
+                            .frame(width: warpBounds.width, height: warpBounds.height)
+                            .transition(answerKeyTransition(
+                                panel: localPanel,
+                                layerSize: warpBounds.size,
+                                launchY: launchY - warpBounds.minY
+                            ))
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Minimize Answer Key")
-                .padding(8)
+                .frame(width: warpBounds.width, height: warpBounds.height)
+                .position(x: warpBounds.midX, y: warpBounds.midY)
+
+                if workbook.panel == .solution {
+                    answerKeyControls(panel: panel, container: container, aspect: aspect)
+                        .position(x: panel.midX, y: panel.midY)
+                        .transition(.identity)
+                }
             }
+            .frame(width: container.width, height: container.height)
+        }
+        .animation(.easeInOut(duration: reduceMotion ? 0.2 : 0.42), value: workbook.panel)
+    }
+
+    private func answerKeyTransition(panel: CGRect, layerSize: CGSize, launchY: CGFloat) -> AnyTransition {
+        if reduceMotion { return .opacity }
+        return .modifier(
+            active: AnswerKeyWarp(panel: panel, layerSize: layerSize, launchY: launchY, progress: 0),
+            identity: AnswerKeyWarp(panel: panel, layerSize: layerSize, launchY: launchY, progress: 1)
+        )
+    }
+
+    private var minimizeIcon: some View {
+        Image(systemName: "minus")
+            .font(.system(size: 15, weight: .bold))
+            .foregroundStyle(Color.black.opacity(0.8))
+            .frame(width: 34, height: 34)
+            .background(Circle().fill(Color.black.opacity(0.08)))
+    }
+
+    private func answerKeyControls(panel: CGRect, container: CGSize, aspect: CGFloat) -> some View {
+        AnswerKeyGestureView(
+            origin: Binding(
+                get: { panelOrigin ?? panel.origin },
+                set: { panelOrigin = $0 }
+            ),
+            size: Binding(
+                get: { panel.size },
+                set: { panelSize = $0 }
+            ),
+            container: container,
+            aspectRatio: aspect,
+            minimumSize: Self.minimumSize,
+            margin: Self.panelMargin,
+            isEnabled: true
+        )
+        .frame(width: panel.width, height: panel.height)
+        .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius))
+        .contentShape(RoundedRectangle(cornerRadius: Self.cornerRadius))
+        .overlay(alignment: .topTrailing) {
+            Button(action: workbook.closeSolution) {
+                Color.clear
+                    .frame(width: 34, height: 34)
+                    .contentShape(.circle)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Minimize Answer Key")
+            .padding(8)
+        }
     }
 
     @ViewBuilder private var answerKeyContent: some View {
@@ -459,43 +471,6 @@ struct WorkbookEditor: View {
             .background(Color.white)
     }
 
-    private func handlePanelChange(_ panel: WorkbookPanel?) {
-        answerKeyHideTask?.cancel()
-        if panel == .solution {
-            let animation = Animation.spring(response: 0.38, dampingFraction: 0.82)
-            if answerKeyShown {
-                withAnimation(animation) { answerKeyProgress = 1 }
-            } else {
-                answerKeyShown = true
-                answerKeyProgress = 0
-                DispatchQueue.main.async {
-                    withAnimation(animation) { answerKeyProgress = 1 }
-                }
-            }
-        } else if answerKeyShown {
-            withAnimation(.easeIn(duration: 0.2)) {
-                answerKeyProgress = 0
-            }
-            answerKeyHideTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(220))
-                guard !Task.isCancelled, workbook.panel == nil else { return }
-                answerKeyShown = false
-            }
-        }
-    }
-
-    private func interpolatedRect(from start: CGRect?, to end: CGRect, progress: CGFloat) -> CGRect {
-        guard let start, progress < 1 else { return end }
-        let t = min(max(progress, 0), 1)
-        let center = CGPoint(
-            x: start.midX + (end.midX - start.midX) * t,
-            y: start.midY + (end.midY - start.midY) * t
-        )
-        let width = start.width + (end.width - start.width) * t
-        let height = start.height + (end.height - start.height) * t
-        return CGRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height)
-    }
-
     private func clampedSize(_ size: CGSize, aspect: CGFloat, in container: CGSize) -> CGSize {
         let safeAspect = max(aspect.isFinite && aspect > 0 ? aspect : 1, 0.01)
         let margin = Self.panelMargin
@@ -512,6 +487,30 @@ struct WorkbookEditor: View {
         return CGPoint(
             x: min(max(origin.x, margin), max(margin, container.width - size.width - margin)),
             y: min(max(origin.y, margin), max(margin, container.height - size.height - margin))
+        )
+    }
+}
+
+private struct AnswerKeyWarp: ViewModifier, Animatable {
+    let panel: CGRect
+    let layerSize: CGSize
+    let launchY: CGFloat
+    var progress: Double
+
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content.layerEffect(
+            ShaderLibrary.answerKeyWarp(
+                .float4(Float(panel.minX), Float(panel.minY), Float(panel.width), Float(panel.height)),
+                .float2(Float(layerSize.width), Float(launchY)),
+                .float(Float(progress))
+            ),
+            maxSampleOffset: layerSize,
+            isEnabled: progress < 1
         )
     }
 }
@@ -816,122 +815,212 @@ private enum WorkbookObjectRenderer {
 }
 
 struct WorkbookSetup: View {
+    let onClose: () -> Void
     let create: (String, WorkbookData) -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var title = ""
-    @State private var worksheet: URL?
-    @State private var key: URL?
-    @State private var selectingWorksheet = true
+
+    @State private var files: [URL] = []
     @State private var choosing = false
-    @State private var importing = false
     @State private var failure: String?
-    @State private var prepared: WorkbookData?
-    @State private var progress = "Reading PDFs on-device…"
-    @State private var importTask: Task<WorkbookData, Error>?
+    @State private var progress = "Reading PDFs…"
+    @State private var importTask: Task<Void, Never>?
+
+    private var importing: Bool { importTask != nil }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                TextField("Workbook name", text: $title)
-                Button {
-                    selectingWorksheet = true
-                    choosing = true
-                } label: {
-                    LabeledContent("Problem Set", value: worksheet?.lastPathComponent ?? "Choose PDF")
-                }
-                Button {
-                    selectingWorksheet = false
-                    choosing = true
-                } label: {
-                    LabeledContent("Answer Key", value: key?.lastPathComponent ?? "Choose PDF")
-                }
-                if importing { ProgressView(progress) }
-                if let prepared {
-                    let matched = prepared.problems.count { $0.solution != nil }
-                    LabeledContent("Problems", value: String(prepared.problems.count))
-                    LabeledContent("Matched solutions", value: "\(matched) of \(prepared.problems.count)")
-                    NavigationLink("Review Matches") { matchReview }
-                }
-                if let failure { Text(failure).foregroundStyle(.red) }
+        ZStack {
+            Color.black.opacity(0.28).ignoresSafeArea()
+
+            ViewThatFits(in: .vertical) {
+                dialog.fixedSize(horizontal: false, vertical: true)
+                ScrollView { dialog.frame(maxWidth: .infinity) }
             }
-            .disabled(importing)
-            .navigationTitle("New Workbook")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        importTask?.cancel()
-                        dismiss()
+            .padding(20)
+        }
+        .fileImporter(isPresented: $choosing, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let selected): addFiles(selected)
+            case .failure(let error): failure = error.localizedDescription
+            }
+        }
+        .onDisappear { importTask?.cancel() }
+    }
+
+    private var dialog: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 12) {
+                    Text("New Workbook")
+                        .font(.title2.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 4)
+                    Button(action: close) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Color.primary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(.circle)
+                            .glassEffect(.regular.interactive(), in: .circle)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(importing ? "Cancel import" : "Close")
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(prepared == nil ? "Analyze" : "Create") {
-                        if var prepared {
-                            prepared.answerOptions = nil
-                            create(title, prepared)
-                        } else { analyze() }
+
+                Text("Select the problem set and its solutions in either order.")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.primary.opacity(0.78))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(spacing: 10) {
+                ForEach(files, id: \.self) { file in
+                    fileRow(file)
+                }
+                if importing {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(progress)
+                            .font(.subheadline)
+                            .foregroundStyle(Color.primary.opacity(0.78))
                     }
-                    .disabled(worksheet == nil || key == nil || importing)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 6)
+                } else if files.count < 2 {
+                    chooseFilesButton
+                } else if failure != nil {
+                    Button("Try Again", action: importWorkbook)
+                        .buttonStyle(.glass)
                 }
             }
-            .fileImporter(isPresented: $choosing, allowedContentTypes: [.pdf]) { result in
-                switch result {
-                case .success(let url):
-                    if selectingWorksheet { worksheet = url } else { key = url }
-                    prepared = nil
+
+            if let failure {
+                Label(failure, systemImage: "exclamationmark.circle")
+                    .font(.subheadline)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: 420)
+        .background(.background.opacity(0.76), in: .rect(cornerRadius: 30))
+        .glassEffect(.regular, in: .rect(cornerRadius: 30))
+        .accessibilityAction(.escape, close)
+    }
+
+    private var chooseFilesButton: some View {
+        Button {
+            choosing = true
+        } label: {
+            HStack(spacing: 13) {
+                Image(systemName: "folder")
+                    .font(.system(size: 19, weight: .medium))
+                    .frame(width: 42, height: 42)
+                    .background(Color.primary.opacity(0.08), in: .rect(cornerRadius: 12))
+                    .accessibilityHidden(true)
+
+                Text(files.isEmpty ? "Choose PDFs" : "Add Second PDF")
+                    .font(.body.weight(.semibold))
+
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(Color.primary)
+            .padding(10)
+            .padding(.trailing, 6)
+            .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 19))
+            .contentShape(.rect(cornerRadius: 19))
+            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 19))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func close() {
+        importTask?.cancel()
+        onClose()
+    }
+
+    private func fileRow(_ file: URL) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "doc")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(file.lastPathComponent)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 0)
+            if !importing {
+                Button {
+                    files.removeAll { $0 == file }
                     failure = nil
-                case .failure(let error): failure = error.localizedDescription
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(.rect)
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove \(file.lastPathComponent)")
             }
         }
-        .interactiveDismissDisabled(importing)
+        .padding(.leading, 16)
+        .padding(.trailing, 5)
+        .frame(minHeight: 54)
+        .glassEffect(.regular, in: .rect(cornerRadius: 18))
     }
 
-    private var matchReview: some View {
-        List {
-            if let prepared, let answers = prepared.answerOptions {
-                ForEach(prepared.problems.indices, id: \.self) { index in
-                    let problem = prepared.problems[index]
-                    Menu {
-                        Button("Unmatched") { self.prepared?.problems[index].solution = nil }
-                        ForEach(answers.indices, id: \.self) { answerIndex in
-                            let answer = answers[answerIndex]
-                            Button(answer.title) {
-                                self.prepared?.problems[index].solution = answer
-                            }
-                        }
-                    } label: {
-                        LabeledContent("\(index + 1). \(problem.question.title)", value: problem.solution?.title ?? "Unmatched")
-                    }
-                }
-            }
+    private func addFiles(_ selected: [URL]) {
+        guard !selected.isEmpty else { return }
+        var combined = files
+        for file in selected where !combined.contains(file) {
+            combined.append(file)
         }
-        .navigationTitle("Review Matches")
-    }
-
-    private func analyze() {
-        guard let worksheet, let key else { return }
-        importing = true
+        guard combined.count <= 2 else {
+            failure = "Choose two PDFs total."
+            return
+        }
+        guard combined.count > files.count else {
+            failure = "Choose a different PDF for the second file."
+            return
+        }
+        files = combined
         failure = nil
-        let updates = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let task = Task.detached(priority: .userInitiated) {
-            defer { updates.continuation.finish() }
-            return try WorkbookPDF.load(worksheet: worksheet, answerKey: key) { file, page, total in
-                updates.continuation.yield("\(file) · Page \(page) of \(total)")
+        if files.count == 2 { importWorkbook() }
+    }
+
+    private func importWorkbook() {
+        guard files.count == 2, !importing else { return }
+        let first = files[0]
+        let second = files[1]
+        failure = nil
+        progress = "Reading PDFs…"
+
+        importTask = Task {
+            let updates = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            let worker = Task.detached(priority: .userInitiated) {
+                defer { updates.continuation.finish() }
+                return try WorkbookPDF.load(first, second) { step, current, total in
+                    updates.continuation.yield("\(step) · \(current) of \(total)")
+                }
             }
-        }
-        importTask = task
-        Task {
-            for await status in updates.stream { progress = status }
-        }
-        Task {
-            defer { importing = false; importTask = nil }
-            do {
-                prepared = try await task.value
-            } catch is CancellationError {
-                return
-            } catch {
-                failure = error.localizedDescription
+            await withTaskCancellationHandler {
+                for await update in updates.stream { progress = update }
+                do {
+                    let result = try await worker.value
+                    try Task.checkCancellation()
+                    importTask = nil
+                    create(result.title, result.workbook)
+                } catch is CancellationError {
+                    importTask = nil
+                } catch {
+                    importTask = nil
+                    if !Task.isCancelled { failure = error.localizedDescription }
+                }
+            } onCancel: {
+                worker.cancel()
             }
         }
     }
