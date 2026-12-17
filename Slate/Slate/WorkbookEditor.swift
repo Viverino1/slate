@@ -100,16 +100,21 @@ final class WorkbookSession {
         canvas.setWorkbookContext(part: resolved, headerBottomY: headerBottomY)
     }
 
+    func destination(forward: Bool) -> (index: Int, part: Int)? {
+        guard forward ? canGoNext : canGoBack else { return nil }
+        let step = forward ? 1 : -1
+        if (0..<partCount).contains(part + step) { return (index, part + step) }
+        let target = index + step
+        let saved = data.currentParts?[target] ?? 0
+        return (target, min(max(0, saved), partCount(for: target) - 1))
+    }
+
     func next() {
-        guard canGoNext else { return }
-        if part + 1 < partCount { showPart(part + 1) }
-        else { open(index + 1) }
+        if let target = destination(forward: true) { open(target.index, part: target.part) }
     }
 
     func previous() {
-        guard canGoBack else { return }
-        if part > 0 { showPart(part - 1) }
-        else { open(index - 1) }
+        if let target = destination(forward: false) { open(target.index, part: target.part) }
     }
 
     private func requestFocus() {

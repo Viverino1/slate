@@ -3,6 +3,7 @@ import SwiftUI
 @Observable
 final class CanvasMenuModel {
     var selectionBox: CGRect?
+    var pastePoint: CGPoint?
     var selectionColor: InkColor?
     var hasRecolorableSelection = false
     var canPaste: Bool { HandwritingClipboard.shared.hasInk }
@@ -180,10 +181,8 @@ struct HighlighterColorCircles: View {
 struct LassoSelectionMenu: View {
     let selectedColor: InkColor?
     let showColorOptions: Bool
-    let canPaste: Bool
     let onSelectColor: (InkColor) -> Void
     let onCopy: () -> Void
-    let onPaste: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -200,7 +199,6 @@ struct LassoSelectionMenu: View {
                 GlassMenuDivider()
             }
             GlassIconButton(icon: "doc.on.doc", label: "Copy", action: onCopy)
-            GlassIconButton(icon: "doc.on.clipboard", label: "Paste", disabled: !canPaste, action: onPaste)
             GlassIconButton(icon: "trash", label: "Delete", action: onDelete)
         }
         .padding(.horizontal, 10)
@@ -223,7 +221,6 @@ private struct GlassMenuDivider: View {
 private struct GlassIconButton: View {
     let icon: String
     let label: String
-    var disabled = false
     let action: () -> Void
 
     var body: some View {
@@ -235,8 +232,6 @@ private struct GlassIconButton: View {
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .disabled(disabled)
-        .opacity(disabled ? 0.34 : 1)
         .accessibilityLabel(label)
     }
 }

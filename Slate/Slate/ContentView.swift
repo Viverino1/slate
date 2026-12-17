@@ -24,10 +24,24 @@ struct ContentView: View {
     @AppStorage("Toolbar Active Tool") private var tool: WritingTool = .pencil
     @AppStorage("Toolbar Ink Color") private var inkColor: InkColor = .adaptive
     @AppStorage("Toolbar Ink Width") private var inkWidth: Double = Double(InkStroke.defaultWidth)
-    @AppStorage("Toolbar Highlighter Color") private var highlighterColor: HighlighterColor = .yellow
+    @AppStorage("Toolbar Highlighter Color") private var highlighterColor: HighlighterColor = .green
     @AppStorage("Toolbar Highlighter Width") private var highlighterWidth: Double = Double(InkStroke.defaultHighlighterWidth)
     @AppStorage("Toolbar Eraser Mode") private var eraserMode: EraserMode = .object
     @AppStorage(SlateApp.showSizeOptionsKey) private var showsSizeOptions = false
+    private struct SwipePreview {
+        let label: String
+        let forward: Bool
+        let progress: CGFloat
+        var arrival: UUID?
+
+        // Track the drag up to the navigation threshold, then add elastic travel.
+        var inset: CGFloat {
+            let extra = max(0, progress - 1)
+            return 18 - 84 * max(0, 1 - progress) + 88 * extra / (extra + 2)
+        }
+    }
+
+    @State private var swipePreview: SwipePreview?
     @State private var menuModel = CanvasMenuModel()
     @State private var importErrorMessage: String?
     @AppStorage(SlateApp.showFPSKey) private var showFPSCounter = false
@@ -101,6 +115,32 @@ struct ContentView: View {
                 }
             }
         }
+        .overlay {
+            if let preview = swipePreview {
+                HStack(spacing: 8) {
+                    if !preview.forward { Image(systemName: "chevron.left") }
+                    Text(preview.label).monospacedDigit()
+                    if preview.forward { Image(systemName: "chevron.right") }
+                }
+                .font(.system(size: 17, weight: .semibold, design: .rounded))
+                .padding(.horizontal, 18)
+                .frame(height: 44)
+                .glassEffect(.regular, in: .capsule)
+                .opacity(0.45 + 0.55 * min(1, preview.progress))
+                .offset(x: (preview.forward ? -1 : 1) * (reduceMotion ? 18 : preview.inset))
+                .frame(maxWidth: .infinity, alignment: preview.forward ? .trailing : .leading)
+                .environment(\.layoutDirection, .leftToRight)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .transition(reduceMotion ? .opacity : .offset(x: preview.forward ? 110 : -110).combined(with: .opacity))
+                .task(id: preview.arrival) {
+                    guard let id = preview.arrival else { return }
+                    do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                    guard swipePreview?.arrival == id else { return }
+                    withAnimation(.easeOut(duration: 0.18)) { swipePreview = nil }
+                }
+            }
+        }
     }
 
     private var canvas: some View {
@@ -118,10 +158,7 @@ struct ContentView: View {
             revision: session.revision,
             systemBarProgress: visibleProgress,
             onSystemBarDrag: handleSystemBarDrag,
-            onNavigateProblem: { forward in
-                guard let workbook else { return }
-                if forward { workbook.next() } else { workbook.previous() }
-            },
+            onProblemSwipe: handleProblemSwipe,
             onShowAnswerKey: answerKeyWorkbook.map { $0.viewSolution },
             reference: surface,
             menuModel: menuModel,
@@ -195,6 +232,48 @@ struct ContentView: View {
     private func animateSystemBar(to progress: CGFloat) {
         withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 1)) {
             presentation.systemBarProgress = progress
+        }
+    }
+
+    private func handleProblemSwipe(_ event: ProblemSwipe) {
+        guard let workbook else { return }
+        let forward: Bool
+        let progress: CGFloat
+        switch event {
+        case .dragging(let direction, let fraction):
+            forward = direction
+            progress = fraction
+        case .navigate(let direction):
+            forward = direction
+            progress = 1
+        case .cancelled:
+            withAnimation(.easeOut(duration: 0.14)) { swipePreview = nil }
+            return
+        }
+
+        guard let target = workbook.destination(forward: forward) else {
+            swipePreview = nil
+            return
+        }
+        let suffix = workbook.partCount(for: target.index) > 1 ? workbook.partLabel(for: target.part) : ""
+        var preview = SwipePreview(label: "\(target.index + 1)\(suffix)", forward: forward, progress: progress)
+        if case .navigate = event {
+            preview.arrival = UUID()
+            workbook.open(target.index, part: target.part)
+            // Animate the existing Metal surface without changing its viewport or ink coordinates.
+            if !reduceMotion, let canvas = surface.canvas {
+                let slide = CABasicAnimation(keyPath: "transform.translation.x")
+                slide.fromValue = (forward ? 1 : -1) * min(64, canvas.bounds.width * 0.08)
+                slide.toValue = 0
+                slide.duration = 0.24
+                slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                canvas.layer.add(slide, forKey: "problemArrival")
+            }
+        }
+        if preview.arrival != nil, !reduceMotion {
+            withAnimation(.snappy(duration: 0.24)) { swipePreview = preview }
+        } else {
+            swipePreview = preview
         }
     }
 
@@ -538,20 +617,39 @@ private struct CanvasOverlaysView: View {
             let bounds = geometry.size
 
             FloatingAnchoredMenu(
+                anchorRect: menuModel.pastePoint.map { CGRect(origin: $0, size: .zero) },
+                originPoint: menuModel.pastePoint,
+                preferAbove: true,
+                initialSize: CGSize(width: 46, height: 46),
+                container: bounds,
+                safeArea: safe
+            ) {
+                Button {
+                    reference.canvas?.pasteAtLongPress()
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: 18, weight: .medium))
+                        .frame(width: 46, height: 46)
+                        .contentShape(.circle)
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityLabel("Paste")
+            }
+
+            FloatingAnchoredMenu(
                 anchorRect: menuModel.selectionBox,
                 originPoint: nil,
                 preferAbove: false,
-                initialSize: CGSize(width: menuModel.hasRecolorableSelection ? 244 : 132, height: 46),
+                initialSize: CGSize(width: menuModel.hasRecolorableSelection ? 206 : 94, height: 46),
                 container: bounds,
                 safeArea: safe
             ) {
                 LassoSelectionMenu(
                     selectedColor: menuModel.selectionColor,
                     showColorOptions: menuModel.hasRecolorableSelection,
-                    canPaste: menuModel.canPaste,
                     onSelectColor: { reference.canvas?.recolorSelection($0) },
                     onCopy: { reference.canvas?.copySelection() },
-                    onPaste: { reference.canvas?.pasteAtViewportCenter() },
                     onDelete: { reference.canvas?.deleteSelection() }
                 )
             }
@@ -656,7 +754,7 @@ private struct WritingSurface: UIViewRepresentable {
     let revision: Int
     let systemBarProgress: CGFloat
     let onSystemBarDrag: (CGFloat, SystemBarDragPhase) -> Void
-    let onNavigateProblem: (Bool) -> Void
+    let onProblemSwipe: (ProblemSwipe) -> Void
     let onShowAnswerKey: (() -> Void)?
     let reference: CanvasReference
     let menuModel: CanvasMenuModel
@@ -672,7 +770,7 @@ private struct WritingSurface: UIViewRepresentable {
         canvas.highlighterWidth = highlighterWidth
         canvas.systemBarProgress = systemBarProgress
         canvas.onSystemBarDrag = onSystemBarDrag
-        canvas.onNavigateProblem = onNavigateProblem
+        canvas.onProblemSwipe = onProblemSwipe
         canvas.onShowAnswerKey = onShowAnswerKey
         canvas.fitViewport = reference.fitViewport
         canvas.menuModel = menuModel
@@ -691,7 +789,7 @@ private struct WritingSurface: UIViewRepresentable {
         view.highlighterWidth = highlighterWidth
         view.systemBarProgress = systemBarProgress
         view.onSystemBarDrag = onSystemBarDrag
-        view.onNavigateProblem = onNavigateProblem
+        view.onProblemSwipe = onProblemSwipe
         view.onShowAnswerKey = onShowAnswerKey
         view.fitViewport = reference.fitViewport
         view.menuModel = menuModel

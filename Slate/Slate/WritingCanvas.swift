@@ -7,6 +7,12 @@ enum SystemBarDragPhase {
     case cancelled
 }
 
+enum ProblemSwipe {
+    case dragging(forward: Bool, progress: CGFloat)
+    case navigate(forward: Bool)
+    case cancelled
+}
+
 final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     private struct FitAnimation {
         let start: CanvasViewport
@@ -142,7 +148,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
     var inkColor: InkColor = .adaptive
     var inkWidth: CGFloat = InkStroke.defaultWidth
-    var highlighterColor: HighlighterColor = .yellow
+    var highlighterColor: HighlighterColor = .green
     var highlighterWidth: CGFloat = InkStroke.defaultHighlighterWidth
     var fitViewport: CGRect?
     var menuModel: CanvasMenuModel?
@@ -186,7 +192,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
     var systemBarProgress: CGFloat = 0
     var onSystemBarDrag: ((CGFloat, SystemBarDragPhase) -> Void)?
-    var onNavigateProblem: ((_ forward: Bool) -> Void)?
+    var onProblemSwipe: ((ProblemSwipe) -> Void)?
     var onShowAnswerKey: (() -> Void)? {
         didSet { answerKeySwipe.isEnabled = onShowAnswerKey != nil }
     }
@@ -234,6 +240,13 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         layer.addSublayer(eraserCursorLayer)
 
         let directType = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+
+        let pastePress = UILongPressGestureRecognizer(target: self, action: #selector(showPasteMenu(_:)))
+        pastePress.allowedTouchTypes = directType
+        pastePress.minimumPressDuration = 0.45
+        pastePress.allowableMovement = 8
+        pastePress.delegate = self
+        addGestureRecognizer(pastePress)
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(panCanvas(_:)))
         pan.minimumNumberOfTouches = 2
@@ -308,6 +321,10 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer is UILongPressGestureRecognizer {
+            return activeTouch?.type == .direct && !isHoldingSelection && fingerTouches.count == 1
+                && HandwritingClipboard.shared.hasInk
+        }
         if gestureRecognizer === answerKeySwipe || gestureRecognizer === systemBarPanGesture {
             return !isHoldingSelection && activeTouch?.type != .pencil
         }
@@ -478,6 +495,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        menuModel?.pastePoint = nil
         stopPanMomentum()
         let liveFingers = activeFingerCount(event: event, adding: touches)
         if let active = activeTouch, active.phase == .ended || active.phase == .cancelled {
@@ -745,6 +763,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         // The canvas moves as the bar opens. Measure the swipe in window coordinates.
         let translation = gesture.translation(in: window)
         let velocity = gesture.velocity(in: window)
+        let threshold: CGFloat = 70
         switch gesture.state {
         case .began, .changed:
             if gesture.state == .began {
@@ -759,6 +778,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
             threeFingerPan = pan
             if pan.axis == .vertical {
                 onSystemBarDrag?(pan.progress(at: translation.y), .changed)
+            } else if pan.axis == .horizontal {
+                onProblemSwipe?(.dragging(forward: translation.x < 0, progress: abs(translation.x) / threshold))
             }
         case .ended:
             guard var pan = threeFingerPan else { return }
@@ -771,11 +792,12 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
                 let projectedTravel = translation.y + releaseVelocity * 0.16
                 onSystemBarDrag?(pan.progress(at: projectedTravel), .ended)
             case .horizontal:
-                let threshold: CGFloat = 70
                 if translation.x <= -threshold || velocity.x <= -500 {
-                    onNavigateProblem?(true)
+                    onProblemSwipe?(.navigate(forward: true))
                 } else if translation.x >= threshold || velocity.x >= 500 {
-                    onNavigateProblem?(false)
+                    onProblemSwipe?(.navigate(forward: false))
+                } else {
+                    onProblemSwipe?(.cancelled)
                 }
             case nil:
                 break
@@ -792,6 +814,8 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         threeFingerPan = nil
         if pan.axis == .vertical {
             onSystemBarDrag?(pan.startProgress, .cancelled)
+        } else if pan.axis == .horizontal {
+            onProblemSwipe?(.cancelled)
         }
     }
 
@@ -893,6 +917,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     private func applyViewport(_ viewport: CanvasViewport, keepingSelectionAt screen: CGPoint? = nil) {
+        menuModel?.pastePoint = nil
         camera = viewport.origin
         zoom = viewport.zoom
         if let screen {
@@ -1038,6 +1063,7 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     private func cancelEdit() {
+        menuModel?.pastePoint = nil
         cancelShapeHold()
         fingerTouches = fingerTouches.filter { $0.phase != .ended && $0.phase != .cancelled }
         guard activeTouch != nil else { return }
@@ -1481,12 +1507,31 @@ final class WritingCanvas: UIView, UIGestureRecognizerDelegate {
         feedback.impactOccurred()
     }
 
+    @objc private func showPasteMenu(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        let point = gesture.location(in: self)
+        selectedIDs.removeAll()
+        selectedPageIDs.removeAll()
+        selectedCutouts.removeAll()
+        cancelEdit()
+        updateSelectionMenu()
+        invalidateOverlayIfActive()
+        menuModel?.pastePoint = point
+        feedback.impactOccurred()
+    }
+
+    func pasteAtLongPress() {
+        guard let point = menuModel?.pastePoint else { return }
+        paste(at: point)
+    }
+
     func pasteAtViewportCenter() {
         let viewport = screenWritingViewport()
         paste(at: CGPoint(x: viewport.midX, y: viewport.midY))
     }
 
     private func paste(at anchor: CGPoint) {
+        menuModel?.pastePoint = nil
         let center = worldPoint(at: anchor)
         let pasted = HandwritingClipboard.shared.pasteContent(
             centeredAt: center,

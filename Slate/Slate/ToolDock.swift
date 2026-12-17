@@ -109,7 +109,7 @@ struct ToolDock: View {
         }
     }
 
-    fileprivate static let longSide: CGFloat = 206
+    fileprivate static let longSide: CGFloat = 199
     fileprivate static let shortSide: CGFloat = 60
     fileprivate static let edgeInset: CGFloat = 20
     private static let topBarButtonSide: CGFloat = 36
@@ -188,13 +188,6 @@ struct ToolDock: View {
                         .padding(.trailing, Self.buttonSpacing)
                     undoRedoButton("arrow.uturn.forward", title: "Redo", enabled: session.canRedo, action: session.redo)
                         .padding(.trailing, Self.buttonSpacing)
-                    Rectangle()
-                        .fill(.primary.opacity(0.12))
-                        .frame(width: 1, height: 27)
-                        .frame(width: 5 * floatingFraction)
-                        .padding(.trailing, Self.buttonSpacing * floatingFraction)
-                        .opacity(floatingFraction)
-                        .accessibilityHidden(true)
                     activeToolButton
                 }
                 .frame(width: toolbarSize.width, height: toolbarSize.height)
@@ -309,14 +302,9 @@ struct ToolDock: View {
 
         let iconSide = dockingSize(from: 38, to: Self.topBarButtonSide)
         let buttonSide = dockingSize(from: 44, to: Self.topBarButtonSide)
-        let highlightOpacity = floatingFraction * floatingFraction
-        let iconWhite = isDark ? 1 - 0.88 * highlightOpacity * floatingFraction : 0.12 * floatingFraction
         return toolIconView(for: tool)
-            .foregroundStyle(Color(white: iconWhite))
+            .foregroundStyle(Color.primary)
             .frame(width: iconSide, height: iconSide)
-            .background {
-                selectionHighlight(dark: isDark).opacity(highlightOpacity)
-            }
             .overlay(alignment: .bottomTrailing) {
                 if let swatch {
                     Circle()
@@ -324,12 +312,6 @@ struct ToolDock: View {
                         .overlay(Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.75))
                         .frame(width: 8, height: 8)
                         .padding(5)
-                } else if tool == .eraser {
-                    eraserModeIcon(eraserMode, size: 10, ink: Color(white: 0.12))
-                        .frame(width: 15, height: 15)
-                        .background(.white, in: .circle)
-                        .padding(2)
-                        .accessibilityHidden(true)
                 }
             }
             .frame(width: buttonSide, height: buttonSide)
@@ -724,17 +706,6 @@ struct ToolDock: View {
         func makeBody(configuration: Configuration) -> some View {
             configuration.label
         }
-    }
-
-    private func selectionHighlight(dark: Bool) -> some View {
-        Circle()
-            .fill(Color.white)
-            .overlay {
-                if !dark {
-                    Circle().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-                }
-            }
-            .transaction { $0.animation = nil }
     }
 
     private func clamped(_ position: CGFloat, half: CGFloat, extent: CGFloat) -> CGFloat {
