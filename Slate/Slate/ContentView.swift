@@ -542,10 +542,12 @@ private struct SystemBarControls: View {
     @State private var showingProblems = false
 
     private func problemMenuLabel(_ workbook: WorkbookSession) -> some View {
-        Button {
+        let number = workbook.index + 1
+        let hasParts = workbook.partCount > 1
+        return Button {
             showingProblems = true
         } label: {
-            Text("\(workbook.index + 1)\(workbook.partLabel)")
+            Text("\(number)\(hasParts ? workbook.partLabel : "")")
                 .font(.system(size: 18, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(Color.primary)
@@ -553,7 +555,7 @@ private struct SystemBarControls: View {
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Problem \(workbook.index + 1), part \(workbook.partLabel)")
+        .accessibilityLabel(hasParts ? Text("Problem \(number), part \(workbook.partLabel)") : Text("Problem \(number)"))
         .popover(isPresented: $showingProblems, arrowEdge: .top) {
             ProblemSelector(workbook: workbook)
                 .presentationCompactAdaptation(.popover)
