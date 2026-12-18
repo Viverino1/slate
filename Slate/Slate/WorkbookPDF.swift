@@ -136,7 +136,8 @@ nonisolated extension WorkbookPDF {
         for index in problems.indices {
             try Task.checkCancellation()
             progress("Building workbook", index + 1, problems.count)
-            let layout = parts(problems[index].question, in: questionDocument)
+            let layout = parts(problems[index].question, in: questionDocument,
+                               recognizedPages: questions.recognizedPages)
             let plan = WorkbookPlan.make(header: layout.header, parts: layout.parts)
             let pages = try encodedQuestionPages(plan: plan, in: questionDocument)
             problems[index].partCount = max(1, plan.parts.count)
@@ -250,6 +251,51 @@ nonisolated extension WorkbookPDF {
             throw PDFImportError.processingFailed
         }
 
+        // A standalone shared plot is already tightly cropped.
+        if region.colorFigures == [source], let png = originalPNG(original) {
+            return [WorkbookImportedObject(frame: frame, png: png, originalColor: true)]
+        }
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        let pixelBoxes: [CGRect]
+        if let figures = region.colorFigures {
+            pixelBoxes = figures.map {
+                let rect = $0.applying(transform).standardized
+                return CGRect(x: (rect.minX - display.minX) * scale, y: (display.maxY - rect.maxY) * scale,
+                              width: rect.width * scale, height: rect.height * scale)
+            }
+        } else {
+            pixelBoxes = illustrationBoxes(page: page, source: source, original: original,
+                                           pixels: pixels, pixelThresholdScale: pixelThresholdScale)
+        }
+        var diagrams: [WorkbookImportedObject] = []
+        for band in pixelBoxes {
+            let box = band.insetBy(dx: -5 * pixelThresholdScale, dy: -5 * pixelThresholdScale).integral.intersection(bounds)
+            guard !box.isEmpty, let crop = original.cropping(to: box),
+                  let png = originalPNG(crop) else { continue }
+            diagrams.append(WorkbookImportedObject(
+                frame: CGRect(x: frame.minX + box.minX / CGFloat(width) * frame.width,
+                              y: frame.minY + box.minY / CGFloat(height) * frame.height,
+                              width: box.width / CGFloat(width) * frame.width,
+                              height: box.height / CGFloat(height) * frame.height),
+                png: png, originalColor: true
+            ))
+            for y in Int(box.minY)..<Int(box.maxY) {
+                let start = (y * width + Int(box.minX)) * 4
+                let end = (y * width + Int(box.maxX)) * 4
+                for index in start..<end { pixels[index] = 255 }
+            }
+        }
+        guard let text = PDFImporter.processBitmap(rgbaBytes: pixels, width: width, height: height) else {
+            throw PDFImportError.processingFailed
+        }
+        return [WorkbookImportedObject(frame: frame, png: text.pngData, originalColor: false)] + diagrams
+    }
+
+    private static func illustrationBoxes(page: PDFPage, source: CGRect, original: CGImage,
+                                          pixels: [UInt8], pixelThresholdScale: CGFloat) -> [CGRect] {
+        let transform = page.transform(for: .cropBox)
+        let display = source.applying(transform).standardized
+        let width = original.width, height = original.height
         let embedded = page.selection(for: source)?.selectionsByLine().map { $0.bounds(for: page) } ?? []
         let textBoxes: [CGRect]
         if !embedded.isEmpty {
@@ -289,11 +335,16 @@ nonisolated extension WorkbookPDF {
                 right = max(right, x)
             }
             guard right > left else { continue }
-            if y - lastRow > Int(26 * pixelThresholdScale), !active.isNull {
+            // A nearby heading badge can sit just above a diagram. Don't
+            // bridge the gap when the two rows are horizontally disjoint.
+            let row = CGRect(x: left, y: y, width: right - left + 2, height: 2)
+            let gap = CGFloat(y - lastRow)
+            let separated = row.minX > active.maxX || row.maxX < active.minX
+            if !active.isNull, gap > (separated ? 2 : 12) * pixelThresholdScale {
                 bands.append(active)
                 active = .null
             }
-            active = active.union(CGRect(x: left, y: y, width: right - left + 2, height: 2))
+            active = active.union(row)
             lastRow = y
         }
         if !active.isNull { bands.append(active) }
@@ -308,33 +359,31 @@ nonisolated extension WorkbookPDF {
                               width: uv.width * fullPage.width / display.width * CGFloat(width),
                               height: uv.height * fullPage.height / display.height * CGFloat(height))
             }
-        let pixelBoxes = embeddedImages + bands.filter { band in
-            band.width >= 45 * pixelThresholdScale && band.height >= 32 * pixelThresholdScale
-                && !embeddedImages.contains { $0.insetBy(dx: -8 * pixelThresholdScale, dy: -8 * pixelThresholdScale).intersects(band) }
-        }
-        var diagrams: [WorkbookImportedObject] = []
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        for band in pixelBoxes {
-            let box = band.insetBy(dx: -5 * pixelThresholdScale, dy: -5 * pixelThresholdScale).integral.intersection(bounds)
-            guard !box.isEmpty, let crop = original.cropping(to: box),
-                  let png = originalPNG(crop) else { continue }
-            diagrams.append(WorkbookImportedObject(
-                frame: CGRect(x: frame.minX + box.minX / CGFloat(width) * frame.width,
-                              y: frame.minY + box.minY / CGFloat(height) * frame.height,
-                              width: box.width / CGFloat(width) * frame.width,
-                              height: box.height / CGFloat(height) * frame.height),
-                png: png, originalColor: true
-            ))
-            for y in Int(box.minY)..<Int(box.maxY) {
-                let start = (y * width + Int(box.minX)) * 4
-                let end = (y * width + Int(box.maxX)) * 4
-                for index in start..<end { pixels[index] = 255 }
+        // An embedded image may be the scan of the entire exercise. If it
+        // crosses a crop boundary or contains prose, segment its pixels too.
+        let illustrations = embeddedImages.filter { image in
+            bounds.insetBy(dx: -2, dy: -2).contains(image) &&
+            !textBoxes.contains { line in
+                image.contains(CGPoint(x: line.midX, y: line.midY)) &&
+                line.width > line.height * 7
             }
         }
-        guard let text = PDFImporter.processBitmap(rgbaBytes: pixels, width: width, height: height) else {
-            throw PDFImportError.processingFailed
+        var pixelBoxes = illustrations
+        for band in bands {
+            guard band.width >= 45 * pixelThresholdScale, band.height >= 32 * pixelThresholdScale,
+                  !illustrations.contains(where: { $0.insetBy(dx: -8 * pixelThresholdScale, dy: -8 * pixelThresholdScale).intersects(band) }) else { continue }
+            // Leave short text badges in the ordinary ink layer. Include
+            // compact labels alongside the figure (e.g. electrode names).
+            if textBoxes.contains(where: { band.contains(CGPoint(x: $0.midX, y: $0.midY)) &&
+                $0.height >= band.height * 0.5 && $0.width >= band.width * 0.5 }) { continue }
+            let labels = textBoxes.filter {
+                $0.midY >= band.minY && $0.midY <= band.maxY &&
+                $0.width < band.width * 0.5 && $0.intersects(band.insetBy(dx: -20 * pixelThresholdScale, dy: 0))
+            }
+            pixelBoxes.append(labels.reduce(band) { $0.union($1) })
         }
-        return [WorkbookImportedObject(frame: frame, png: text.pngData, originalColor: false)] + diagrams
+        return pixelBoxes
     }
 
     private static func originalPNG(_ image: CGImage) -> Data? {

@@ -5,6 +5,12 @@ import Vision
 nonisolated struct WorkbookRegion: Codable, Sendable {
     var page: Int
     var box: CGRect
+    // Ranked scans already have a page raster. An empty list means ink only.
+    var colorFigures: [CGRect]? = nil
+
+    func cropped(to rect: CGRect) -> WorkbookRegion {
+        WorkbookRegion(page: page, box: rect, colorFigures: colorFigures?.filter { rect.contains($0) })
+    }
 }
 
 nonisolated struct WorkbookObject: Codable, Sendable {
@@ -57,6 +63,7 @@ nonisolated enum WorkbookPDF {
         let items: [(number: String, excerpt: WorkbookExcerpt)]
         let byPage: Bool
         let openingLines: [String]
+        var recognizedPages: [Int: [Line]] = [:]
     }
 
     private static let named = try! NSRegularExpression(pattern: #"(?im)^[\t ]*((?:example|problem|exercise|question|solution|answer)\s+(\d{1,4}(?:\.\d{1,4})?))\b"#)
@@ -94,6 +101,8 @@ nonisolated enum WorkbookPDF {
         }
         var pages: [[Line]] = []
         var boxes: [CGRect] = []
+        var recognizedPages: [Int: [Line]] = [:]
+        var ranked: [(number: String, excerpt: WorkbookExcerpt)] = []
         var explicit: [Heading] = []
         var numeric: [Heading] = []
         for index in 0..<document.pageCount {
@@ -125,6 +134,19 @@ nonisolated enum WorkbookPDF {
                     return Line(text: $0.text, box: CGRect(x: box.minX + frame.minX * box.width, y: box.minY + frame.minY * box.height,
                                                           width: frame.width * box.width, height: frame.height * box.height))
                 }
+                if let items = rankedItems(embeddedLines, recognized, page: index, box: box, image: image) {
+                    for item in items {
+                        // Continuation banners repeat the preceding rank.
+                        if ranked.last?.number == item.number {
+                            let last = ranked.count - 1
+                            ranked[last].excerpt.regions?.append(contentsOf: item.excerpt.regions ?? [])
+                            ranked[last].excerpt.text += "\n" + item.excerpt.text
+                        } else {
+                            ranked.append(item)
+                        }
+                    }
+                    recognizedPages[index] = recognized
+                }
                 if sparse { lines = recognized }
                 collect(recognized)
             }
@@ -132,6 +154,10 @@ nonisolated enum WorkbookPDF {
             numeric += numbers
             pages.append(lines.sorted { $0.box.midY > $1.box.midY })
             boxes.append(box)
+        }
+        if recognizedPages.count == boxes.count {
+            return Scan(items: ranked, byPage: false, openingLines: pages[0].prefix(12).map(\.text),
+                        recognizedPages: recognizedPages)
         }
         let byPage = explicit.isEmpty && numeric.isEmpty
         let starts = byPage
@@ -189,6 +215,116 @@ nonisolated enum WorkbookPDF {
         return Scan(items: items, byPage: byPage, openingLines: pages[0].prefix(12).map(\.text))
     }
 
+    // Review packets place scanned exercises under searchable rank banners.
+    // Ranks are unique across source chapters even when example numbers repeat.
+    private static func rankedItems(_ embedded: [Line], _ recognized: [Line], page: Int, box: CGRect, image: CGImage)
+        -> [(number: String, excerpt: WorkbookExcerpt)]? {
+        let banners = embedded.filter {
+            $0.box.minX < box.minX + box.width * 0.25 &&
+            $0.text.range(of: #"(?i)^\s*rank\s+\d+(?:\s*[-–—]\s*\d+)?(?:\s*/\s*continued)?\s*$"#, options: .regularExpression) != nil
+        }.sorted { $0.box.midY > $1.box.midY }
+        guard !banners.isEmpty else { return nil }
+        let footer = embedded.filter { $0.box.maxY < box.minY + box.height * 0.06 }
+            .map(\.box.maxY).max() ?? box.minY
+        let lines = recognized.sorted { $0.box.midY > $1.box.midY }
+        var items: [(String, WorkbookExcerpt)] = []
+        for (index, banner) in banners.enumerated() {
+            let ranks = banner.text.split { !$0.isNumber }.compactMap { Int($0) }
+            guard let first = ranks.first, let last = ranks.last, first <= last, last - first < 10000 else { return nil }
+            let top = banner.box.minY - banner.box.height
+            let bottom = index + 1 < banners.count
+                ? banners[index + 1].box.maxY + banner.box.height
+                : footer + banner.box.height * 2
+            guard top > bottom else { return nil }
+            let area = WorkbookRegion(page: page, box: CGRect(x: box.minX, y: bottom, width: box.width, height: top - bottom),
+                                      colorFigures: colorFigures(image, page: box, top: top, bottom: bottom))
+            let body = lines.filter { $0.box.midY < top && $0.box.midY > bottom }
+            let left = body.filter { $0.box.minX < box.minX + box.width * 0.25 }
+            var headings = left.compactMap { heading(named, $0, page) }
+            var shared: WorkbookRegion?
+            var sharedThrough = first - 1
+            if first != last && headings.count != last - first + 1 {
+                // Exam packets number the questions independently of their ranks.
+                let questions = left.compactMap { heading(numbered, $0, page) }
+                guard let start = questions.first, let number = Int(start.number),
+                      questions.count == last - first + 1,
+                      questions.enumerated().allSatisfy({ Int($0.element.number) == number + $0.offset }) else { return nil }
+                headings = questions.map { Heading(number: $0.number, title: "Question \($0.number)", page: page, top: $0.top) }
+                // "Questions 5–7 rely on ..." applies only to that subset.
+                let pattern = #"(?i)^\s*questions?\s+(\d+)\s*[-–—]\s*(\d+)\b"#
+                if let intro = body.first(where: {
+                    $0.box.midY > start.top && $0.text.range(of: pattern, options: .regularExpression) != nil
+                }) {
+                    let range = intro.text.split { !$0.isNumber }.prefix(2).compactMap { Int($0) }
+                    if range.count == 2, range[0] == number, range[1] >= number, range[1] - number <= last - first, start.top + 5 < top {
+                        sharedThrough = first + range[1] - number
+                        shared = area.cropped(to: CGRect(x: box.minX, y: start.top + 5,
+                            width: box.width, height: top - start.top - 5))
+                    }
+                }
+            }
+            var upper = shared?.box.minY ?? top
+            for rank in first...last {
+                let offset = rank - first
+                let lower = rank == last ? bottom : headings[offset + 1].top + 5
+                guard upper > lower else { return nil }
+                let rect = CGRect(x: box.minX, y: lower, width: box.width, height: upper - lower)
+                var regions = [area.cropped(to: rect)]
+                if let shared, rank <= sharedThrough { regions.insert(shared, at: 0) }
+                let text = body.filter { line in
+                    regions.contains { line.box.midY < $0.box.maxY && line.box.midY >= $0.box.minY }
+                }.map(\.text)
+                let title = headings.indices.contains(offset) ? headings[offset].title : "Problem \(rank)"
+                items.append((String(rank), WorkbookExcerpt(title: title, text: text.joined(separator: "\n"),
+                    regions: regions)))
+                upper = lower
+            }
+        }
+        return items
+    }
+
+    // Group ink rows across small gaps so axes, ticks and captions stay with
+    // a colored plot. Require sustained chroma to ignore pen ink and JPEG noise.
+    private static func colorFigures(_ image: CGImage, page: CGRect, top: CGFloat, bottom: CGFloat) -> [CGRect] {
+        guard image.bitsPerPixel == 32, let data = image.dataProvider?.data,
+              let bytes = CFDataGetBytePtr(data) else { return [] }
+        let scale = CGFloat(image.height) / page.height
+        var result: [CGRect] = []
+        var band = CGRect.null
+        var colored = 0
+        func finish() {
+            guard !band.isNull, band.height > 18 * scale, colored > Int(12 * scale * scale) else { return }
+            let rect = CGRect(x: page.minX + band.minX / scale, y: page.maxY - band.maxY / scale,
+                              width: band.width / scale, height: band.height / scale)
+            result.append(rect.insetBy(dx: -2, dy: -2).intersection(
+                CGRect(x: page.minX, y: bottom, width: page.width, height: top - bottom)))
+        }
+        let start = max(0, Int(ceil((page.maxY - top) * scale)))
+        let end = min(image.height, Int((page.maxY - bottom) * scale))
+        for y in stride(from: start, to: end, by: 2) {
+            let row = bytes.advanced(by: y * image.bytesPerRow)
+            var left = image.width, right = -1, count = 0
+            for x in stride(from: 0, to: image.width, by: 2) {
+                let r = row[x * 4], g = row[x * 4 + 1], b = row[x * 4 + 2]
+                let dark = min(r, g, b)
+                guard dark < 218 else { continue }
+                left = min(left, x)
+                right = x
+                if max(r, g, b) - dark > 105 { count += 4 }
+            }
+            guard right >= left else { continue }
+            if !band.isNull && CGFloat(y) - band.maxY > 10 * scale {
+                finish()
+                band = .null
+                colored = 0
+            }
+            band = band.union(CGRect(x: left, y: y, width: right - left + 2, height: 2))
+            colored += count
+        }
+        finish()
+        return result
+    }
+
     private static func heading(_ expression: NSRegularExpression, _ line: Line, _ page: Int) -> Heading? {
         let string = line.text as NSString
         guard !line.box.isEmpty,
@@ -208,7 +344,57 @@ nonisolated enum WorkbookPDF {
         pattern: #"(?m)(?<!\S)(?:\(\d+(?:\s*(?:pts?|points?|marks?))?\)\s*)?(?:\(([a-z])\)|([a-z])[.)])(?=\s|$)"#
     )
 
-    static func parts(_ excerpt: WorkbookExcerpt, in document: PDFDocument) -> WorkbookQuestionLayout {
+    // A scanned exercise has no separate PDF image for its side illustration.
+    // Look for sustained ink alongside multiple prompts, then require a clear
+    // vertical gutter separating that ink from the text above and beside it.
+    private static func scannedSideFigure(_ region: WorkbookRegion, labels: [Label], page: PDFPage) -> CGRect? {
+        let box = region.box
+        guard let image = render(page, region: box, longestSide: 1400),
+              image.bitsPerPixel == 32, let data = image.dataProvider?.data,
+              let bytes = CFDataGetBytePtr(data) else { return nil }
+        let scale = CGFloat(image.width) / box.width
+        let middle = image.width / 2
+        let gap = Int(6 * scale)
+        var lastInk = -gap - 1
+        var start = 0
+        var rightEdges = [Int]()
+        var columns = Array(repeating: false, count: image.width)
+        for y in 0..<image.height {
+            let row = bytes.advanced(by: y * image.bytesPerRow)
+            var right = 0
+            for x in middle..<image.width where min(row[4*x], row[4*x+1], row[4*x+2]) < 180 {
+                columns[x] = true
+                right = x
+            }
+            if right > middle {
+                if y - lastInk > gap { start = y }
+                lastInk = y
+            }
+            rightEdges.append(right)
+            if y - lastInk > gap && lastInk >= 0 { break }
+        }
+        guard lastInk > start else { return nil }
+        let top = box.maxY - CGFloat(start) / scale
+        let bottom = box.maxY - CGFloat(lastInk + 1) / scale
+        let beside = labels.filter { $0.box.midY < top && $0.box.midY > bottom }
+        guard beside.count >= 2 else { return nil }
+        var blank = 0
+        for x in middle..<image.width {
+            if !columns[x] { blank += 1; continue }
+            defer { blank = 0 }
+            guard blank >= Int(12 * scale) else { continue }
+            let left = box.minX + CGFloat(x) / scale
+            guard beside.allSatisfy({ $0.box.maxX < left }),
+                  let right = rightEdges.max(), right - x > image.width / 10,
+                  rightEdges.filter({ $0 >= x }).count * 4 >= (lastInk - start) * 3 else { continue }
+            return CGRect(x: left, y: bottom, width: CGFloat(right - x + 1) / scale, height: top - bottom)
+                .insetBy(dx: -3, dy: -3).intersection(box)
+        }
+        return nil
+    }
+
+    static func parts(_ excerpt: WorkbookExcerpt, in document: PDFDocument,
+                      recognizedPages: [Int: [Line]] = [:]) -> WorkbookQuestionLayout {
         let regions = excerpt.regions ?? []
         let whole = WorkbookQuestionLayout(header: [], parts: [regions])
         var labels: [Label] = []
@@ -230,7 +416,13 @@ nonisolated enum WorkbookPDF {
                 }
             }
             let text = page.string ?? ""
-            if text.count >= 24 {
+            if let lines = recognizedPages[region.page] {
+                for line in lines {
+                    // Vision sometimes reads a Latin part label as Cyrillic.
+                    let text = line.text.replacingOccurrences(of: #"^а(?=[.)])"#, with: "a", options: .regularExpression)
+                    collect(text) { _ in line.box }
+                }
+            } else if text.count >= 24 {
                 collect(text) { page.selection(for: $0)?.bounds(for: page) }
                 if regions.count == 1 {
                     images = (page.selection(for: region.box)?.selectionsByLine() ?? []).compactMap {
@@ -273,6 +465,11 @@ nonisolated enum WorkbookPDF {
 
         // A side illustration spanning multiple prompts belongs in the shared
         // header. Keep the full page width again below the illustration.
+        if regions.count == 1, regions[0].colorFigures?.isEmpty == true,
+           let page = document.page(at: regions[0].page),
+           let figure = scannedSideFigure(regions[0], labels: labels, page: page) {
+            images.append(figure)
+        }
         let shared = images.filter { image in
             image.minX > regions[0].box.midX && labels.filter { image.minY < $0.box.midY && image.maxY > $0.box.midY }.count >= 2
         }.reduce(CGRect.null) { $0.union($1) }
@@ -282,11 +479,13 @@ nonisolated enum WorkbookPDF {
             func append(until bottom: CGFloat) {
                 guard top > bottom else { return }
                 let right = !shared.isNull && top > shared.minY ? shared.minX : region.box.maxX
-                segments[segments.count - 1].append(WorkbookRegion(page: region.page, box:
+                segments[segments.count - 1].append(region.cropped(to:
                     CGRect(x: region.box.minX, y: bottom, width: right - region.box.minX, height: top - bottom)))
             }
             for label in labels where label.region == index {
-                let cut = min(top, label.box.maxY + 4)
+                // A scanned example badge can end just above the first prompt.
+                let padding: CGFloat = region.colorFigures != nil && label.letter == 97 ? 1 : 4
+                let cut = min(top, label.box.maxY + padding)
                 if index > 0, top == region.box.maxY, top - cut < region.box.height * 0.5,
                    let page = document.page(at: region.page),
                    page.selection(for: CGRect(x: region.box.minX, y: cut, width: region.box.width, height: top - cut))?.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
@@ -297,9 +496,23 @@ nonisolated enum WorkbookPDF {
                 segments.append([])
                 top = cut
             }
+            // A figure referenced in the stem may follow the last prompt.
+            if regions.count == 1, let figure = region.colorFigures?.first,
+               figure.maxY < top - 20, figure.minY - region.box.minY < region.box.height * 0.08,
+               recognizedPages[region.page]?.contains(where: {
+                   $0.box.midY > region.box.minY && $0.box.midY < figure.minY
+               }) == false,
+               recognizedPages[region.page]?.contains(where: {
+                   $0.box.midY > labels[0].box.maxY && $0.box.midY < region.box.maxY &&
+                   $0.text.range(of: #"(?i)\b(diagram|graph|figure|plot)\b"#, options: .regularExpression) != nil
+               }) == true {
+                append(until: figure.maxY)
+                segments[0].append(region.cropped(to: figure))
+                continue
+            }
             append(until: region.box.minY)
         }
-        if !shared.isNull { segments[0].append(WorkbookRegion(page: regions[0].page, box: shared)) }
+        if !shared.isNull { segments[0].append(regions[0].cropped(to: shared)) }
         let parts = Array(segments.dropFirst())
         guard parts.allSatisfy({ !$0.isEmpty }) else { return whole }
         return WorkbookQuestionLayout(header: segments[0], parts: parts)
@@ -311,7 +524,11 @@ nonisolated enum WorkbookPDF {
         guard columns > 1, labels.count.isMultiple(of: columns) else { return nil }
         var parts = Array(repeating: [WorkbookRegion](), count: labels.count)
         var header = region.box
-        header.origin.y = first.maxY + 4
+        // OCR boxes on the same baseline vary slightly in height. Use a
+        // single boundary so a taller label cannot truncate the shared stem.
+        let scanned = region.colorFigures != nil
+        let rowTops = labels.prefix(columns).map(\.box.maxY).sorted()
+        header.origin.y = scanned ? rowTops[columns / 2] + 1 : first.maxY + 4
         header.size.height = region.box.maxY - header.minY
         for column in 0..<columns {
             let left = column == 0 ? region.box.minX : labels[column].box.minX - 8
@@ -323,17 +540,18 @@ nonisolated enum WorkbookPDF {
                 guard abs(label.minX - labels[column].box.minX) < 12,
                       abs(label.midY - labels[index - column].box.midY) < first.height * 0.6 else { return nil }
                 let bottom = top
-                top = min(region.box.maxY, label.maxY + 4)
+                let boundary = scanned && index == column ? header.minY : label.maxY + 4
+                top = min(region.box.maxY, boundary)
                 for image in images where image.midX > left && image.midX < right && image.minY < label.midY && image.maxY > label.midY {
                     top = max(top, image.maxY)
                 }
                 guard top > bottom else { return nil }
                 if index == column, top > header.minY, column > 0 { header.size.width = min(header.width, left - header.minX) }
                 let box = CGRect(x: left, y: bottom, width: right - left, height: top - bottom)
-                parts[index] = [WorkbookRegion(page: region.page, box: box)]
+                parts[index] = [region.cropped(to: box)]
             }
         }
-        return WorkbookQuestionLayout(header: header.isEmpty ? [] : [WorkbookRegion(page: region.page, box: header)], parts: parts)
+        return WorkbookQuestionLayout(header: header.isEmpty ? [] : [region.cropped(to: header)], parts: parts)
     }
 
     static func recognize(_ image: CGImage) throws -> [Line] {

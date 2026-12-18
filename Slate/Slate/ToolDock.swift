@@ -114,7 +114,9 @@ struct ToolDock: View {
     fileprivate static let edgeInset: CGFloat = 20
     private static let topBarButtonSide: CGFloat = 36
     private static let buttonSpacing: CGFloat = 2
-    private static let snap = Animation.easeOut(duration: 0.22)
+    private var snap: Animation {
+        reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.44, bounce: 0.22)
+    }
 
     static let topBarWidth = 3 * topBarButtonSide + 2 * buttonSpacing
 
@@ -133,6 +135,7 @@ struct ToolDock: View {
     let onViewportChange: (CGRect) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var dragSpace
     @AppStorage("Toolbar Dock Position") private var dock: DockPosition = .top
     @State private var isPickerOpen = false
@@ -142,7 +145,8 @@ struct ToolDock: View {
     @State private var optionTargets = ToolMenuTargets<ToolOption>()
     @State private var wasPickerOpenAtTouchDown = false
     @State private var pickerTargets = ToolMenuTargets<WritingTool>()
-    @GestureState(resetTransaction: Transaction(animation: Self.snap)) private var translation: CGSize = .zero
+    @GestureState private var dragging = false
+    @State private var dragCenter: CGPoint?
 
     private var dockingProgress: CGFloat { topBarFrame == nil ? 0 : topBarProgress }
     private var floatingFraction: CGFloat { 1 - dockingProgress }
@@ -162,14 +166,10 @@ struct ToolDock: View {
             )
             let scale = scale(for: dock, in: size)
             let origin = dock.center(in: size, scale: scale)
-            let effectiveSize = dock.scaledSize(scale: scale)
             let globalOrigin = geometry.frame(in: .global).origin
             let globalCanvas = canvasFrame.offsetBy(dx: globalOrigin.x, dy: globalOrigin.y)
             let viewport = dock.writingViewport(in: globalCanvas, scale: scale, clearanceFraction: floatingFraction)
-            let dockPosition = CGPoint(
-                x: clamped(origin.x + translation.width, half: effectiveSize.width / 2, extent: size.width),
-                y: clamped(origin.y + translation.height, half: effectiveSize.height / 2, extent: size.height)
-            )
+            let dockPosition = dragCenter ?? origin
             let floatingCenter = CGPoint(x: dockPosition.x + canvasFrame.minX, y: dockPosition.y + canvasFrame.minY)
             let toolbarPosition = topBarFrame.map { frame in
                 CGPoint(x: floatingCenter.x + (frame.midX - floatingCenter.x) * dockingProgress,
@@ -199,13 +199,17 @@ struct ToolDock: View {
                 .rotationEffect(toolbarRotation)
                 .background { toolbarGlass(size: toolbarSize) }
                 .scaleEffect(dockingSize(from: scale, to: 1))
-                .position(x: toolbarPosition.x, y: toolbarPosition.y)
+                .scaleEffect(dragCenter != nil && !reduceMotion ? 1.045 : 1)
+                .animation(dragCenter == nil ? snap : .spring(duration: 0.24, bounce: 0.14), value: dragCenter != nil)
+                .offset(x: toolbarPosition.x - toolbarSize.width / 2,
+                        y: toolbarPosition.y - toolbarSize.height / 2)
                 .onChange(of: viewport, initial: true) { _, newViewport in
                     onViewportChange(newViewport)
                 }
-                .onChange(of: translation) { _, newTranslation in
-                    if newTranslation != .zero, isPickerOpen {
-                        dismissMenu()
+                .onChange(of: dragging) { _, active in
+                    // Cancellation skips onEnded. Always return to the saved dock.
+                    if !active, dragCenter != nil {
+                        withAnimation(snap) { dragCenter = nil }
                     }
                 }
                 .onChange(of: dockingProgress == 0) { _, _ in dismissMenu() }
@@ -249,23 +253,40 @@ struct ToolDock: View {
     }
 
     private func dragDock(in size: CGSize, scale: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 6, coordinateSpace: .named(dragSpace))
-            .updating($translation) { value, offset, _ in
-                offset = value.translation
+        DragGesture(minimumDistance: 4, coordinateSpace: .named(dragSpace))
+            .updating($dragging) { _, active, _ in active = true }
+            .onChanged { value in
+                if dragCenter == nil, isPickerOpen { dismissMenu() }
+                let origin = dock.center(in: size, scale: scale)
+                let bounds = dock.scaledSize(scale: scale)
+                // Track the finger directly. SwiftUI carries the measured velocity
+                // of the offset into the spring when the gesture ends.
+                var transaction = Transaction(animation: nil)
+                transaction.isContinuous = true
+                transaction.tracksVelocity = !reduceMotion
+                withTransaction(transaction) {
+                    dragCenter = CGPoint(
+                        x: constrained(origin.x + value.translation.width, half: bounds.width / 2, extent: size.width),
+                        y: constrained(origin.y + value.translation.height, half: bounds.height / 2, extent: size.height)
+                    )
+                }
             }
             .onEnded { value in
-                let origin = dock.center(in: size, scale: scale)
-                let landing = CGPoint(
-                    x: releasePosition(origin.x, value.translation.width, value.predictedEndTranslation.width),
-                    y: releasePosition(origin.y, value.translation.height, value.predictedEndTranslation.height)
-                )
+                guard let center = dragCenter else { return }
+                // Limit the throw by distance, preserving diagonal flick direction.
+                let velocity = value.velocity
+                let speed = hypot(velocity.width, velocity.height)
+                let horizon = min(0.14, min(size.width, size.height) * 0.23 / max(speed, 1))
+                let landing = CGPoint(x: center.x + velocity.width * horizon,
+                                      y: center.y + velocity.height * horizon)
                 let closest = DockPosition.allCases.min { first, second in
                     let firstScale = self.scale(for: first, in: size)
                     let secondScale = self.scale(for: second, in: size)
                     return distance(first.center(in: size, scale: firstScale), landing)
                         < distance(second.center(in: size, scale: secondScale), landing)
                 }
-                withAnimation(Self.snap) {
+                withAnimation(snap) {
+                    dragCenter = nil
                     dock = closest ?? dock
                 }
             }
@@ -274,7 +295,7 @@ struct ToolDock: View {
     private func moveDock(by step: Int) {
         let positions = DockPosition.allCases
         let index = positions.firstIndex(of: dock) ?? 0
-        withAnimation(Self.snap) {
+        withAnimation(snap) {
             dock = positions[(index + positions.count + step) % positions.count]
         }
     }
@@ -708,13 +729,16 @@ struct ToolDock: View {
         }
     }
 
-    private func clamped(_ position: CGFloat, half: CGFloat, extent: CGFloat) -> CGFloat {
-        let margin = min(half, extent / 2)
-        return min(max(position, margin), extent - margin)
-    }
-
-    private func releasePosition(_ origin: CGFloat, _ translation: CGFloat, _ predicted: CGFloat) -> CGFloat {
-        origin + translation + min(max(predicted - translation, -80), 80)
+    // Ease into the last few points of travel without sliding off-screen.
+    private func constrained(_ position: CGFloat, half: CGFloat, extent: CGFloat) -> CGFloat {
+        let radius = extent / 2 - half
+        guard radius > 0 else { return extent / 2 }
+        let cushion = min(16, radius)
+        let delta = position - extent / 2
+        let overshoot = abs(delta) - (radius - cushion)
+        guard overshoot > 0 else { return position }
+        let travel = radius - cushion / (1 + overshoot / cushion)
+        return extent / 2 + (delta < 0 ? -travel : travel)
     }
 
     private func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
