@@ -1,32 +1,198 @@
 import SwiftUI
 import UIKit
 
+final class CanvasSelectionActions {
+    var delete: (() -> Void)?
+    var copy: (() -> Void)?
+}
+
 struct InfiniteCanvas: UIViewRepresentable {
+    var selection: ToolSelection
+    var actions: CanvasSelectionActions
     var onEdgeDrag: (UIPanGestureRecognizer) -> Void
+    var onStatusMessage: (String, String, Bool) -> Void
+    var onSelectionAnchorChange: (CGPoint?, Bool) -> Void
 
     func makeUIView(context: Context) -> InfiniteCanvasView {
         let view = InfiniteCanvasView()
+        view.toolSelection = selection
         view.onEdgeDrag = onEdgeDrag
+        view.onStatusMessage = onStatusMessage
+        view.onSelectionAnchorChange = onSelectionAnchorChange
+        actions.delete = { [weak view] in view?.deleteSelectedStrokes() }
+        actions.copy = { [weak view] in view?.copySelectedStrokes() }
         return view
     }
 
-    func updateUIView(_ uiView: InfiniteCanvasView, context: Context) {}
+    func updateUIView(_ uiView: InfiniteCanvasView, context: Context) {
+        uiView.toolSelection = selection
+        uiView.onStatusMessage = onStatusMessage
+        uiView.onSelectionAnchorChange = onSelectionAnchorChange
+        actions.delete = { [weak uiView] in uiView?.deleteSelectedStrokes() }
+        actions.copy = { [weak uiView] in uiView?.copySelectedStrokes() }
+    }
 }
 
 final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+    var toolSelection = ToolSelection() {
+        didSet {
+            if oldValue.tool != toolSelection.tool, toolSelection.tool != .lasso {
+                clearLassoSelection()
+            }
+        }
+    }
     var onEdgeDrag: ((UIPanGestureRecognizer) -> Void)?
+    var onStatusMessage: ((String, String, Bool) -> Void)?
+    var onSelectionAnchorChange: ((CGPoint?, Bool) -> Void)?
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        touch.location(in: self).x <= 32
+        if gestureRecognizer === edgePan {
+            return touch.location(in: self).x <= 32
+        }
+        if gestureRecognizer === selectionPan {
+            let pt = worldPoint(from: touch.location(in: self))
+            return hitTestSelectionHandle(at: pt) != nil
+        }
+        return true
     }
 
     @objc private func edgeDragged(_ gesture: UIPanGestureRecognizer) {
         onEdgeDrag?(gesture)
     }
 
+    @objc private func handleThreeFingerUndo() {
+        guard !scrollView.didTriggerThreeFingerPinchSpread else { return }
+        guard let previous = undoHistory.popLast() else {
+            onStatusMessage?("Undo", "arrow.uturn.backward", true)
+            return
+        }
+        redoHistory.append(renderView.strokes)
+        renderView.strokes = previous
+        clearLassoSelection()
+        renderView.setNeedsDisplay()
+        onStatusMessage?("Undo", "arrow.uturn.backward", false)
+    }
+
+    @objc private func handleThreeFingerRedo() {
+        guard !scrollView.didTriggerThreeFingerPinchSpread else { return }
+        guard let next = redoHistory.popLast() else {
+            onStatusMessage?("Redo", "arrow.uturn.forward", true)
+            return
+        }
+        undoHistory.append(renderView.strokes)
+        renderView.strokes = next
+        clearLassoSelection()
+        renderView.setNeedsDisplay()
+        onStatusMessage?("Redo", "arrow.uturn.forward", false)
+    }
+
+    func copySelectedStrokes() {
+        handleThreeFingerCopy()
+        clearLassoSelection()
+        renderView.setNeedsDisplay()
+    }
+
+    func deleteSelectedStrokes() {
+        guard !selectedIndices.isEmpty else { return }
+        undoHistory.append(renderView.strokes)
+        redoHistory.removeAll(keepingCapacity: true)
+        renderView.strokes = renderView.strokes.enumerated()
+            .filter { !selectedIndices.contains($0.offset) }
+            .map(\.element)
+        clearLassoSelection()
+        renderView.setNeedsDisplay()
+        onStatusMessage?("Delete", "trash", false)
+    }
+
+    private func handleThreeFingerCopy() {
+        guard !selectedIndices.isEmpty else {
+            onStatusMessage?("Copy", "doc.on.doc", true)
+            return
+        }
+        let copied = selectedIndices.sorted().compactMap { idx -> Stroke? in
+            guard idx < renderView.strokes.count else { return nil }
+            return renderView.strokes[idx]
+        }
+        guard !copied.isEmpty else {
+            onStatusMessage?("Copy", "doc.on.doc", true)
+            return
+        }
+        copiedStrokes = copied
+        onStatusMessage?("Copy", "doc.on.doc", false)
+    }
+
+    private func handleThreeFingerPaste(at viewCenter: CGPoint) {
+        guard !copiedStrokes.isEmpty else {
+            onStatusMessage?("Paste", "doc.on.clipboard", true)
+            return
+        }
+        var unionRect: CGRect?
+        for stroke in copiedStrokes {
+            unionRect = unionRect.map { $0.union(stroke.bounds) } ?? stroke.bounds
+        }
+        guard let sourceRect = unionRect else {
+            onStatusMessage?("Paste", "doc.on.clipboard", true)
+            return
+        }
+
+        let targetWorld = worldPoint(from: viewCenter)
+        let dx = targetWorld.x - sourceRect.midX
+        let dy = targetWorld.y - sourceRect.midY
+        var transform = CGAffineTransform(translationX: dx, y: dy)
+
+        undoHistory.append(renderView.strokes)
+        redoHistory.removeAll(keepingCapacity: true)
+
+        let startIndex = renderView.strokes.count
+        for stroke in copiedStrokes {
+            if let movedPath = stroke.path.copy(using: &transform) {
+                renderView.strokes.append(Stroke(
+                    path: movedPath,
+                    bounds: stroke.bounds.offsetBy(dx: dx, dy: dy),
+                    color: stroke.color,
+                    selectionAngle: stroke.selectionAngle
+                ))
+            }
+        }
+        let endIndex = renderView.strokes.count
+        selectedIndices = Set(startIndex..<endIndex)
+        updateSelectionBox()
+        renderView.setNeedsDisplay()
+        onStatusMessage?("Paste", "doc.on.clipboard", false)
+    }
+
+    struct SelectionFrame {
+        var center: CGPoint
+        var size: CGSize
+        var angle: CGFloat
+
+        var localRect: CGRect {
+            CGRect(x: -size.width * 0.5, y: -size.height * 0.5, width: size.width, height: size.height)
+        }
+
+        func toLocal(_ worldPoint: CGPoint) -> CGPoint {
+            let dx = worldPoint.x - center.x
+            let dy = worldPoint.y - center.y
+            let c = cos(-angle)
+            let s = sin(-angle)
+            return CGPoint(x: dx * c - dy * s, y: dx * s + dy * c)
+        }
+
+        func toWorld(_ localPoint: CGPoint) -> CGPoint {
+            let c = cos(angle)
+            let s = sin(angle)
+            return CGPoint(
+                x: center.x + localPoint.x * c - localPoint.y * s,
+                y: center.y + localPoint.x * s + localPoint.y * c
+            )
+        }
+    }
+
     private struct Stroke {
         let path: CGPath
         let bounds: CGRect
+        let color: UIColor
+        var selectionAngle: CGFloat = 0
     }
 
     private final class CanvasRenderView: UIView {
@@ -35,7 +201,11 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         var zoom: CGFloat = 1.0
         var strokes: [Stroke] = []
         var activePoints: [CGPoint] = []
+        var activeStrokeColor: UIColor = .white
         var estimatedShape: EstimatedShape?
+        var eraserIndicator: (center: CGPoint, radius: CGFloat)?
+        var lassoPoints: [CGPoint] = []
+        var selectionFrame: SelectionFrame?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -92,28 +262,112 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         }
 
         private func drawStrokes(in ctx: CGContext, worldRect: CGRect) {
-            ctx.setStrokeColor(UIColor.white.cgColor)
             ctx.setLineWidth(InfiniteCanvasView.strokeWidth)
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
 
             for stroke in strokes where stroke.bounds.intersects(worldRect) {
+                ctx.setStrokeColor(stroke.color.cgColor)
                 ctx.addPath(stroke.path)
                 ctx.strokePath()
             }
 
             if let estimatedShape {
                 if !activePoints.isEmpty {
-                    ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.26).cgColor)
+                    ctx.setStrokeColor(activeStrokeColor.withAlphaComponent(0.26).cgColor)
                     ctx.addPath(InfiniteCanvasView.smoothPath(for: activePoints))
                     ctx.strokePath()
                 }
-                ctx.setStrokeColor(UIColor.white.cgColor)
+                ctx.setStrokeColor(activeStrokeColor.cgColor)
                 ctx.addPath(estimatedShape.path)
                 ctx.strokePath()
             } else if !activePoints.isEmpty {
+                ctx.setStrokeColor(activeStrokeColor.cgColor)
                 ctx.addPath(InfiniteCanvasView.smoothPath(for: activePoints))
                 ctx.strokePath()
+            }
+
+            if let eraserIndicator {
+                let r = eraserIndicator.radius
+                let rect = CGRect(
+                    x: eraserIndicator.center.x - r,
+                    y: eraserIndicator.center.y - r,
+                    width: r * 2.0,
+                    height: r * 2.0
+                )
+                ctx.setFillColor(UIColor.white.withAlphaComponent(0.12).cgColor)
+                ctx.fillEllipse(in: rect)
+                ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.5).cgColor)
+                ctx.setLineWidth(1.25 / zoom)
+                ctx.strokeEllipse(in: rect)
+            }
+
+            if lassoPoints.count >= 2 {
+                ctx.saveGState()
+                let lassoPath = CGMutablePath()
+                lassoPath.move(to: lassoPoints[0])
+                for pt in lassoPoints.dropFirst() {
+                    lassoPath.addLine(to: pt)
+                }
+                ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.75).cgColor)
+                ctx.setLineWidth(1.5 / zoom)
+                ctx.setLineDash(phase: 0, lengths: [6.0 / zoom, 4.0 / zoom])
+                ctx.addPath(lassoPath)
+                ctx.strokePath()
+                ctx.restoreGState()
+            }
+
+            if let frame = selectionFrame {
+                ctx.saveGState()
+                ctx.translateBy(x: frame.center.x, y: frame.center.y)
+                ctx.rotate(by: frame.angle)
+
+                let localBox = frame.localRect
+                let cornerRadius = 6.0 / zoom
+                let boxPath = UIBezierPath(roundedRect: localBox, cornerRadius: cornerRadius).cgPath
+                ctx.setFillColor(UIColor.white.withAlphaComponent(0.06).cgColor)
+                ctx.addPath(boxPath)
+                ctx.fillPath()
+                ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.75).cgColor)
+                ctx.setLineWidth(1.25 / zoom)
+                ctx.setLineDash(phase: 0, lengths: [6.0 / zoom, 4.0 / zoom])
+                ctx.addPath(boxPath)
+                ctx.strokePath()
+                ctx.setLineDash(phase: 0, lengths: [])
+
+                // Rotate stem & handle above top-center
+                let handleRadius = 7.0 / zoom
+                let rotateOffset = 28.0 / zoom
+                let topCenter = CGPoint(x: 0, y: localBox.minY)
+                let rotateCenter = CGPoint(x: 0, y: localBox.minY - rotateOffset)
+
+                ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.7).cgColor)
+                ctx.setLineWidth(1.25 / zoom)
+                ctx.move(to: topCenter)
+                ctx.addLine(to: rotateCenter)
+                ctx.strokePath()
+
+                let corners = [
+                    CGPoint(x: localBox.minX, y: localBox.minY),
+                    CGPoint(x: localBox.maxX, y: localBox.minY),
+                    CGPoint(x: localBox.maxX, y: localBox.maxY),
+                    CGPoint(x: localBox.minX, y: localBox.maxY),
+                    rotateCenter
+                ]
+                for pt in corners {
+                    let handleRect = CGRect(
+                        x: pt.x - handleRadius,
+                        y: pt.y - handleRadius,
+                        width: handleRadius * 2.0,
+                        height: handleRadius * 2.0
+                    )
+                    ctx.setFillColor(InfiniteCanvasView.canvasBackground.cgColor)
+                    ctx.fillEllipse(in: handleRect)
+                    ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.9).cgColor)
+                    ctx.setLineWidth(1.5 / zoom)
+                    ctx.strokeEllipse(in: handleRect)
+                }
+                ctx.restoreGState()
             }
         }
     }
@@ -123,14 +377,20 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         var onPencilMoved: ((UITouch, UIEvent?) -> Void)?
         var onPencilEnded: ((UITouch, UIEvent?) -> Void)?
         var onPencilCancelled: ((UITouch) -> Void)?
+        var onThreeFingerPinch: (() -> Void)?
+        var onThreeFingerSpread: ((CGPoint) -> Void)?
 
         private var activePencilTouch: UITouch?
+        private var threeFingerInitialRadius: CGFloat?
+        private var threeFingerInitialCentroid: CGPoint = .zero
+        private(set) var didTriggerThreeFingerPinchSpread = false
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             if activePencilTouch == nil, let pencil = touches.first(where: { $0.type == .pencil }) {
                 activePencilTouch = pencil
                 onPencilBegan?(pencil, event)
             }
+            updateThreeFingerLock(from: event)
             super.touchesBegan(touches, with: event)
         }
 
@@ -138,6 +398,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             if let pencil = activePencilTouch, touches.contains(pencil) {
                 onPencilMoved?(pencil, event)
             }
+            updateThreeFingerLock(from: event)
             super.touchesMoved(touches, with: event)
         }
 
@@ -146,6 +407,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
                 activePencilTouch = nil
                 onPencilEnded?(pencil, event)
             }
+            updateThreeFingerLock(from: event)
             super.touchesEnded(touches, with: event)
         }
 
@@ -154,7 +416,61 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
                 activePencilTouch = nil
                 onPencilCancelled?(pencil)
             }
+            updateThreeFingerLock(from: event)
             super.touchesCancelled(touches, with: event)
+        }
+
+        private func updateThreeFingerLock(from event: UIEvent?) {
+            let directTouches = event?.allTouches?.filter {
+                $0.type == .direct && $0.phase != .ended && $0.phase != .cancelled
+            } ?? []
+            let directCount = directTouches.count
+            let allowScrollZoom = directCount < 3
+            if panGestureRecognizer.isEnabled != allowScrollZoom {
+                panGestureRecognizer.isEnabled = allowScrollZoom
+            }
+            if let pinch = pinchGestureRecognizer, pinch.isEnabled != allowScrollZoom {
+                pinch.isEnabled = allowScrollZoom
+            }
+
+            if directCount == 3 {
+                let pts = directTouches.map { $0.location(in: self.superview ?? self) }
+                let centroid = CGPoint(
+                    x: (pts[0].x + pts[1].x + pts[2].x) / 3.0,
+                    y: (pts[0].y + pts[1].y + pts[2].y) / 3.0
+                )
+                let avgRadius = (
+                    hypot(pts[0].x - centroid.x, pts[0].y - centroid.y) +
+                    hypot(pts[1].x - centroid.x, pts[1].y - centroid.y) +
+                    hypot(pts[2].x - centroid.x, pts[2].y - centroid.y)
+                ) / 3.0
+
+                if let initialR = threeFingerInitialRadius {
+                    if !didTriggerThreeFingerPinchSpread && initialR > 8.0 {
+                        let centroidShift = hypot(
+                            centroid.x - threeFingerInitialCentroid.x,
+                            centroid.y - threeFingerInitialCentroid.y
+                        )
+                        let scale = avgRadius / initialR
+                        if centroidShift < 60.0 {
+                            if scale <= 0.72 || (avgRadius - initialR) <= -22.0 {
+                                didTriggerThreeFingerPinchSpread = true
+                                onThreeFingerPinch?()
+                            } else if scale >= 1.32 || (avgRadius - initialR) >= 24.0 {
+                                didTriggerThreeFingerPinchSpread = true
+                                onThreeFingerSpread?(centroid)
+                            }
+                        }
+                    }
+                } else {
+                    threeFingerInitialRadius = avgRadius
+                    threeFingerInitialCentroid = centroid
+                    didTriggerThreeFingerPinchSpread = false
+                }
+            } else {
+                threeFingerInitialRadius = nil
+                didTriggerThreeFingerPinchSpread = false
+            }
         }
     }
 
@@ -168,10 +484,33 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     private static let shapeHoldDelay: TimeInterval = 0.45
     private static let holdMovementThreshold: CGFloat = 5.0
     private static let postSnapDragDeadzone: CGFloat = 8.0
+    private static let eraserScreenRadius: CGFloat = 12.0
+
+    private enum SelectionInteraction {
+        case move(startPoint: CGPoint)
+        case resize(anchor: CGPoint, startDistance: CGFloat)
+        case rotate(center: CGPoint, startAngle: CGFloat)
+    }
 
     private let renderView = CanvasRenderView()
     private let scrollView = PencilScrollView()
     private let zoomContentView = UIView(frame: CGRect(x: 0, y: 0, width: virtualCanvasSize, height: virtualCanvasSize))
+    private lazy var edgePan = UIPanGestureRecognizer(target: self, action: #selector(edgeDragged))
+    private lazy var selectionPan = UIPanGestureRecognizer(target: self, action: #selector(handleSelectionPan))
+
+    private var undoHistory: [[Stroke]] = []
+    private var redoHistory: [[Stroke]] = []
+    private var copiedStrokes: [Stroke] = []
+    private var isErasing = false
+    private var lastEraserWorldPoint: CGPoint?
+    private var strokesBeforeErase: [Stroke]?
+    private var didEraseInGesture = false
+
+    private var selectedIndices: Set<Int> = []
+    private var activeSelectionInteraction: SelectionInteraction?
+    private var strokesBeforeTransform: [Stroke]?
+    private var frameBeforeTransform: SelectionFrame?
+    private var didTransformSelection = false
 
     private var worldOrigin = CGPoint(x: virtualCanvasSize * 0.5, y: virtualCanvasSize * 0.5)
     private var hasCenteredInitially = false
@@ -208,14 +547,38 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         scrollView.isMultipleTouchEnabled = true
 
         let directTouch = NSNumber(value: UITouch.TouchType.direct.rawValue)
-        let edgePan = UIPanGestureRecognizer(target: self, action: #selector(edgeDragged))
         edgePan.allowedTouchTypes = [directTouch]
         edgePan.maximumNumberOfTouches = 1
         edgePan.delegate = self
         addGestureRecognizer(edgePan)
         scrollView.panGestureRecognizer.require(toFail: edgePan)
 
+        selectionPan.allowedTouchTypes = [directTouch]
+        selectionPan.maximumNumberOfTouches = 1
+        selectionPan.delegate = self
+        addGestureRecognizer(selectionPan)
+        scrollView.panGestureRecognizer.require(toFail: selectionPan)
+
+        let fingerTap = UITapGestureRecognizer(target: self, action: #selector(handleFingerTap))
+        fingerTap.allowedTouchTypes = [directTouch]
+        fingerTap.numberOfTapsRequired = 1
+        fingerTap.numberOfTouchesRequired = 1
+        addGestureRecognizer(fingerTap)
+
+        let undoSwipe = UISwipeGestureRecognizer(target: self, action: #selector(handleThreeFingerUndo))
+        undoSwipe.direction = .left
+        undoSwipe.numberOfTouchesRequired = 3
+        undoSwipe.allowedTouchTypes = [directTouch]
+        addGestureRecognizer(undoSwipe)
+
+        let redoSwipe = UISwipeGestureRecognizer(target: self, action: #selector(handleThreeFingerRedo))
+        redoSwipe.direction = .right
+        redoSwipe.numberOfTouchesRequired = 3
+        redoSwipe.allowedTouchTypes = [directTouch]
+        addGestureRecognizer(redoSwipe)
+
         scrollView.panGestureRecognizer.allowedTouchTypes = [directTouch]
+        scrollView.panGestureRecognizer.maximumNumberOfTouches = 2
         scrollView.pinchGestureRecognizer?.allowedTouchTypes = [directTouch]
 
         zoomContentView.backgroundColor = .clear
@@ -234,6 +597,12 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         }
         scrollView.onPencilCancelled = { [weak self] _ in
             self?.handlePencilCancelled()
+        }
+        scrollView.onThreeFingerPinch = { [weak self] in
+            self?.handleThreeFingerCopy()
+        }
+        scrollView.onThreeFingerSpread = { [weak self] viewCenter in
+            self?.handleThreeFingerPaste(at: viewCenter)
         }
 
         addSubview(scrollView)
@@ -292,6 +661,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         renderView.worldOrigin = worldOrigin
         renderView.zoom = scrollView.zoomScale
         renderView.setNeedsDisplay()
+        notifySelectionMenuPosition(animated: false)
     }
 
     private func recenterIfNeeded() {
@@ -324,6 +694,51 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
     // MARK: - Apple Pencil Drawing
 
+    private func viewPoint(from worldPoint: CGPoint) -> CGPoint {
+        let zoom = scrollView.zoomScale
+        let offset = scrollView.contentOffset
+        return CGPoint(
+            x: (worldPoint.x + worldOrigin.x) * zoom - offset.x,
+            y: (worldPoint.y + worldOrigin.y) * zoom - offset.y
+        )
+    }
+
+    private func notifySelectionMenuPosition(animated: Bool = true) {
+        guard let frame = renderView.selectionFrame, activeSelectionInteraction == nil else {
+            onSelectionAnchorChange?(nil, animated)
+            return
+        }
+        let localBox = frame.localRect
+        let localCorners = [
+            CGPoint(x: localBox.minX, y: localBox.minY),
+            CGPoint(x: localBox.maxX, y: localBox.minY),
+            CGPoint(x: localBox.maxX, y: localBox.maxY),
+            CGPoint(x: localBox.minX, y: localBox.maxY)
+        ]
+        let viewCorners = localCorners.map { viewPoint(from: frame.toWorld($0)) }
+        let minX = viewCorners.map(\.x).min() ?? 0
+        let maxX = viewCorners.map(\.x).max() ?? 0
+        let maxY = viewCorners.map(\.y).max() ?? 0
+        onSelectionAnchorChange?(CGPoint(x: (minX + maxX) * 0.5, y: maxY + 36.0), animated)
+    }
+
+    private var activeEraserMode: ToolOption? {
+        guard toolSelection.tool == .eraser else { return nil }
+        let options = CanvasTool.eraser.options
+        let idx = min(max(toolSelection.optionIndex, 0), options.count - 1)
+        return options[idx]
+    }
+
+    private var activeInkColor: UIColor {
+        let options = toolSelection.tool.options
+        guard !options.isEmpty else { return .white }
+        let idx = min(max(toolSelection.optionIndex, 0), options.count - 1)
+        if case .ink(let color) = options[idx] {
+            return UIColor(color)
+        }
+        return .white
+    }
+
     private func worldPoint(from viewPoint: CGPoint) -> CGPoint {
         let zoom = scrollView.zoomScale
         let offset = scrollView.contentOffset
@@ -335,6 +750,37 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
     private func handlePencilBegan(_ touch: UITouch, event: UIEvent?) {
         resetShapeEstimation()
+
+        if activeEraserMode != nil {
+            clearLassoSelection()
+            isErasing = true
+            strokesBeforeErase = renderView.strokes
+            didEraseInGesture = false
+            let pt = worldPoint(from: touch.preciseLocation(in: self))
+            lastEraserWorldPoint = pt
+            performErase(from: pt, to: pt)
+            renderView.setNeedsDisplay()
+            return
+        }
+
+        if toolSelection.tool == .lasso {
+            let pt = worldPoint(from: touch.preciseLocation(in: self))
+            if let interaction = hitTestSelectionHandle(at: pt) {
+                activeSelectionInteraction = interaction
+                strokesBeforeTransform = renderView.strokes
+                frameBeforeTransform = renderView.selectionFrame
+                didTransformSelection = false
+            } else {
+                clearLassoSelection()
+                renderView.lassoPoints = [pt]
+            }
+            renderView.setNeedsDisplay()
+            return
+        }
+
+        clearLassoSelection()
+        isErasing = false
+        renderView.activeStrokeColor = activeInkColor
         renderView.activePoints.removeAll(keepingCapacity: true)
         appendSamples(for: touch, from: event)
         holdAnchorScreenPoint = touch.preciseLocation(in: self)
@@ -343,6 +789,38 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     private func handlePencilMoved(_ touch: UITouch, event: UIEvent?) {
+        if isErasing {
+            let samples = event?.coalescedTouches(for: touch) ?? [touch]
+            for sample in samples {
+                let pt = worldPoint(from: sample.preciseLocation(in: self))
+                let prev = lastEraserWorldPoint ?? pt
+                performErase(from: prev, to: pt)
+                lastEraserWorldPoint = pt
+            }
+            renderView.setNeedsDisplay()
+            return
+        }
+
+        if toolSelection.tool == .lasso {
+            if let interaction = activeSelectionInteraction {
+                let pt = worldPoint(from: touch.preciseLocation(in: self))
+                applySelectionInteraction(interaction, currentPoint: pt)
+            } else {
+                let samples = event?.coalescedTouches(for: touch) ?? [touch]
+                for sample in samples {
+                    let pt = worldPoint(from: sample.preciseLocation(in: self))
+                    if let last = renderView.lassoPoints.last {
+                        let dx = pt.x - last.x
+                        let dy = pt.y - last.y
+                        if dx * dx + dy * dy < 0.25 { continue }
+                    }
+                    renderView.lassoPoints.append(pt)
+                }
+            }
+            renderView.setNeedsDisplay()
+            return
+        }
+
         let screenPoint = touch.preciseLocation(in: self)
 
         if let baseShape = baseEstimatedShape {
@@ -368,6 +846,40 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     private func handlePencilEnded(_ touch: UITouch, event: UIEvent?) {
+        if isErasing {
+            let pt = worldPoint(from: touch.preciseLocation(in: self))
+            let prev = lastEraserWorldPoint ?? pt
+            performErase(from: prev, to: pt)
+            if didEraseInGesture, let before = strokesBeforeErase {
+                undoHistory.append(before)
+                redoHistory.removeAll(keepingCapacity: true)
+            }
+            finishErasing()
+            renderView.setNeedsDisplay()
+            return
+        }
+
+        if toolSelection.tool == .lasso {
+            if activeSelectionInteraction != nil {
+                if didTransformSelection, let before = strokesBeforeTransform {
+                    undoHistory.append(before)
+                    redoHistory.removeAll(keepingCapacity: true)
+                }
+                activeSelectionInteraction = nil
+                strokesBeforeTransform = nil
+                frameBeforeTransform = nil
+                didTransformSelection = false
+                notifySelectionMenuPosition()
+            } else {
+                let pt = worldPoint(from: touch.preciseLocation(in: self))
+                renderView.lassoPoints.append(pt)
+                finalizeLassoSelection()
+                renderView.lassoPoints.removeAll(keepingCapacity: true)
+            }
+            renderView.setNeedsDisplay()
+            return
+        }
+
         cancelShapeHoldTimer()
         if let estimated = renderView.estimatedShape {
             commitStrokePath(estimated.path)
@@ -384,15 +896,514 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     private func handlePencilCancelled() {
+        if isErasing {
+            if let before = strokesBeforeErase {
+                renderView.strokes = before
+            }
+            finishErasing()
+            renderView.setNeedsDisplay()
+            return
+        }
+
+        if toolSelection.tool == .lasso {
+            if activeSelectionInteraction != nil, let before = strokesBeforeTransform {
+                renderView.strokes = before
+                renderView.selectionFrame = frameBeforeTransform
+            }
+            activeSelectionInteraction = nil
+            strokesBeforeTransform = nil
+            frameBeforeTransform = nil
+            didTransformSelection = false
+            renderView.lassoPoints.removeAll(keepingCapacity: true)
+            renderView.setNeedsDisplay()
+            return
+        }
+
         resetShapeEstimation()
         renderView.activePoints.removeAll(keepingCapacity: true)
         renderView.setNeedsDisplay()
     }
 
+    private func finishErasing() {
+        isErasing = false
+        lastEraserWorldPoint = nil
+        strokesBeforeErase = nil
+        didEraseInGesture = false
+        renderView.eraserIndicator = nil
+    }
+
+    private func performErase(from start: CGPoint, to end: CGPoint) {
+        let radius = Self.eraserScreenRadius / max(scrollView.zoomScale, 0.1)
+        renderView.eraserIndicator = (center: end, radius: radius)
+
+        guard let mode = activeEraserMode else { return }
+        switch mode {
+        case .object:
+            eraseObjects(from: start, to: end, radius: radius)
+        case .precision:
+            erasePrecision(from: start, to: end, radius: radius)
+        case .ink:
+            break
+        }
+    }
+
+    private func eraseObjects(from start: CGPoint, to end: CGPoint, radius: CGFloat) {
+        let hitBox = CGRect(
+            x: min(start.x, end.x) - radius,
+            y: min(start.y, end.y) - radius,
+            width: abs(end.x - start.x) + radius * 2.0,
+            height: abs(end.y - start.y) + radius * 2.0
+        )
+
+        let maxSeg = max(2.0 / max(scrollView.zoomScale, 0.1), radius * 0.5)
+        var hitIndices: Set<Int> = []
+
+        for (idx, stroke) in renderView.strokes.enumerated() {
+            guard stroke.bounds.intersects(hitBox) else { continue }
+            let subpaths = Self.flattenPath(stroke.path, maxSegmentLength: maxSeg)
+            let isHit = subpaths.contains { pts in
+                guard !pts.isEmpty else { return false }
+                if pts.count == 1 {
+                    return Self.pointToSegmentDistance(pts[0], segA: start, segB: end) <= radius
+                }
+                for i in 0..<(pts.count - 1) {
+                    if Self.segmentToSegmentDistance(pts[i], pts[i + 1], start, end) <= radius {
+                        return true
+                    }
+                }
+                return false
+            }
+            if isHit {
+                hitIndices.insert(idx)
+            }
+        }
+
+        guard !hitIndices.isEmpty else { return }
+        let indicesToErase = wordCluster(containing: hitIndices)
+        didEraseInGesture = true
+        renderView.strokes = renderView.strokes.enumerated()
+            .filter { !indicesToErase.contains($0.offset) }
+            .map(\.element)
+    }
+
+    // MARK: - Word Clustering & Lasso Selection
+
+    private func wordCluster(containing seeds: Set<Int>) -> Set<Int> {
+        let strokes = renderView.strokes
+        guard !seeds.isEmpty else { return [] }
+
+        var cluster = seeds
+        var queue = Array(seeds)
+        let pad = Self.strokeWidth * 2.0
+        let maxWordStrokeSize: CGFloat = 140.0
+        let maxHorizontalGap: CGFloat = 5.5
+        let maxVerticalGap: CGFloat = 7.0
+
+        while let idx = queue.popLast() {
+            let a = strokes[idx].bounds.insetBy(dx: pad, dy: pad)
+            guard max(a.width, a.height) <= maxWordStrokeSize else { continue }
+
+            for (otherIdx, other) in strokes.enumerated() where !cluster.contains(otherIdx) {
+                let b = other.bounds.insetBy(dx: pad, dy: pad)
+                guard max(b.width, b.height) <= maxWordStrokeSize else { continue }
+
+                let dx = max(0, max(a.minX, b.minX) - min(a.maxX, b.maxX))
+                let dy = max(0, max(a.minY, b.minY) - min(a.maxY, b.maxY))
+
+                // Adjacent letters overlap vertically with a tight horizontal gap;
+                // diacritics/i-dots/t-crossbars overlap horizontally with a tight vertical gap.
+                let sameWordLetters = (dy == 0 && dx <= maxHorizontalGap)
+                let diacritic = (dx == 0 && dy <= maxVerticalGap)
+                if sameWordLetters || diacritic {
+                    cluster.insert(otherIdx)
+                    queue.append(otherIdx)
+                }
+            }
+        }
+        return cluster
+    }
+
+    private func clearLassoSelection() {
+        selectedIndices.removeAll()
+        renderView.selectionFrame = nil
+        renderView.lassoPoints.removeAll(keepingCapacity: true)
+        activeSelectionInteraction = nil
+        strokesBeforeTransform = nil
+        frameBeforeTransform = nil
+        didTransformSelection = false
+        notifySelectionMenuPosition()
+    }
+
+    private func updateSelectionBox() {
+        guard !selectedIndices.isEmpty else {
+            renderView.selectionFrame = nil
+            notifySelectionMenuPosition()
+            return
+        }
+
+        let validIndices = selectedIndices.filter { $0 < renderView.strokes.count }
+        guard let firstIdx = validIndices.first else {
+            renderView.selectionFrame = nil
+            return
+        }
+
+        let candidateAngle = renderView.strokes[firstIdx].selectionAngle
+        let sharesAngle = validIndices.allSatisfy {
+            abs(renderView.strokes[$0].selectionAngle - candidateAngle) < 0.02
+        }
+        let frameAngle: CGFloat = sharesAngle ? candidateAngle : 0
+
+        if abs(frameAngle) < 1e-4 {
+            var unionRect: CGRect?
+            for idx in validIndices {
+                let b = renderView.strokes[idx].bounds
+                unionRect = unionRect.map { $0.union(b) } ?? b
+            }
+            if let rect = unionRect {
+                renderView.selectionFrame = SelectionFrame(
+                    center: CGPoint(x: rect.midX, y: rect.midY),
+                    size: rect.size,
+                    angle: 0
+                )
+            } else {
+                renderView.selectionFrame = nil
+            }
+            notifySelectionMenuPosition()
+            return
+        }
+
+        // Compute tight bounding box in the strokes' remembered rotated coordinate space
+        let pad = Self.strokeWidth * 2.0
+        var invTransform = CGAffineTransform(rotationAngle: -frameAngle)
+        var localUnion: CGRect?
+        for idx in validIndices {
+            if let localPath = renderView.strokes[idx].path.copy(using: &invTransform) {
+                let b = localPath.boundingBoxOfPath.insetBy(dx: -pad, dy: -pad)
+                localUnion = localUnion.map { $0.union(b) } ?? b
+            }
+        }
+        if let localRect = localUnion {
+            let localCenter = CGPoint(x: localRect.midX, y: localRect.midY)
+            let c = cos(frameAngle)
+            let s = sin(frameAngle)
+            let worldCenter = CGPoint(
+                x: localCenter.x * c - localCenter.y * s,
+                y: localCenter.x * s + localCenter.y * c
+            )
+            renderView.selectionFrame = SelectionFrame(
+                center: worldCenter,
+                size: localRect.size,
+                angle: frameAngle
+            )
+        } else {
+            renderView.selectionFrame = nil
+        }
+        notifySelectionMenuPosition()
+    }
+
+    private func hitTestSelectionHandle(at pt: CGPoint) -> SelectionInteraction? {
+        guard let frame = renderView.selectionFrame, !selectedIndices.isEmpty else { return nil }
+        let zoom = max(scrollView.zoomScale, 0.1)
+        let handleRadius = 32.0 / zoom
+        let localPt = frame.toLocal(pt)
+        let localBox = frame.localRect
+        let rotateCenter = CGPoint(x: 0, y: localBox.minY - 28.0 / zoom)
+
+        if hypot(localPt.x - rotateCenter.x, localPt.y - rotateCenter.y) <= handleRadius {
+            return .rotate(center: frame.center, startAngle: atan2(pt.y - frame.center.y, pt.x - frame.center.x))
+        }
+
+        let corners: [(corner: CGPoint, anchor: CGPoint)] = [
+            (CGPoint(x: localBox.minX, y: localBox.minY), CGPoint(x: localBox.maxX, y: localBox.maxY)),
+            (CGPoint(x: localBox.maxX, y: localBox.minY), CGPoint(x: localBox.minX, y: localBox.maxY)),
+            (CGPoint(x: localBox.maxX, y: localBox.maxY), CGPoint(x: localBox.minX, y: localBox.minY)),
+            (CGPoint(x: localBox.minX, y: localBox.maxY), CGPoint(x: localBox.maxX, y: localBox.minY))
+        ]
+        for (localCorner, localAnchor) in corners {
+            if hypot(localPt.x - localCorner.x, localPt.y - localCorner.y) <= handleRadius {
+                let worldAnchor = frame.toWorld(localAnchor)
+                let startDist = max(1e-3, hypot(pt.x - worldAnchor.x, pt.y - worldAnchor.y))
+                return .resize(anchor: worldAnchor, startDistance: startDist)
+            }
+        }
+
+        let hitPad = 12.0 / zoom
+        if localBox.insetBy(dx: -hitPad, dy: -hitPad).contains(localPt) {
+            return .move(startPoint: pt)
+        }
+        return nil
+    }
+
+    private func applySelectionInteraction(_ interaction: SelectionInteraction, currentPoint: CGPoint) {
+        guard let baseStrokes = strokesBeforeTransform, let baseFrame = frameBeforeTransform else { return }
+
+        var transform: CGAffineTransform
+        var nextFrame = baseFrame
+        var deltaAngle: CGFloat = 0
+
+        switch interaction {
+        case .move(let startPoint):
+            let dx = currentPoint.x - startPoint.x
+            let dy = currentPoint.y - startPoint.y
+            guard abs(dx) > 1e-4 || abs(dy) > 1e-4 else { return }
+            transform = CGAffineTransform(translationX: dx, y: dy)
+            nextFrame.center = CGPoint(x: baseFrame.center.x + dx, y: baseFrame.center.y + dy)
+
+        case .resize(let anchor, let startDist):
+            let currDist = hypot(currentPoint.x - anchor.x, currentPoint.y - anchor.y)
+            let scale = max(0.2, min(5.0, currDist / startDist))
+            transform = CGAffineTransform(translationX: anchor.x, y: anchor.y)
+                .scaledBy(x: scale, y: scale)
+                .translatedBy(x: -anchor.x, y: -anchor.y)
+            nextFrame.size = CGSize(width: baseFrame.size.width * scale, height: baseFrame.size.height * scale)
+            nextFrame.center = CGPoint(
+                x: anchor.x + (baseFrame.center.x - anchor.x) * scale,
+                y: anchor.y + (baseFrame.center.y - anchor.y) * scale
+            )
+
+        case .rotate(let center, let startAngle):
+            let rawDelta = atan2(currentPoint.y - center.y, currentPoint.x - center.x) - startAngle
+            let snappedTarget = ShapeRecognizer.snapAngleIfNear45(baseFrame.angle + rawDelta, thresholdDegrees: 7.0)
+            let angle = snappedTarget - baseFrame.angle
+            deltaAngle = angle
+            transform = CGAffineTransform(translationX: center.x, y: center.y)
+                .rotated(by: angle)
+                .translatedBy(x: -center.x, y: -center.y)
+            nextFrame.angle = snappedTarget
+        }
+
+        let pad = Self.strokeWidth * 2.0
+        for idx in selectedIndices where idx < baseStrokes.count {
+            let base = baseStrokes[idx]
+            var t = transform
+            if let movedPath = base.path.copy(using: &t) {
+                let newBounds = movedPath.boundingBoxOfPath.insetBy(dx: -pad, dy: -pad)
+                renderView.strokes[idx] = Stroke(
+                    path: movedPath,
+                    bounds: newBounds,
+                    color: base.color,
+                    selectionAngle: base.selectionAngle + deltaAngle
+                )
+            }
+        }
+        didTransformSelection = true
+        renderView.selectionFrame = nextFrame
+        notifySelectionMenuPosition()
+    }
+
+    @objc private func handleFingerTap(_ gesture: UITapGestureRecognizer) {
+        guard gesture.state == .ended else { return }
+        let pt = worldPoint(from: gesture.location(in: self))
+        if selectWordAtPoint(pt) {
+            renderView.setNeedsDisplay()
+        } else if !selectedIndices.isEmpty {
+            clearLassoSelection()
+            renderView.setNeedsDisplay()
+        }
+    }
+
+    @objc private func handleSelectionPan(_ gesture: UIPanGestureRecognizer) {
+        let pt = worldPoint(from: gesture.location(in: self))
+        switch gesture.state {
+        case .began:
+            if let interaction = hitTestSelectionHandle(at: pt) {
+                activeSelectionInteraction = interaction
+                strokesBeforeTransform = renderView.strokes
+                frameBeforeTransform = renderView.selectionFrame
+                didTransformSelection = false
+            }
+        case .changed:
+            if let interaction = activeSelectionInteraction {
+                applySelectionInteraction(interaction, currentPoint: pt)
+                renderView.setNeedsDisplay()
+            }
+        case .ended:
+            if didTransformSelection, let before = strokesBeforeTransform {
+                undoHistory.append(before)
+                redoHistory.removeAll(keepingCapacity: true)
+            }
+            activeSelectionInteraction = nil
+            strokesBeforeTransform = nil
+            frameBeforeTransform = nil
+            didTransformSelection = false
+            notifySelectionMenuPosition()
+        case .cancelled, .failed:
+            if let before = strokesBeforeTransform {
+                renderView.strokes = before
+                renderView.selectionFrame = frameBeforeTransform
+                renderView.setNeedsDisplay()
+            }
+            activeSelectionInteraction = nil
+            strokesBeforeTransform = nil
+            frameBeforeTransform = nil
+            didTransformSelection = false
+        default:
+            break
+        }
+    }
+
+    @discardableResult
+    private func selectWordAtPoint(_ tapPoint: CGPoint) -> Bool {
+        let zoom = max(scrollView.zoomScale, 0.1)
+        let hitRadius = 16.0 / zoom
+        let maxSeg = max(2.0 / zoom, hitRadius * 0.5)
+        for (idx, stroke) in renderView.strokes.enumerated() {
+            guard stroke.bounds.insetBy(dx: -hitRadius, dy: -hitRadius).contains(tapPoint) else { continue }
+            let subpaths = Self.flattenPath(stroke.path, maxSegmentLength: maxSeg)
+            let isHit = subpaths.contains { sub in
+                guard !sub.isEmpty else { return false }
+                if sub.count == 1 {
+                    return hypot(sub[0].x - tapPoint.x, sub[0].y - tapPoint.y) <= hitRadius
+                }
+                for i in 0..<(sub.count - 1) {
+                    if Self.pointToSegmentDistance(tapPoint, segA: sub[i], segB: sub[i + 1]) <= hitRadius {
+                        return true
+                    }
+                }
+                return false
+            }
+            if isHit {
+                selectedIndices = wordCluster(containing: [idx])
+                updateSelectionBox()
+                return true
+            }
+        }
+        return false
+    }
+
+    private func finalizeLassoSelection() {
+        let pts = renderView.lassoPoints
+        guard !pts.isEmpty else { return }
+
+        let zoom = max(scrollView.zoomScale, 0.1)
+        var length: CGFloat = 0
+        for i in 1..<pts.count {
+            length += hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+        }
+
+        if length < 16.0 / zoom {
+            if !selectWordAtPoint(pts[0]) {
+                selectedIndices.removeAll()
+                updateSelectionBox()
+            }
+            return
+        }
+
+        // Circled objects with lasso -> select circled words & shapes
+        let lassoBox = pts.reduce(CGRect(origin: pts[0], size: .zero)) { rect, pt in
+            rect.union(CGRect(origin: pt, size: .zero))
+        }
+        let maxSeg = max(4.0 / zoom, 8.0 / zoom)
+        var hitSeeds: Set<Int> = []
+
+        for (idx, stroke) in renderView.strokes.enumerated() {
+            guard stroke.bounds.intersects(lassoBox) else { continue }
+            let subpaths = Self.flattenPath(stroke.path, maxSegmentLength: maxSeg)
+            let samples = subpaths.flatMap { $0 }
+            guard !samples.isEmpty else { continue }
+            let insideCount = samples.reduce(0) { count, pt in
+                count + (Self.pointInPolygon(pt, polygon: pts) ? 1 : 0)
+            }
+            if Double(insideCount) / Double(samples.count) >= 0.5 {
+                hitSeeds.insert(idx)
+            }
+        }
+
+        selectedIndices = wordCluster(containing: hitSeeds)
+        updateSelectionBox()
+    }
+
+    private static func pointInPolygon(_ point: CGPoint, polygon: [CGPoint]) -> Bool {
+        guard polygon.count >= 3 else { return false }
+        var inside = false
+        var j = polygon.count - 1
+        for i in 0..<polygon.count {
+            let pi = polygon[i]
+            let pj = polygon[j]
+            if ((pi.y > point.y) != (pj.y > point.y)) &&
+                (point.x < (pj.x - pi.x) * (point.y - pi.y) / (pj.y - pi.y) + pi.x) {
+                inside.toggle()
+            }
+            j = i
+        }
+        return inside
+    }
+
+    private func erasePrecision(from start: CGPoint, to end: CGPoint, radius: CGFloat) {
+        let hitBox = CGRect(
+            x: min(start.x, end.x) - radius,
+            y: min(start.y, end.y) - radius,
+            width: abs(end.x - start.x) + radius * 2.0,
+            height: abs(end.y - start.y) + radius * 2.0
+        )
+
+        var updated: [Stroke] = []
+        updated.reserveCapacity(renderView.strokes.count)
+        let maxSeg = max(1.5 / max(scrollView.zoomScale, 0.1), radius * 0.35)
+        let pad = Self.strokeWidth * 2.0
+
+        for stroke in renderView.strokes {
+            guard stroke.bounds.intersects(hitBox) else {
+                updated.append(stroke)
+                continue
+            }
+
+            let subpaths = Self.flattenPath(stroke.path, maxSegmentLength: maxSeg)
+            var strokeWasModified = false
+            var replacementPaths: [CGPath] = []
+
+            for pts in subpaths {
+                guard pts.count >= 2 else {
+                    if let pt = pts.first, Self.pointToSegmentDistance(pt, segA: start, segB: end) <= radius {
+                        strokeWasModified = true
+                    } else if !pts.isEmpty {
+                        replacementPaths.append(Self.polylinePath(for: pts))
+                    }
+                    continue
+                }
+
+                var currentPiece: [CGPoint] = []
+                for i in 0..<(pts.count - 1) {
+                    let a = pts[i]
+                    let b = pts[i + 1]
+                    if Self.segmentToSegmentDistance(a, b, start, end) <= radius {
+                        strokeWasModified = true
+                        if currentPiece.count >= 2 {
+                            replacementPaths.append(Self.polylinePath(for: currentPiece))
+                        }
+                        currentPiece.removeAll(keepingCapacity: true)
+                    } else {
+                        if currentPiece.isEmpty {
+                            currentPiece.append(a)
+                        }
+                        currentPiece.append(b)
+                    }
+                }
+                if currentPiece.count >= 2 {
+                    replacementPaths.append(Self.polylinePath(for: currentPiece))
+                }
+            }
+
+            if strokeWasModified {
+                didEraseInGesture = true
+                for path in replacementPaths {
+                    let bounds = path.boundingBoxOfPath.insetBy(dx: -pad, dy: -pad)
+                    updated.append(Stroke(path: path, bounds: bounds, color: stroke.color, selectionAngle: stroke.selectionAngle))
+                }
+            } else {
+                updated.append(stroke)
+            }
+        }
+
+        renderView.strokes = updated
+    }
+
     private func commitStrokePath(_ path: CGPath) {
+        undoHistory.append(renderView.strokes)
+        redoHistory.removeAll(keepingCapacity: true)
         let pad = Self.strokeWidth * 2.0
         let bounds = path.boundingBoxOfPath.insetBy(dx: -pad, dy: -pad)
-        renderView.strokes.append(Stroke(path: path, bounds: bounds))
+        renderView.strokes.append(Stroke(path: path, bounds: bounds, color: renderView.activeStrokeColor))
     }
 
     private func scheduleShapeHoldTimer() {
@@ -467,5 +1478,133 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             path.addLine(to: last)
         }
         return path
+    }
+
+    private static func polylinePath(for points: [CGPoint]) -> CGPath {
+        let path = CGMutablePath()
+        guard let first = points.first else { return path }
+        path.move(to: first)
+        for pt in points.dropFirst() {
+            path.addLine(to: pt)
+        }
+        return path
+    }
+
+    private static func flattenPath(_ path: CGPath, maxSegmentLength: CGFloat) -> [[CGPoint]] {
+        var subpaths: [[CGPoint]] = []
+        var current: [CGPoint] = []
+        var subpathStart: CGPoint?
+
+        func appendSubdividedLine(from a: CGPoint, to b: CGPoint) {
+            let d = hypot(b.x - a.x, b.y - a.y)
+            let steps = max(1, Int(ceil(d / maxSegmentLength)))
+            for s in 1...steps {
+                let t = CGFloat(s) / CGFloat(steps)
+                current.append(CGPoint(x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y)))
+            }
+        }
+
+        path.applyWithBlock { elementPtr in
+            let element = elementPtr.pointee
+            switch element.type {
+            case .moveToPoint:
+                if !current.isEmpty {
+                    subpaths.append(current)
+                }
+                let pt = element.points[0]
+                current = [pt]
+                subpathStart = pt
+
+            case .addLineToPoint:
+                let prev = current.last ?? .zero
+                appendSubdividedLine(from: prev, to: element.points[0])
+
+            case .addQuadCurveToPoint:
+                let p0 = current.last ?? .zero
+                let p1 = element.points[0]
+                let p2 = element.points[1]
+                let approxLen = hypot(p1.x - p0.x, p1.y - p0.y) + hypot(p2.x - p1.x, p2.y - p1.y)
+                let steps = max(4, Int(ceil(approxLen / maxSegmentLength)))
+                for s in 1...steps {
+                    let t = CGFloat(s) / CGFloat(steps)
+                    let mt = 1.0 - t
+                    let pt = CGPoint(
+                        x: mt * mt * p0.x + 2 * mt * t * p1.x + t * t * p2.x,
+                        y: mt * mt * p0.y + 2 * mt * t * p1.y + t * t * p2.y
+                    )
+                    current.append(pt)
+                }
+
+            case .addCurveToPoint:
+                let p0 = current.last ?? .zero
+                let p1 = element.points[0]
+                let p2 = element.points[1]
+                let p3 = element.points[2]
+                let approxLen = hypot(p1.x - p0.x, p1.y - p0.y)
+                    + hypot(p2.x - p1.x, p2.y - p1.y)
+                    + hypot(p3.x - p2.x, p3.y - p2.y)
+                let steps = max(6, Int(ceil(approxLen / maxSegmentLength)))
+                for s in 1...steps {
+                    let t = CGFloat(s) / CGFloat(steps)
+                    let mt = 1.0 - t
+                    let mt2 = mt * mt
+                    let t2 = t * t
+                    let pt = CGPoint(
+                        x: mt2 * mt * p0.x + 3 * mt2 * t * p1.x + 3 * mt * t2 * p2.x + t2 * t * p3.x,
+                        y: mt2 * mt * p0.y + 3 * mt2 * t * p1.y + 3 * mt * t2 * p2.y + t2 * t * p3.y
+                    )
+                    current.append(pt)
+                }
+
+            case .closeSubpath:
+                if let start = subpathStart, let prev = current.last {
+                    appendSubdividedLine(from: prev, to: start)
+                }
+                if !current.isEmpty {
+                    subpaths.append(current)
+                    current = []
+                }
+                subpathStart = nil
+
+            @unknown default:
+                break
+            }
+        }
+
+        if !current.isEmpty {
+            subpaths.append(current)
+        }
+        return subpaths
+    }
+
+    private static func pointToSegmentDistance(_ p: CGPoint, segA a: CGPoint, segB b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let lenSq = dx * dx + dy * dy
+        guard lenSq > 1e-8 else { return hypot(p.x - a.x, p.y - a.y) }
+        let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
+        return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+    }
+
+    private static func segmentToSegmentDistance(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint, _ d: CGPoint) -> CGFloat {
+        if segmentsIntersect(a, b, c, d) { return 0 }
+        return min(
+            pointToSegmentDistance(a, segA: c, segB: d),
+            pointToSegmentDistance(b, segA: c, segB: d),
+            pointToSegmentDistance(c, segA: a, segB: b),
+            pointToSegmentDistance(d, segA: a, segB: b)
+        )
+    }
+
+    private static func segmentsIntersect(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint, _ d: CGPoint) -> Bool {
+        func cross(_ o: CGPoint, _ p: CGPoint, _ q: CGPoint) -> CGFloat {
+            (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x)
+        }
+        let d1 = cross(c, d, a)
+        let d2 = cross(c, d, b)
+        let d3 = cross(a, b, c)
+        let d4 = cross(a, b, d)
+        return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0))
+            && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
     }
 }
