@@ -2,14 +2,28 @@ import SwiftUI
 import UIKit
 
 struct InfiniteCanvas: UIViewRepresentable {
+    var onEdgeDrag: (UIPanGestureRecognizer) -> Void
+
     func makeUIView(context: Context) -> InfiniteCanvasView {
-        InfiniteCanvasView()
+        let view = InfiniteCanvasView()
+        view.onEdgeDrag = onEdgeDrag
+        return view
     }
 
     func updateUIView(_ uiView: InfiniteCanvasView, context: Context) {}
 }
 
-final class InfiniteCanvasView: UIView, UIScrollViewDelegate {
+final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+    var onEdgeDrag: ((UIPanGestureRecognizer) -> Void)?
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        touch.location(in: self).x <= 32
+    }
+
+    @objc private func edgeDragged(_ gesture: UIPanGestureRecognizer) {
+        onEdgeDrag?(gesture)
+    }
+
     private struct Stroke {
         let path: CGPath
         let bounds: CGRect
@@ -182,6 +196,13 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate {
         scrollView.isMultipleTouchEnabled = true
 
         let directTouch = NSNumber(value: UITouch.TouchType.direct.rawValue)
+        let edgePan = UIPanGestureRecognizer(target: self, action: #selector(edgeDragged))
+        edgePan.allowedTouchTypes = [directTouch]
+        edgePan.maximumNumberOfTouches = 1
+        edgePan.delegate = self
+        addGestureRecognizer(edgePan)
+        scrollView.panGestureRecognizer.require(toFail: edgePan)
+
         scrollView.panGestureRecognizer.allowedTouchTypes = [directTouch]
         scrollView.pinchGestureRecognizer?.allowedTouchTypes = [directTouch]
 
