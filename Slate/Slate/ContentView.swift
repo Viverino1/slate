@@ -28,11 +28,21 @@ struct ContentView: View {
         case .began, .changed:
             drag?.move(to: point)
         case .ended:
-            if var finished = drag {
-                finished.move(to: point)
-                selection = finished.selection
+            guard var finished = drag else { return }
+            finished.release(at: point, velocityY: gesture.velocity(in: gesture.view).y)
+            selection = finished.selection
+            guard finished.isCoasting else {
+                drag = nil
+                return
             }
-            drag = nil
+
+            let released = finished
+            withAnimation(.timingCurve(0.18, 0.65, 0.3, 1, duration: 0.42), completionCriteria: .removed) {
+                drag = released
+            } completion: {
+                // A new edge drag can interrupt the glide.
+                if drag?.id == released.id { drag = nil }
+            }
         default:
             drag = nil
         }

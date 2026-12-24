@@ -1,13 +1,18 @@
 import SwiftUI
 
+private extension Color {
+    static let markerGreen = Color(red: 0.39, green: 0.75, blue: 0.54)
+}
+
 enum CanvasTool: Int, CaseIterable {
-    case pencil, highlighter, eraser
+    case pen, highlighter, lasso, eraser
 
     var options: [ToolOption] {
         switch self {
-        case .pencil: [.ink(.red), .ink(.white), .ink(.blue)]
-        case .highlighter: [.ink(.yellow), .ink(.green)]
-        case .eraser: [.precision, .object]
+        case .pen: [.ink(.white), .ink(.red), .ink(.blue)]
+        case .highlighter: [.ink(.yellow), .ink(.markerGreen)]
+        case .eraser: [.object, .precision]
+        case .lasso: []
         }
     }
 }
@@ -18,7 +23,7 @@ enum ToolOption {
 
 struct ToolSelection {
     var toolIndex = 0
-    var optionIndices: [CanvasTool: Int] = [.pencil: 1]
+    var optionIndices: [CanvasTool: Int] = [:]
 
     var tool: CanvasTool {
         CanvasTool.allCases[toolIndex]
@@ -28,27 +33,65 @@ struct ToolSelection {
 }
 
 struct SwitcherDrag {
+    let id = UUID()
     var selection: ToolSelection
+    private(set) var isCoasting = false
+    private static let toolPitch: CGFloat = 58
     private static let toolZoneWidth: CGFloat = 64
     private(set) var progress: CGFloat = 0
     private(set) var choosingOption = false
     private var anchorY: CGFloat
+    private let startY: CGFloat
+    private let startTime = CACurrentMediaTime()
+    private var crossedLanes = false
 
     init(selection: ToolSelection, origin: CGPoint) {
         self.selection = selection
+        startY = origin.y
         anchorY = origin.y
     }
 
+    mutating func release(at point: CGPoint, velocityY: CGFloat) {
+        let wasChoosingOption = choosingOption
+        move(to: point)
+        guard !choosingOption, !wasChoosingOption else { return }
+
+        // UIKit can report a much slower final sample as the finger lifts.
+        // Only supplement it for a short, uninterrupted, same-direction flick.
+        var velocity = velocityY
+        let elapsed = CACurrentMediaTime() - startTime
+        let displacement = point.y - startY
+        if !crossedLanes, elapsed < 0.22, abs(displacement) >= 36,
+           displacement * velocityY >= 0 {
+            let average = displacement / max(elapsed, 0.06)
+            if abs(average) > abs(velocity) { velocity = average }
+        }
+        guard abs(velocity) >= 280 else { return }
+
+        let last = CanvasTool.allCases.count - 1
+        if abs(velocity) >= 550 {
+            selection.toolIndex = velocity < 0 ? last : 0
+        } else {
+            // Project a softer release under constant deceleration, in tool pitches.
+            let travel = velocity * abs(velocity) / (2 * 2000 * Self.toolPitch)
+            let projected = CGFloat(selection.toolIndex) + progress - travel
+            selection.toolIndex = min(max(Int(projected.rounded()), 0), last)
+        }
+        progress = 0
+        isCoasting = true
+    }
+
     mutating func move(to point: CGPoint) {
-        let inOptions = point.x > Self.toolZoneWidth
+        let inOptions = point.x > Self.toolZoneWidth && !selection.tool.options.isEmpty
         if inOptions != choosingOption {
+            crossedLanes = true
             choosingOption = inOptions
             progress = 0
             anchorY = point.y
             return
         }
 
-        let pitch: CGFloat = choosingOption ? 48 : 58
+        let pitch: CGFloat = choosingOption ? 48 : Self.toolPitch
         let current = choosingOption ? selection.optionIndex : selection.toolIndex
         let last = (choosingOption ? selection.tool.options.count : CanvasTool.allCases.count) - 1
         let distance = (anchorY - point.y) / pitch
@@ -78,34 +121,50 @@ struct ToolSwitcher: View {
     private var selection: ToolSelection { drag.selection }
 
     var body: some View {
-        GeometryReader { bounds in
-            HStack(spacing: 10) {
-                wheel(CanvasTool.allCases, index: selection.toolIndex, active: !drag.choosingOption, size: 82) { tool in
-                    ToolTipArtwork(tool: tool, option: tool.options[selection.optionIndices[tool, default: 0]])
-                }
-                ZStack {
-                    if drag.choosingOption {
-                        wheel(selection.tool.options, index: selection.optionIndex,
-                              active: true, size: 60, icon: optionIcon)
-                            .transition(.scale(scale: 0.75, anchor: .leading).combined(with: .opacity))
+        HStack(spacing: 12) {
+            toolWheel
+            if drag.choosingOption {
+                optionWheel
+                    .transition(.scale(scale: 0.75, anchor: .leading).combined(with: .opacity))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .task(id: drag.progress) {
+            // Center the selection when the finger pauses between steps.
+            settled = false
+            try? await Task.sleep(for: .milliseconds(100))
+            if !Task.isCancelled { settled = true }
+        }
+        .animation(.bouncy(duration: 0.48), value: drag.choosingOption)
+    }
+
+    private var toolWheel: some View {
+        let position = CGFloat(selection.toolIndex) + (drag.choosingOption || settled ? 0 : drag.progress * 0.18)
+        return ZStack {
+            ForEach(CanvasTool.allCases, id: \.self) { tool in
+                Group {
+                    if tool == .lasso {
+                        LassoArtwork()
+                    } else {
+                        let option = tool.options[selection.optionIndices[tool, default: 0]]
+                        if tool == .pen, case .ink(let ink) = option {
+                            PenArtwork(ink: ink)
+                        } else {
+                            ToolTipArtwork(tool: tool, option: option)
+                                .frame(width: 64, height: 128)
+                                .rotationEffect(.degrees(90))
+                        }
                     }
                 }
-                .frame(width: 60)
+                .frame(width: 128, height: 64)
+                .modifier(ToolPosition(offset: CGFloat(tool.rawValue) - position))
             }
-            .position(x: 116, y: bounds.size.height / 2)
-            .task(id: drag.progress) {
-                // Center both lenses when the finger pauses between steps.
-                settled = false
-                do {
-                    try await Task.sleep(for: .milliseconds(100))
-                    settled = true
-                } catch {
-                    // A new drag sample superseded this one.
-                }
-            }
-            .animation(.bouncy(duration: 0.48), value: drag.choosingOption)
-            .animation(.easeInOut(duration: 0.2), value: selection.tool)
         }
+        .opacity(drag.choosingOption ? 0.65 : 1)
+        .animation(.spring(duration: 0.46, bounce: 0.3), value: position)
+        // Keep the explicit release animation, even when the drag spring is still moving.
+        .transaction { if drag.isCoasting { $0.disablesAnimations = true } }
+        .offset(x: drag.isCoasting ? 4 : 0)
     }
 
     @ViewBuilder
@@ -124,26 +183,43 @@ struct ToolSwitcher: View {
         }
     }
 
-    private func wheel<Item, Icon: View>(_ items: [Item], index: Int, active: Bool, size: CGFloat,
-                                         @ViewBuilder icon: @escaping (Item) -> Icon) -> some View {
-        let position = CGFloat(index) + (active && !settled ? drag.progress * 0.45 : 0)
+    private var optionWheel: some View {
+        let items = selection.tool.options
+        let index = selection.optionIndex
+        let position = CGFloat(index) + (settled ? 0 : drag.progress * 0.18)
         return ZStack {
             ForEach(items.indices, id: \.self) { slot in
                 let offset = CGFloat(slot) - position
                 let distance = abs(offset)
-                let focused = active && slot == index
-                icon(items[slot])
+                optionIcon(items[slot])
                     .foregroundStyle(.white)
-                    .frame(width: size, height: size)
-                    .modifier(GlassLens(focused: focused))
+                    .frame(width: 60, height: 60)
+                    .modifier(GlassLens(focused: slot == index))
                     .scaleEffect(1 / (1 + distance * 0.42))
-                    .offset(x: -13 * distance, y: offset * size * 0.94)
+                    .offset(x: -13 * distance, y: offset * 64)
                     .opacity(1 - distance * 0.19)
             }
         }
-        .scaleEffect(active ? 1 : 0.9)
-        .opacity(active ? 1 : 0.62)
         .animation(.spring(duration: 0.46, bounce: 0.3), value: position)
+    }
+}
+
+// Recompute the curve every frame so intermediate tools extend as they cross center.
+private struct ToolPosition: ViewModifier, Animatable {
+    var offset: CGFloat
+
+    var animatableData: CGFloat {
+        get { offset }
+        set { offset = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let distance = abs(offset)
+        let inset = 32 * min(distance, 2) + 10 * max(distance - 2, 0)
+        content
+            .scaleEffect(1 / (1 + distance * 0.14), anchor: .trailing)
+            .offset(x: -6 - inset, y: offset * 78)
+            .opacity(1 - distance * 0.18)
     }
 }
 
@@ -154,67 +230,44 @@ private struct ToolTipArtwork: View {
     var body: some View {
         GeometryReader { bounds in
             // The atlas contains three upright tools in equal-width columns.
-            let diameter = bounds.size.width
-            let column = diameter * 0.54
+            let column = bounds.size.width
             Image(.toolTips)
                 .resizable()
                 .interpolation(.high)
                 .frame(width: column * 3, height: column * 2)
-                .offset(x: CGFloat(1 - tool.rawValue) * column)
+                .offset(x: tool == .eraser ? -column : 0)
                 .frame(width: column)
                 .clipped()
-                .overlay(alignment: .top) {
-                    if tool == .pencil, case .ink(let color) = option, color != .white {
-                        PencilPaint().fill(pencilFinish(color))
-                            .blendMode(.sourceAtop)
-                    }
+                .overlay(alignment: .bottom) {
+                    // Match the sleeve boundaries in the 512 × 1024 atlas cells.
+                    let eraser = tool == .eraser
+                    LinearGradient.blackBarrel(from: UnitPoint(x: eraser ? 0.05 : 0.12, y: 0.5),
+                                               to: UnitPoint(x: eraser ? 0.85 : 0.86, y: 0.5))
+                        .frame(height: column * (eraser ? 546 : 444) / 512)
+                        .overlay(alignment: .top) {
+                            VStack(spacing: 0) {
+                                Rectangle().fill(.white.opacity(0.28)).frame(height: 0.7)
+                                if eraser {
+                                    ForEach(0..<2) { _ in
+                                        Rectangle().fill(.black.opacity(0.55)).frame(height: 1.5)
+                                            .shadow(color: .white.opacity(0.25), radius: 0.5, y: 1)
+                                            .padding(.top, 5)
+                                    }
+                                    .offset(y: 10)
+                                }
+                            }
+                        }
+                        .blendMode(.sourceAtop)
                 }
                 .compositingGroup()
-                .hueRotation(tool == .highlighter && isGreen ? .degrees(78) : .zero)
+                .hueRotation(isGreen ? .degrees(65) : .zero)
+                .saturation(isGreen ? 0.57 : 1)
                 .shadow(color: .black.opacity(0.35), radius: 3, y: 2)
-                .position(x: diameter / 2, y: diameter * 0.64)
-        }
-        .clipShape(Circle())
-    }
-
-    private func pencilFinish(_ color: Color) -> LinearGradient {
-        let shade = color.mix(with: .black, by: 0.34)
-        let highlight = color.mix(with: .white, by: 0.46)
-        return LinearGradient(
-            stops: [
-                .init(color: shade, location: 0.18),
-                .init(color: color, location: 0.28),
-                .init(color: highlight, location: 0.36),
-                .init(color: color, location: 0.45),
-                .init(color: shade, location: 0.74),
-                .init(color: color, location: 0.83)
-            ],
-            startPoint: .leading, endPoint: .trailing
-        )
-    }
-
-    // Trace the lacquer edge in the pencil's 512 × 1024 atlas cell.
-    // Source-atop keeps the outer silhouette and leaves the cedar exposed.
-    private struct PencilPaint: Shape {
-        func path(in rect: CGRect) -> Path {
-            var path = Path()
-            path.addRect(CGRect(x: 0, y: 0, width: 512, height: 237))
-            path.move(to: CGPoint(x: 0, y: 524))
-            path.addLine(to: CGPoint(x: 101, y: 524))
-            path.addCurve(to: CGPoint(x: 170, y: 532), control1: CGPoint(x: 137, y: 580), control2: CGPoint(x: 128, y: 554))
-            path.addCurve(to: CGPoint(x: 255, y: 562), control1: CGPoint(x: 209, y: 512), control2: CGPoint(x: 231, y: 562))
-            path.addCurve(to: CGPoint(x: 340, y: 532), control1: CGPoint(x: 282, y: 562), control2: CGPoint(x: 310, y: 512))
-            path.addCurve(to: CGPoint(x: 411, y: 524), control1: CGPoint(x: 389, y: 566), control2: CGPoint(x: 380, y: 570))
-            path.addLine(to: CGPoint(x: 512, y: 524))
-            path.addLine(to: CGPoint(x: 512, y: 1024))
-            path.addLine(to: CGPoint(x: 0, y: 1024))
-            path.closeSubpath()
-            return path.applying(.init(scaleX: rect.width / 512, y: rect.height / 1024))
         }
     }
 
     private var isGreen: Bool {
-        if case .ink(.green) = option { return true }
+        if case .ink(.markerGreen) = option { return true }
         return false
     }
 }

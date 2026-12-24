@@ -35,6 +35,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         var zoom: CGFloat = 1.0
         var strokes: [Stroke] = []
         var activePoints: [CGPoint] = []
+        var estimatedShape: EstimatedShape?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -63,37 +64,31 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             ctx.scaleBy(x: zoom, y: zoom)
             ctx.translateBy(x: worldOrigin.x, y: worldOrigin.y)
 
-            drawDotGrid(in: ctx, worldRect: visibleWorld)
+            drawCrossGrid(in: ctx, worldRect: visibleWorld)
             drawStrokes(in: ctx, worldRect: visibleWorld)
 
             ctx.restoreGState()
         }
 
-        private func drawDotGrid(in ctx: CGContext, worldRect: CGRect) {
+        private func drawCrossGrid(in ctx: CGContext, worldRect: CGRect) {
             let spacing = InfiniteCanvasView.gridSpacing
-
-            let startX = floor(worldRect.minX / spacing) * spacing
-            let endX = ceil(worldRect.maxX / spacing) * spacing
-            let startY = floor(worldRect.minY / spacing) * spacing
-            let endY = ceil(worldRect.maxY / spacing) * spacing
-
-            let radius = InfiniteCanvasView.dotRadius / zoom
-            let diameter = radius * 2.0
-            let path = CGMutablePath()
-
-            var x = startX
-            while x <= endX {
-                var y = startY
-                while y <= endY {
-                    path.addEllipse(in: CGRect(x: x - radius, y: y - radius, width: diameter, height: diameter))
-                    y += spacing
+            // Keep each cross five points across while its position follows the canvas.
+            let radius = 2.5 / zoom
+            let visible = worldRect.insetBy(dx: -radius, dy: -radius)
+            let startX = ceil(visible.minX / spacing) * spacing
+            let startY = ceil(visible.minY / spacing) * spacing
+            ctx.beginPath()
+            for x in stride(from: startX, through: visible.maxX, by: spacing) {
+                for y in stride(from: startY, through: visible.maxY, by: spacing) {
+                    ctx.move(to: CGPoint(x: x - radius, y: y))
+                    ctx.addLine(to: CGPoint(x: x + radius, y: y))
+                    ctx.move(to: CGPoint(x: x, y: y - radius))
+                    ctx.addLine(to: CGPoint(x: x, y: y + radius))
                 }
-                x += spacing
             }
-
-            ctx.setFillColor(InfiniteCanvasView.dotColor.cgColor)
-            ctx.addPath(path)
-            ctx.fillPath()
+            ctx.setLineWidth(0.8 / zoom)
+            ctx.setStrokeColor(InfiniteCanvasView.gridColor.cgColor)
+            ctx.strokePath()
         }
 
         private func drawStrokes(in ctx: CGContext, worldRect: CGRect) {
@@ -107,7 +102,16 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
                 ctx.strokePath()
             }
 
-            if !activePoints.isEmpty {
+            if let estimatedShape {
+                if !activePoints.isEmpty {
+                    ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.26).cgColor)
+                    ctx.addPath(InfiniteCanvasView.smoothPath(for: activePoints))
+                    ctx.strokePath()
+                }
+                ctx.setStrokeColor(UIColor.white.cgColor)
+                ctx.addPath(estimatedShape.path)
+                ctx.strokePath()
+            } else if !activePoints.isEmpty {
                 ctx.addPath(InfiniteCanvasView.smoothPath(for: activePoints))
                 ctx.strokePath()
             }
@@ -154,14 +158,16 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         }
     }
 
-    private static let canvasBackground = UIColor(red: 0.078, green: 0.082, blue: 0.094, alpha: 1.0)
-    private static let dotColor = UIColor(white: 1.0, alpha: 0.2)
-    private static let gridSpacing: CGFloat = 26.0
-    private static let dotRadius: CGFloat = 0.85
+    private static let canvasBackground = UIColor(red: 0.078, green: 0.082, blue: 0.094, alpha: 1)
+    private static let gridColor = UIColor(red: 0.80, green: 0.84, blue: 0.87, alpha: 0.33)
+    private static let gridSpacing: CGFloat = 26
     private static let strokeWidth: CGFloat = 2.0
     private static let minZoom: CGFloat = 0.5
     private static let maxZoom: CGFloat = 5.0
     private static let virtualCanvasSize: CGFloat = 200_000.0
+    private static let shapeHoldDelay: TimeInterval = 0.45
+    private static let holdMovementThreshold: CGFloat = 5.0
+    private static let postSnapDragDeadzone: CGFloat = 8.0
 
     private let renderView = CanvasRenderView()
     private let scrollView = PencilScrollView()
@@ -170,6 +176,12 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     private var worldOrigin = CGPoint(x: virtualCanvasSize * 0.5, y: virtualCanvasSize * 0.5)
     private var hasCenteredInitially = false
     private var isRecentering = false
+    private var shapeHoldWorkItem: DispatchWorkItem?
+    private var holdAnchorScreenPoint: CGPoint = .zero
+    private var baseEstimatedShape: EstimatedShape?
+    private var snapScreenPoint: CGPoint = .zero
+    private var snapWorldPoint: CGPoint = .zero
+    private var isDraggingAfterSnap = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -322,30 +334,98 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     private func handlePencilBegan(_ touch: UITouch, event: UIEvent?) {
+        resetShapeEstimation()
         renderView.activePoints.removeAll(keepingCapacity: true)
         appendSamples(for: touch, from: event)
+        holdAnchorScreenPoint = touch.preciseLocation(in: self)
+        scheduleShapeHoldTimer()
         renderView.setNeedsDisplay()
     }
 
     private func handlePencilMoved(_ touch: UITouch, event: UIEvent?) {
-        appendSamples(for: touch, from: event)
-        renderView.setNeedsDisplay()
-    }
+        let screenPoint = touch.preciseLocation(in: self)
 
-    private func handlePencilEnded(_ touch: UITouch, event: UIEvent?) {
+        if let baseShape = baseEstimatedShape {
+            let dx = screenPoint.x - snapScreenPoint.x
+            let dy = screenPoint.y - snapScreenPoint.y
+            if isDraggingAfterSnap || hypot(dx, dy) > Self.postSnapDragDeadzone {
+                isDraggingAfterSnap = true
+                let currentWorld = worldPoint(from: screenPoint)
+                renderView.estimatedShape = baseShape.adjusted(from: snapWorldPoint, to: currentWorld)
+                renderView.setNeedsDisplay()
+            }
+            return
+        }
+
         appendSamples(for: touch, from: event)
-        if !renderView.activePoints.isEmpty {
-            let path = Self.smoothPath(for: renderView.activePoints)
-            let pad = Self.strokeWidth * 2.0
-            let bounds = path.boundingBoxOfPath.insetBy(dx: -pad, dy: -pad)
-            renderView.strokes.append(Stroke(path: path, bounds: bounds))
-            renderView.activePoints.removeAll(keepingCapacity: true)
+        let dx = screenPoint.x - holdAnchorScreenPoint.x
+        let dy = screenPoint.y - holdAnchorScreenPoint.y
+        if hypot(dx, dy) > Self.holdMovementThreshold {
+            holdAnchorScreenPoint = screenPoint
+            scheduleShapeHoldTimer()
         }
         renderView.setNeedsDisplay()
     }
 
-    private func handlePencilCancelled() {
+    private func handlePencilEnded(_ touch: UITouch, event: UIEvent?) {
+        cancelShapeHoldTimer()
+        if let estimated = renderView.estimatedShape {
+            commitStrokePath(estimated.path)
+        } else {
+            appendSamples(for: touch, from: event)
+            if !renderView.activePoints.isEmpty {
+                let path = Self.smoothPath(for: renderView.activePoints)
+                commitStrokePath(path)
+            }
+        }
+        resetShapeEstimation()
         renderView.activePoints.removeAll(keepingCapacity: true)
+        renderView.setNeedsDisplay()
+    }
+
+    private func handlePencilCancelled() {
+        resetShapeEstimation()
+        renderView.activePoints.removeAll(keepingCapacity: true)
+        renderView.setNeedsDisplay()
+    }
+
+    private func commitStrokePath(_ path: CGPath) {
+        let pad = Self.strokeWidth * 2.0
+        let bounds = path.boundingBoxOfPath.insetBy(dx: -pad, dy: -pad)
+        renderView.strokes.append(Stroke(path: path, bounds: bounds))
+    }
+
+    private func scheduleShapeHoldTimer() {
+        cancelShapeHoldTimer()
+        let item = DispatchWorkItem { [weak self] in
+            self?.attemptShapeEstimation()
+        }
+        shapeHoldWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.shapeHoldDelay, execute: item)
+    }
+
+    private func cancelShapeHoldTimer() {
+        shapeHoldWorkItem?.cancel()
+        shapeHoldWorkItem = nil
+    }
+
+    private func resetShapeEstimation() {
+        cancelShapeHoldTimer()
+        baseEstimatedShape = nil
+        renderView.estimatedShape = nil
+        isDraggingAfterSnap = false
+    }
+
+    private func attemptShapeEstimation() {
+        guard baseEstimatedShape == nil else { return }
+        guard let shape = ShapeRecognizer.recognize(points: renderView.activePoints, zoom: scrollView.zoomScale) else {
+            return
+        }
+        baseEstimatedShape = shape
+        renderView.estimatedShape = shape
+        snapScreenPoint = holdAnchorScreenPoint
+        snapWorldPoint = worldPoint(from: holdAnchorScreenPoint)
+        isDraggingAfterSnap = false
         renderView.setNeedsDisplay()
     }
 
