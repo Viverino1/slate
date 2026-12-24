@@ -150,6 +150,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
                     path: movedPath,
                     bounds: stroke.bounds.offsetBy(dx: dx, dy: dy),
                     color: stroke.color,
+                    isHighlight: stroke.isHighlight,
                     selectionAngle: stroke.selectionAngle
                 ))
             }
@@ -192,6 +193,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         let path: CGPath
         let bounds: CGRect
         let color: UIColor
+        let isHighlight: Bool
         var selectionAngle: CGFloat = 0
     }
 
@@ -202,6 +204,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         var strokes: [Stroke] = []
         var activePoints: [CGPoint] = []
         var activeStrokeColor: UIColor = .white
+        var activeNib: HighlighterNib?
         var estimatedShape: EstimatedShape?
         var eraserIndicator: (center: CGPoint, radius: CGFloat)?
         var lassoPoints: [CGPoint] = []
@@ -266,24 +269,34 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
 
-            for stroke in strokes where stroke.bounds.intersects(worldRect) {
+            // Draw marker passes below handwriting regardless of creation order.
+            for stroke in strokes where stroke.isHighlight && stroke.bounds.intersects(worldRect) {
+                ctx.setFillColor(stroke.color.cgColor)
+                ctx.addPath(stroke.path)
+                ctx.fillPath()
+            }
+            if let activeNib, !activePoints.isEmpty {
+                let line = estimatedShape?.path ?? InfiniteCanvasView.smoothPath(for: activePoints)
+                ctx.setFillColor(activeStrokeColor.cgColor)
+                ctx.addPath(activeNib.outline(of: line))
+                ctx.fillPath()
+            }
+
+            for stroke in strokes where !stroke.isHighlight && stroke.bounds.intersects(worldRect) {
                 ctx.setStrokeColor(stroke.color.cgColor)
                 ctx.addPath(stroke.path)
                 ctx.strokePath()
             }
 
-            if let estimatedShape {
-                if !activePoints.isEmpty {
+            if activeNib == nil, !activePoints.isEmpty {
+                let line = InfiniteCanvasView.smoothPath(for: activePoints)
+                if estimatedShape != nil {
                     ctx.setStrokeColor(activeStrokeColor.withAlphaComponent(0.26).cgColor)
-                    ctx.addPath(InfiniteCanvasView.smoothPath(for: activePoints))
+                    ctx.addPath(line)
                     ctx.strokePath()
                 }
                 ctx.setStrokeColor(activeStrokeColor.cgColor)
-                ctx.addPath(estimatedShape.path)
-                ctx.strokePath()
-            } else if !activePoints.isEmpty {
-                ctx.setStrokeColor(activeStrokeColor.cgColor)
-                ctx.addPath(InfiniteCanvasView.smoothPath(for: activePoints))
+                ctx.addPath(estimatedShape?.path ?? line)
                 ctx.strokePath()
             }
 
@@ -501,6 +514,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     private var undoHistory: [[Stroke]] = []
     private var redoHistory: [[Stroke]] = []
     private var copiedStrokes: [Stroke] = []
+    private var pencilTool: CanvasTool = .pen
     private var isErasing = false
     private var lastEraserWorldPoint: CGPoint?
     private var strokesBeforeErase: [Stroke]?
@@ -749,6 +763,8 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     private func handlePencilBegan(_ touch: UITouch, event: UIEvent?) {
+        // Finger gestures may change the selected tool before the Pencil lifts.
+        pencilTool = toolSelection.tool
         resetShapeEstimation()
 
         if activeEraserMode != nil {
@@ -763,7 +779,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             return
         }
 
-        if toolSelection.tool == .lasso {
+        if pencilTool == .lasso {
             let pt = worldPoint(from: touch.preciseLocation(in: self))
             if let interaction = hitTestSelectionHandle(at: pt) {
                 activeSelectionInteraction = interaction
@@ -780,7 +796,9 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
         clearLassoSelection()
         isErasing = false
-        renderView.activeStrokeColor = activeInkColor
+        let highlighting = pencilTool == .highlighter
+        renderView.activeNib = highlighting ? HighlighterNib(roll: touch.rollAngle) : nil
+        renderView.activeStrokeColor = highlighting ? activeInkColor.withAlphaComponent(0.46) : activeInkColor
         renderView.activePoints.removeAll(keepingCapacity: true)
         appendSamples(for: touch, from: event)
         holdAnchorScreenPoint = touch.preciseLocation(in: self)
@@ -801,7 +819,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             return
         }
 
-        if toolSelection.tool == .lasso {
+        if pencilTool == .lasso {
             if let interaction = activeSelectionInteraction {
                 let pt = worldPoint(from: touch.preciseLocation(in: self))
                 applySelectionInteraction(interaction, currentPoint: pt)
@@ -859,7 +877,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             return
         }
 
-        if toolSelection.tool == .lasso {
+        if pencilTool == .lasso {
             if activeSelectionInteraction != nil {
                 if didTransformSelection, let before = strokesBeforeTransform {
                     undoHistory.append(before)
@@ -892,6 +910,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         }
         resetShapeEstimation()
         renderView.activePoints.removeAll(keepingCapacity: true)
+        renderView.activeNib = nil
         renderView.setNeedsDisplay()
     }
 
@@ -905,7 +924,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             return
         }
 
-        if toolSelection.tool == .lasso {
+        if pencilTool == .lasso {
             if activeSelectionInteraction != nil, let before = strokesBeforeTransform {
                 renderView.strokes = before
                 renderView.selectionFrame = frameBeforeTransform
@@ -921,6 +940,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
         resetShapeEstimation()
         renderView.activePoints.removeAll(keepingCapacity: true)
+        renderView.activeNib = nil
         renderView.setNeedsDisplay()
     }
 
@@ -947,6 +967,13 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         }
     }
 
+    private static func eraserSweep(from start: CGPoint, to end: CGPoint, radius: CGFloat) -> CGPath {
+        let path = CGMutablePath()
+        path.move(to: start)
+        path.addLine(to: end)
+        return path.copy(strokingWithWidth: radius * 2, lineCap: .round, lineJoin: .round, miterLimit: 1)
+    }
+
     private func eraseObjects(from start: CGPoint, to end: CGPoint, radius: CGFloat) {
         let hitBox = CGRect(
             x: min(start.x, end.x) - radius,
@@ -957,9 +984,14 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
         let maxSeg = max(2.0 / max(scrollView.zoomScale, 0.1), radius * 0.5)
         var hitIndices: Set<Int> = []
+        let sweep = Self.eraserSweep(from: start, to: end, radius: radius)
 
         for (idx, stroke) in renderView.strokes.enumerated() {
             guard stroke.bounds.intersects(hitBox) else { continue }
+            if stroke.isHighlight {
+                if stroke.path.intersects(sweep) { hitIndices.insert(idx) }
+                continue
+            }
             let subpaths = Self.flattenPath(stroke.path, maxSegmentLength: maxSeg)
             let isHit = subpaths.contains { pts in
                 guard !pts.isEmpty else { return false }
@@ -1000,10 +1032,12 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         let maxVerticalGap: CGFloat = 7.0
 
         while let idx = queue.popLast() {
+            guard !strokes[idx].isHighlight else { continue }
             let a = strokes[idx].bounds.insetBy(dx: pad, dy: pad)
             guard max(a.width, a.height) <= maxWordStrokeSize else { continue }
 
             for (otherIdx, other) in strokes.enumerated() where !cluster.contains(otherIdx) {
+                guard !other.isHighlight else { continue }
                 let b = other.bounds.insetBy(dx: pad, dy: pad)
                 guard max(b.width, b.height) <= maxWordStrokeSize else { continue }
 
@@ -1182,6 +1216,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
                     path: movedPath,
                     bounds: newBounds,
                     color: base.color,
+                    isHighlight: base.isHighlight,
                     selectionAngle: base.selectionAngle + deltaAngle
                 )
             }
@@ -1249,6 +1284,11 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         let maxSeg = max(2.0 / zoom, hitRadius * 0.5)
         for (idx, stroke) in renderView.strokes.enumerated() {
             guard stroke.bounds.insetBy(dx: -hitRadius, dy: -hitRadius).contains(tapPoint) else { continue }
+            if stroke.isHighlight && stroke.path.contains(tapPoint) {
+                selectedIndices = [idx]
+                updateSelectionBox()
+                return true
+            }
             let subpaths = Self.flattenPath(stroke.path, maxSegmentLength: maxSeg)
             let isHit = subpaths.contains { sub in
                 guard !sub.isEmpty else { return false }
@@ -1337,6 +1377,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             height: abs(end.y - start.y) + radius * 2.0
         )
 
+        let sweep = Self.eraserSweep(from: start, to: end, radius: radius)
         var updated: [Stroke] = []
         updated.reserveCapacity(renderView.strokes.count)
         let maxSeg = max(1.5 / max(scrollView.zoomScale, 0.1), radius * 0.35)
@@ -1345,6 +1386,22 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         for stroke in renderView.strokes {
             guard stroke.bounds.intersects(hitBox) else {
                 updated.append(stroke)
+                continue
+            }
+
+            if stroke.isHighlight {
+                guard stroke.path.intersects(sweep) else {
+                    updated.append(stroke)
+                    continue
+                }
+                didEraseInGesture = true
+                let remainder = stroke.path.subtracting(sweep)
+                if !remainder.isEmpty {
+                    for piece in Self.splitDisconnectedPaths(of: remainder) {
+                        updated.append(Stroke(path: piece, bounds: piece.boundingBoxOfPath.insetBy(dx: -pad, dy: -pad),
+                                              color: stroke.color, isHighlight: true, selectionAngle: stroke.selectionAngle))
+                    }
+                }
                 continue
             }
 
@@ -1388,7 +1445,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
                 didEraseInGesture = true
                 for path in replacementPaths {
                     let bounds = path.boundingBoxOfPath.insetBy(dx: -pad, dy: -pad)
-                    updated.append(Stroke(path: path, bounds: bounds, color: stroke.color, selectionAngle: stroke.selectionAngle))
+                    updated.append(Stroke(path: path, bounds: bounds, color: stroke.color, isHighlight: false, selectionAngle: stroke.selectionAngle))
                 }
             } else {
                 updated.append(stroke)
@@ -1398,12 +1455,15 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         renderView.strokes = updated
     }
 
-    private func commitStrokePath(_ path: CGPath) {
+    private func commitStrokePath(_ centerline: CGPath) {
+        let nib = renderView.activeNib
+        let path = nib?.outline(of: centerline) ?? centerline
         undoHistory.append(renderView.strokes)
         redoHistory.removeAll(keepingCapacity: true)
         let pad = Self.strokeWidth * 2.0
         let bounds = path.boundingBoxOfPath.insetBy(dx: -pad, dy: -pad)
-        renderView.strokes.append(Stroke(path: path, bounds: bounds, color: renderView.activeStrokeColor))
+        renderView.strokes.append(Stroke(path: path, bounds: bounds,
+                                         color: renderView.activeStrokeColor, isHighlight: nib != nil))
     }
 
     private func scheduleShapeHoldTimer() {
@@ -1478,6 +1538,100 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             path.addLine(to: last)
         }
         return path
+    }
+
+    private static func splitDisconnectedPaths(of path: CGPath) -> [CGPath] {
+        var subpaths: [CGPath] = []
+        var samplePoints: [CGPoint] = []
+        var current: CGMutablePath?
+        var currentSample: CGPoint?
+
+        path.applyWithBlock { elementPtr in
+            let element = elementPtr.pointee
+            switch element.type {
+            case .moveToPoint:
+                if let existing = current, !existing.isEmpty {
+                    subpaths.append(existing)
+                    samplePoints.append(currentSample ?? .zero)
+                }
+                let next = CGMutablePath()
+                let pt = element.points[0]
+                next.move(to: pt)
+                current = next
+                currentSample = pt
+
+            case .addLineToPoint:
+                current?.addLine(to: element.points[0])
+
+            case .addQuadCurveToPoint:
+                current?.addQuadCurve(to: element.points[1], control: element.points[0])
+
+            case .addCurveToPoint:
+                current?.addCurve(to: element.points[2], control1: element.points[0], control2: element.points[1])
+
+            case .closeSubpath:
+                current?.closeSubpath()
+                if let existing = current, !existing.isEmpty {
+                    subpaths.append(existing)
+                    samplePoints.append(currentSample ?? .zero)
+                }
+                current = nil
+                currentSample = nil
+
+            @unknown default:
+                break
+            }
+        }
+        if let existing = current, !existing.isEmpty {
+            subpaths.append(existing)
+            samplePoints.append(currentSample ?? .zero)
+        }
+
+        guard subpaths.count > 1 else { return subpaths }
+
+        // Keep any enclosed hole subpath grouped with its enclosing outer contour.
+        let boxes = subpaths.map(\.boundingBoxOfPath)
+        var parent = Array(0..<subpaths.count)
+        func find(_ x: Int) -> Int {
+            var r = x
+            while parent[r] != r { r = parent[r] }
+            var c = x
+            while parent[c] != r {
+                let n = parent[c]
+                parent[c] = r
+                c = n
+            }
+            return r
+        }
+        func unite(_ a: Int, _ b: Int) {
+            let ra = find(a), rb = find(b)
+            if ra != rb { parent[rb] = ra }
+        }
+
+        for i in 0..<subpaths.count {
+            for j in (i + 1)..<subpaths.count {
+                let iContainsJ = boxes[i].contains(boxes[j]) && subpaths[i].contains(samplePoints[j], using: .evenOdd)
+                let jContainsI = boxes[j].contains(boxes[i]) && subpaths[j].contains(samplePoints[i], using: .evenOdd)
+                if iContainsJ || jContainsI {
+                    unite(i, j)
+                }
+            }
+        }
+
+        var groups: [Int: CGMutablePath] = [:]
+        var order: [Int] = []
+        for i in 0..<subpaths.count {
+            let root = find(i)
+            if let combined = groups[root] {
+                combined.addPath(subpaths[i])
+            } else {
+                let combined = CGMutablePath()
+                combined.addPath(subpaths[i])
+                groups[root] = combined
+                order.append(root)
+            }
+        }
+        return order.compactMap { groups[$0] }
     }
 
     private static func polylinePath(for points: [CGPoint]) -> CGPath {

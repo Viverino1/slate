@@ -1,7 +1,7 @@
 import SwiftUI
 
 private extension Color {
-    static let markerGreen = Color(red: 0.39, green: 0.75, blue: 0.54)
+    static let markerGreen = Color(red: 0.38, green: 1.0, blue: 0.42)
 }
 
 enum CanvasTool: Int, CaseIterable {
