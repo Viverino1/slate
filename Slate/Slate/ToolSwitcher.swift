@@ -3,14 +3,6 @@ import SwiftUI
 enum CanvasTool: Int, CaseIterable {
     case pencil, highlighter, eraser
 
-    var symbol: String {
-        switch self {
-        case .pencil: "pencil"
-        case .highlighter: "highlighter"
-        case .eraser: "eraser.fill"
-        }
-    }
-
     var options: [ToolOption] {
         switch self {
         case .pencil: [.ink(.red), .ink(.white), .ink(.blue)]
@@ -88,9 +80,8 @@ struct ToolSwitcher: View {
     var body: some View {
         GeometryReader { bounds in
             HStack(spacing: 10) {
-                wheel(CanvasTool.allCases, index: selection.toolIndex, active: !drag.choosingOption, size: 72) { tool in
-                    Image(systemName: tool.symbol)
-                        .font(.system(size: 31, weight: .medium))
+                wheel(CanvasTool.allCases, index: selection.toolIndex, active: !drag.choosingOption, size: 82) { tool in
+                    ToolTipArtwork(tool: tool, option: tool.options[selection.optionIndices[tool, default: 0]])
                 }
                 ZStack {
                     if drag.choosingOption {
@@ -153,6 +144,78 @@ struct ToolSwitcher: View {
         .scaleEffect(active ? 1 : 0.9)
         .opacity(active ? 1 : 0.62)
         .animation(.spring(duration: 0.46, bounce: 0.3), value: position)
+    }
+}
+
+private struct ToolTipArtwork: View {
+    let tool: CanvasTool
+    let option: ToolOption
+
+    var body: some View {
+        GeometryReader { bounds in
+            // The atlas contains three upright tools in equal-width columns.
+            let diameter = bounds.size.width
+            let column = diameter * 0.54
+            Image(.toolTips)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: column * 3, height: column * 2)
+                .offset(x: CGFloat(1 - tool.rawValue) * column)
+                .frame(width: column)
+                .clipped()
+                .overlay(alignment: .top) {
+                    if tool == .pencil, case .ink(let color) = option, color != .white {
+                        PencilPaint().fill(pencilFinish(color))
+                            .blendMode(.sourceAtop)
+                    }
+                }
+                .compositingGroup()
+                .hueRotation(tool == .highlighter && isGreen ? .degrees(78) : .zero)
+                .shadow(color: .black.opacity(0.35), radius: 3, y: 2)
+                .position(x: diameter / 2, y: diameter * 0.64)
+        }
+        .clipShape(Circle())
+    }
+
+    private func pencilFinish(_ color: Color) -> LinearGradient {
+        let shade = color.mix(with: .black, by: 0.34)
+        let highlight = color.mix(with: .white, by: 0.46)
+        return LinearGradient(
+            stops: [
+                .init(color: shade, location: 0.18),
+                .init(color: color, location: 0.28),
+                .init(color: highlight, location: 0.36),
+                .init(color: color, location: 0.45),
+                .init(color: shade, location: 0.74),
+                .init(color: color, location: 0.83)
+            ],
+            startPoint: .leading, endPoint: .trailing
+        )
+    }
+
+    // Trace the lacquer edge in the pencil's 512 × 1024 atlas cell.
+    // Source-atop keeps the outer silhouette and leaves the cedar exposed.
+    private struct PencilPaint: Shape {
+        func path(in rect: CGRect) -> Path {
+            var path = Path()
+            path.addRect(CGRect(x: 0, y: 0, width: 512, height: 237))
+            path.move(to: CGPoint(x: 0, y: 524))
+            path.addLine(to: CGPoint(x: 101, y: 524))
+            path.addCurve(to: CGPoint(x: 170, y: 532), control1: CGPoint(x: 137, y: 580), control2: CGPoint(x: 128, y: 554))
+            path.addCurve(to: CGPoint(x: 255, y: 562), control1: CGPoint(x: 209, y: 512), control2: CGPoint(x: 231, y: 562))
+            path.addCurve(to: CGPoint(x: 340, y: 532), control1: CGPoint(x: 282, y: 562), control2: CGPoint(x: 310, y: 512))
+            path.addCurve(to: CGPoint(x: 411, y: 524), control1: CGPoint(x: 389, y: 566), control2: CGPoint(x: 380, y: 570))
+            path.addLine(to: CGPoint(x: 512, y: 524))
+            path.addLine(to: CGPoint(x: 512, y: 1024))
+            path.addLine(to: CGPoint(x: 0, y: 1024))
+            path.closeSubpath()
+            return path.applying(.init(scaleX: rect.width / 512, y: rect.height / 1024))
+        }
+    }
+
+    private var isGreen: Bool {
+        if case .ink(.green) = option { return true }
+        return false
     }
 }
 
