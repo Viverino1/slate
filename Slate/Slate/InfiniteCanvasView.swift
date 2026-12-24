@@ -1,0 +1,370 @@
+import SwiftUI
+import UIKit
+
+struct InfiniteCanvas: UIViewRepresentable {
+    func makeUIView(context: Context) -> InfiniteCanvasView {
+        InfiniteCanvasView()
+    }
+
+    func updateUIView(_ uiView: InfiniteCanvasView, context: Context) {}
+}
+
+final class InfiniteCanvasView: UIView, UIScrollViewDelegate {
+    private struct Stroke {
+        let path: CGPath
+        let bounds: CGRect
+    }
+
+    private final class CanvasRenderView: UIView {
+        var contentOffset: CGPoint = .zero
+        var worldOrigin: CGPoint = .zero
+        var zoom: CGFloat = 1.0
+        var strokes: [Stroke] = []
+        var activePoints: [CGPoint] = []
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = InfiniteCanvasView.canvasBackground
+            isUserInteractionEnabled = false
+            contentMode = .redraw
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func draw(_ rect: CGRect) {
+            guard let ctx = UIGraphicsGetCurrentContext() else { return }
+
+            let visibleWorld = CGRect(
+                x: (contentOffset.x + bounds.minX) / zoom - worldOrigin.x,
+                y: (contentOffset.y + bounds.minY) / zoom - worldOrigin.y,
+                width: bounds.width / zoom,
+                height: bounds.height / zoom
+            )
+
+            ctx.saveGState()
+            ctx.translateBy(x: -contentOffset.x, y: -contentOffset.y)
+            ctx.scaleBy(x: zoom, y: zoom)
+            ctx.translateBy(x: worldOrigin.x, y: worldOrigin.y)
+
+            drawDotGrid(in: ctx, worldRect: visibleWorld)
+            drawStrokes(in: ctx, worldRect: visibleWorld)
+
+            ctx.restoreGState()
+        }
+
+        private func drawDotGrid(in ctx: CGContext, worldRect: CGRect) {
+            let spacing = InfiniteCanvasView.gridSpacing
+
+            let startX = floor(worldRect.minX / spacing) * spacing
+            let endX = ceil(worldRect.maxX / spacing) * spacing
+            let startY = floor(worldRect.minY / spacing) * spacing
+            let endY = ceil(worldRect.maxY / spacing) * spacing
+
+            let radius = InfiniteCanvasView.dotRadius / zoom
+            let diameter = radius * 2.0
+            let path = CGMutablePath()
+
+            var x = startX
+            while x <= endX {
+                var y = startY
+                while y <= endY {
+                    path.addEllipse(in: CGRect(x: x - radius, y: y - radius, width: diameter, height: diameter))
+                    y += spacing
+                }
+                x += spacing
+            }
+
+            ctx.setFillColor(InfiniteCanvasView.dotColor.cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+        }
+
+        private func drawStrokes(in ctx: CGContext, worldRect: CGRect) {
+            ctx.setStrokeColor(UIColor.white.cgColor)
+            ctx.setLineWidth(InfiniteCanvasView.strokeWidth)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+
+            for stroke in strokes where stroke.bounds.intersects(worldRect) {
+                ctx.addPath(stroke.path)
+                ctx.strokePath()
+            }
+
+            if !activePoints.isEmpty {
+                ctx.addPath(InfiniteCanvasView.smoothPath(for: activePoints))
+                ctx.strokePath()
+            }
+        }
+    }
+
+    private final class PencilScrollView: UIScrollView {
+        var onPencilBegan: ((UITouch, UIEvent?) -> Void)?
+        var onPencilMoved: ((UITouch, UIEvent?) -> Void)?
+        var onPencilEnded: ((UITouch, UIEvent?) -> Void)?
+        var onPencilCancelled: ((UITouch) -> Void)?
+
+        private var activePencilTouch: UITouch?
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            if activePencilTouch == nil, let pencil = touches.first(where: { $0.type == .pencil }) {
+                activePencilTouch = pencil
+                onPencilBegan?(pencil, event)
+            }
+            super.touchesBegan(touches, with: event)
+        }
+
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+            if let pencil = activePencilTouch, touches.contains(pencil) {
+                onPencilMoved?(pencil, event)
+            }
+            super.touchesMoved(touches, with: event)
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            if let pencil = activePencilTouch, touches.contains(pencil) {
+                activePencilTouch = nil
+                onPencilEnded?(pencil, event)
+            }
+            super.touchesEnded(touches, with: event)
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            if let pencil = activePencilTouch, touches.contains(pencil) {
+                activePencilTouch = nil
+                onPencilCancelled?(pencil)
+            }
+            super.touchesCancelled(touches, with: event)
+        }
+    }
+
+    private static let canvasBackground = UIColor(red: 0.078, green: 0.082, blue: 0.094, alpha: 1.0)
+    private static let dotColor = UIColor(white: 1.0, alpha: 0.2)
+    private static let gridSpacing: CGFloat = 26.0
+    private static let dotRadius: CGFloat = 0.85
+    private static let strokeWidth: CGFloat = 2.0
+    private static let minZoom: CGFloat = 0.5
+    private static let maxZoom: CGFloat = 5.0
+    private static let virtualCanvasSize: CGFloat = 200_000.0
+
+    private let renderView = CanvasRenderView()
+    private let scrollView = PencilScrollView()
+    private let zoomContentView = UIView(frame: CGRect(x: 0, y: 0, width: virtualCanvasSize, height: virtualCanvasSize))
+
+    private var worldOrigin = CGPoint(x: virtualCanvasSize * 0.5, y: virtualCanvasSize * 0.5)
+    private var hasCenteredInitially = false
+    private var isRecentering = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = Self.canvasBackground
+
+        renderView.frame = bounds
+        renderView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        renderView.worldOrigin = worldOrigin
+        addSubview(renderView)
+
+        scrollView.frame = bounds
+        scrollView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        scrollView.backgroundColor = .clear
+        scrollView.delegate = self
+        scrollView.minimumZoomScale = Self.minZoom
+        scrollView.maximumZoomScale = Self.maxZoom
+        scrollView.bounces = false
+        scrollView.bouncesZoom = false
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.delaysContentTouches = false
+        scrollView.decelerationRate = .fast
+        scrollView.isMultipleTouchEnabled = true
+
+        let directTouch = NSNumber(value: UITouch.TouchType.direct.rawValue)
+        scrollView.panGestureRecognizer.allowedTouchTypes = [directTouch]
+        scrollView.pinchGestureRecognizer?.allowedTouchTypes = [directTouch]
+
+        zoomContentView.backgroundColor = .clear
+        zoomContentView.isUserInteractionEnabled = false
+        scrollView.addSubview(zoomContentView)
+        scrollView.contentSize = zoomContentView.bounds.size
+
+        scrollView.onPencilBegan = { [weak self] touch, event in
+            self?.handlePencilBegan(touch, event: event)
+        }
+        scrollView.onPencilMoved = { [weak self] touch, event in
+            self?.handlePencilMoved(touch, event: event)
+        }
+        scrollView.onPencilEnded = { [weak self] touch, event in
+            self?.handlePencilEnded(touch, event: event)
+        }
+        scrollView.onPencilCancelled = { [weak self] _ in
+            self?.handlePencilCancelled()
+        }
+
+        addSubview(scrollView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if !hasCenteredInitially, bounds.width > 0, bounds.height > 0 {
+            hasCenteredInitially = true
+            let centerOffset = CGPoint(
+                x: worldOrigin.x - bounds.width * 0.5,
+                y: worldOrigin.y - bounds.height * 0.5
+            )
+            scrollView.setContentOffset(centerOffset, animated: false)
+            syncRenderView()
+        }
+    }
+
+    // MARK: - UIScrollViewDelegate
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        zoomContentView
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !isRecentering else { return }
+        syncRenderView()
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        guard !isRecentering else { return }
+        syncRenderView()
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate {
+            recenterIfNeeded()
+        }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        recenterIfNeeded()
+    }
+
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        recenterIfNeeded()
+    }
+
+    private func syncRenderView() {
+        renderView.contentOffset = scrollView.contentOffset
+        renderView.worldOrigin = worldOrigin
+        renderView.zoom = scrollView.zoomScale
+        renderView.setNeedsDisplay()
+    }
+
+    private func recenterIfNeeded() {
+        let zoom = scrollView.zoomScale
+        let contentWidth = Self.virtualCanvasSize * zoom
+        let contentHeight = Self.virtualCanvasSize * zoom
+        let margin: CGFloat = 20_000 * zoom
+        let offset = scrollView.contentOffset
+
+        let needsX = offset.x < margin || offset.x > contentWidth - bounds.width - margin
+        let needsY = offset.y < margin || offset.y > contentHeight - bounds.height - margin
+        guard needsX || needsY else { return }
+
+        let targetOffset = CGPoint(
+            x: (contentWidth - bounds.width) * 0.5,
+            y: (contentHeight - bounds.height) * 0.5
+        )
+        let deltaWorld = CGPoint(
+            x: (targetOffset.x - offset.x) / zoom,
+            y: (targetOffset.y - offset.y) / zoom
+        )
+
+        isRecentering = true
+        worldOrigin.x += deltaWorld.x
+        worldOrigin.y += deltaWorld.y
+        scrollView.setContentOffset(targetOffset, animated: false)
+        isRecentering = false
+        syncRenderView()
+    }
+
+    // MARK: - Apple Pencil Drawing
+
+    private func worldPoint(from viewPoint: CGPoint) -> CGPoint {
+        let zoom = scrollView.zoomScale
+        let offset = scrollView.contentOffset
+        return CGPoint(
+            x: (offset.x + viewPoint.x) / zoom - worldOrigin.x,
+            y: (offset.y + viewPoint.y) / zoom - worldOrigin.y
+        )
+    }
+
+    private func handlePencilBegan(_ touch: UITouch, event: UIEvent?) {
+        renderView.activePoints.removeAll(keepingCapacity: true)
+        appendSamples(for: touch, from: event)
+        renderView.setNeedsDisplay()
+    }
+
+    private func handlePencilMoved(_ touch: UITouch, event: UIEvent?) {
+        appendSamples(for: touch, from: event)
+        renderView.setNeedsDisplay()
+    }
+
+    private func handlePencilEnded(_ touch: UITouch, event: UIEvent?) {
+        appendSamples(for: touch, from: event)
+        if !renderView.activePoints.isEmpty {
+            let path = Self.smoothPath(for: renderView.activePoints)
+            let pad = Self.strokeWidth * 2.0
+            let bounds = path.boundingBoxOfPath.insetBy(dx: -pad, dy: -pad)
+            renderView.strokes.append(Stroke(path: path, bounds: bounds))
+            renderView.activePoints.removeAll(keepingCapacity: true)
+        }
+        renderView.setNeedsDisplay()
+    }
+
+    private func handlePencilCancelled() {
+        renderView.activePoints.removeAll(keepingCapacity: true)
+        renderView.setNeedsDisplay()
+    }
+
+    private func appendSamples(for touch: UITouch, from event: UIEvent?) {
+        let samples = event?.coalescedTouches(for: touch) ?? [touch]
+        for sample in samples {
+            let point = worldPoint(from: sample.preciseLocation(in: self))
+            if let last = renderView.activePoints.last {
+                let dx = point.x - last.x
+                let dy = point.y - last.y
+                if dx * dx + dy * dy < 0.04 { continue }
+            }
+            renderView.activePoints.append(point)
+        }
+    }
+
+    private static func smoothPath(for points: [CGPoint]) -> CGPath {
+        let path = CGMutablePath()
+        guard let first = points.first else { return path }
+        path.move(to: first)
+
+        if points.count == 1 {
+            path.addLine(to: first)
+            return path
+        }
+
+        if points.count == 2 {
+            path.addLine(to: points[1])
+            return path
+        }
+
+        for index in 1..<(points.count - 1) {
+            let current = points[index]
+            let next = points[index + 1]
+            let mid = CGPoint(x: (current.x + next.x) * 0.5, y: (current.y + next.y) * 0.5)
+            path.addQuadCurve(to: mid, control: current)
+        }
+        if let last = points.last {
+            path.addLine(to: last)
+        }
+        return path
+    }
+}
