@@ -237,31 +237,28 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             ctx.scaleBy(x: zoom, y: zoom)
             ctx.translateBy(x: worldOrigin.x, y: worldOrigin.y)
 
-            drawCrossGrid(in: ctx, worldRect: visibleWorld)
+            drawDotGrid(in: ctx, worldRect: visibleWorld)
             drawStrokes(in: ctx, worldRect: visibleWorld)
 
             ctx.restoreGState()
         }
 
-        private func drawCrossGrid(in ctx: CGContext, worldRect: CGRect) {
+        private func drawDotGrid(in ctx: CGContext, worldRect: CGRect) {
             let spacing = InfiniteCanvasView.gridSpacing
-            // Keep each cross five points across while its position follows the canvas.
-            let radius = 2.5 / zoom
+            // Use canvas units so each dot scales with the grid spacing.
+            let radius: CGFloat = 1.5
             let visible = worldRect.insetBy(dx: -radius, dy: -radius)
             let startX = ceil(visible.minX / spacing) * spacing
             let startY = ceil(visible.minY / spacing) * spacing
             ctx.beginPath()
             for x in stride(from: startX, through: visible.maxX, by: spacing) {
                 for y in stride(from: startY, through: visible.maxY, by: spacing) {
-                    ctx.move(to: CGPoint(x: x - radius, y: y))
-                    ctx.addLine(to: CGPoint(x: x + radius, y: y))
-                    ctx.move(to: CGPoint(x: x, y: y - radius))
-                    ctx.addLine(to: CGPoint(x: x, y: y + radius))
+                    ctx.addEllipse(in: CGRect(x: x - radius, y: y - radius,
+                                              width: radius * 2, height: radius * 2))
                 }
             }
-            ctx.setLineWidth(0.8 / zoom)
-            ctx.setStrokeColor(InfiniteCanvasView.gridColor.cgColor)
-            ctx.strokePath()
+            ctx.setFillColor(InfiniteCanvasView.gridColor.cgColor)
+            ctx.fillPath()
         }
 
         private func drawStrokes(in ctx: CGContext, worldRect: CGRect) {
@@ -488,7 +485,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     private static let canvasBackground = UIColor(red: 0.078, green: 0.082, blue: 0.094, alpha: 1)
-    private static let gridColor = UIColor(red: 0.80, green: 0.84, blue: 0.87, alpha: 0.33)
+    private static let gridColor = UIColor(red: 0.80, green: 0.84, blue: 0.87, alpha: 0.20)
     private static let gridSpacing: CGFloat = 26
     private static let strokeWidth: CGFloat = 2.0
     private static let minZoom: CGFloat = 0.5
