@@ -106,11 +106,11 @@ struct ContentView: View {
             .allowsHitTesting(isMenuVisible)
         }
         .overlay {
-            if let drag {
-                ToolSwitcher(drag: drag)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-            }
+            ToolSwitcher(drag: drag, committedSelection: selection)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .clipped()
+                .allowsHitTesting(false)
+                .accessibilityHidden(drag == nil)
         }
             .overlay(alignment: .top) {
                 if let statusChip {
@@ -152,7 +152,6 @@ struct ContentView: View {
                 }
             }
             .animation(.spring(duration: 0.3, bounce: 0.25), value: statusChip)
-            .animation(.easeOut(duration: 0.16), value: drag != nil)
             .task(id: statusChip?.id) {
                 guard let current = statusChip else { return }
                 try? await Task.sleep(for: .milliseconds(1150))

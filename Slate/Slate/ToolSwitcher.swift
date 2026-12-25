@@ -116,30 +116,36 @@ struct SwitcherDrag {
 }
 
 struct ToolSwitcher: View {
-    let drag: SwitcherDrag
+    let drag: SwitcherDrag?
+    let committedSelection: ToolSelection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var visible: Bool { drag != nil }
+    private var choosingOption: Bool { drag?.choosingOption == true }
+    private var progress: CGFloat { drag?.progress ?? 0 }
+    private var coasting: Bool { drag?.isCoasting == true }
     @State private var settled = false
-    private var selection: ToolSelection { drag.selection }
+    private var selection: ToolSelection { drag?.selection ?? committedSelection }
 
     var body: some View {
         HStack(spacing: 12) {
             toolWheel
-            if drag.choosingOption {
+            if choosingOption {
                 optionWheel
                     .transition(.scale(scale: 0.75, anchor: .leading).combined(with: .opacity))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .task(id: drag.progress) {
+        .task(id: progress) {
             // Center the selection when the finger pauses between steps.
             settled = false
+            guard visible else { return }
             try? await Task.sleep(for: .milliseconds(100))
             if !Task.isCancelled { settled = true }
         }
-        .animation(.bouncy(duration: 0.48), value: drag.choosingOption)
+        .animation(.bouncy(duration: 0.48), value: choosingOption)
     }
 
     private var toolWheel: some View {
-        let position = CGFloat(selection.toolIndex) + (drag.choosingOption || settled ? 0 : drag.progress * 0.18)
+        let position = CGFloat(selection.toolIndex) + (choosingOption || settled ? 0 : progress * 0.18)
         return ZStack {
             ForEach(CanvasTool.allCases, id: \.self) { tool in
                 Group {
@@ -158,13 +164,14 @@ struct ToolSwitcher: View {
                 }
                 .frame(width: 128, height: 64)
                 .modifier(ToolPosition(offset: CGFloat(tool.rawValue) - position))
+                .modifier(ToolSlide(tool: tool, visible: visible, reduceMotion: reduceMotion))
             }
         }
-        .opacity(drag.choosingOption ? 0.65 : 1)
+        .opacity(choosingOption ? 0.65 : 1)
         .animation(.spring(duration: 0.46, bounce: 0.3), value: position)
         // Keep the explicit release animation, even when the drag spring is still moving.
-        .transaction { if drag.isCoasting { $0.disablesAnimations = true } }
-        .offset(x: drag.isCoasting ? 4 : 0)
+        .transaction { if coasting { $0.disablesAnimations = true } }
+        .offset(x: coasting ? 4 : 0)
     }
 
     @ViewBuilder
@@ -186,7 +193,7 @@ struct ToolSwitcher: View {
     private var optionWheel: some View {
         let items = selection.tool.options
         let index = selection.optionIndex
-        let position = CGFloat(index) + (settled ? 0 : drag.progress * 0.18)
+        let position = CGFloat(index) + (settled ? 0 : progress * 0.18)
         return ZStack {
             ForEach(items.indices, id: \.self) { slot in
                 let offset = CGFloat(slot) - position
@@ -201,6 +208,29 @@ struct ToolSwitcher: View {
             }
         }
         .animation(.spring(duration: 0.46, bounce: 0.3), value: position)
+    }
+}
+
+// Each tool owns its horizontal motion so drag updates don't restart the slide.
+private struct ToolSlide: ViewModifier {
+    let tool: CanvasTool
+    let visible: Bool
+    let reduceMotion: Bool
+    @State private var extended = false
+
+    func body(content: Content) -> some View {
+        content
+            .offset(x: extended || reduceMotion ? 0 : -140)
+            .opacity(extended || !reduceMotion ? 1 : 0)
+            .onChange(of: visible, initial: true) { _, show in
+                guard extended != show else { return }
+                let order = show ? tool.rawValue : CanvasTool.allCases.count - 1 - tool.rawValue
+                let spring = show ? Animation.spring(duration: 0.4, bounce: 0.36)
+                                  : Animation.spring(duration: 0.29, bounce: 0.2)
+                withAnimation(reduceMotion ? .easeOut(duration: 0.16) : spring.delay(Double(order) * 0.032)) {
+                    extended = show
+                }
+            }
     }
 }
 
