@@ -7,6 +7,10 @@ final class CanvasSelectionActions {
 }
 
 struct InfiniteCanvas: UIViewRepresentable {
+    let url: URL
+    let reveal: (UIPanGestureRecognizer) -> Void
+    let onError: (String) -> Void
+
     var selection: ToolSelection
     var actions: CanvasSelectionActions
     var onEdgeDrag: (UIPanGestureRecognizer) -> Void
@@ -15,6 +19,8 @@ struct InfiniteCanvas: UIViewRepresentable {
 
     func makeUIView(context: Context) -> InfiniteCanvasView {
         let view = InfiniteCanvasView()
+        view.onReveal = reveal
+        view.loadCanvas(url, onError: onError)
         view.toolSelection = selection
         view.onEdgeDrag = onEdgeDrag
         view.onStatusMessage = onStatusMessage
@@ -24,8 +30,11 @@ struct InfiniteCanvas: UIViewRepresentable {
         return view
     }
 
+    static func dismantleUIView(_ view: InfiniteCanvasView, coordinator: ()) { view.flushCanvas() }
+
     func updateUIView(_ uiView: InfiniteCanvasView, context: Context) {
         uiView.toolSelection = selection
+        uiView.onReveal = reveal
         uiView.onStatusMessage = onStatusMessage
         uiView.onSelectionAnchorChange = onSelectionAnchorChange
         actions.delete = { [weak uiView] in uiView?.deleteSelectedStrokes() }
@@ -34,6 +43,7 @@ struct InfiniteCanvas: UIViewRepresentable {
 }
 
 final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+    var onReveal: ((UIPanGestureRecognizer) -> Void)?
     var toolSelection = ToolSelection() {
         didSet {
             if oldValue.tool != toolSelection.tool, toolSelection.tool != .lasso {
@@ -60,6 +70,124 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         onEdgeDrag?(gesture)
     }
 
+    private lazy var slidePan = UIPanGestureRecognizer(target: self, action: #selector(slideCanvas))
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === slidePan else { return super.gestureRecognizerShouldBegin(gestureRecognizer) }
+        let v = slidePan.velocity(in: window)
+        return v.y > abs(v.x) && !scrollView.didTriggerThreeFingerPinchSpread
+    }
+
+    @objc private func slideCanvas(_ pan: UIPanGestureRecognizer) {
+        onReveal?(pan)
+    }
+
+    // MARK: - Fit ink
+
+    private struct InkFit {
+        let startCenter: CGPoint
+        let startZoom: CGFloat
+        let center: CGPoint
+        let zoom: CGFloat
+        let spring = Spring(duration: 0.48, bounce: 0.22)
+        let startTime = CACurrentMediaTime()
+    }
+
+    private var inkFit: InkFit?
+    private var fitLink: CADisplayLink?
+
+    @objc private func fitInk() {
+        performFitInk(showStatus: true)
+    }
+
+    private func performFitInk(showStatus: Bool) {
+        guard !scrollView.isDrawing, activeSelectionInteraction == nil,
+              !bounds.isEmpty else { return }
+        guard !renderView.strokes.isEmpty else {
+            if showStatus {
+                onStatusMessage?("Fit", "viewfinder", true)
+            }
+            return
+        }
+
+        // These bounds already include nib outlines and lasso transformations.
+        let ink = renderView.strokes.reduce(CGRect.null) { $0.union($1.bounds) }
+        guard !ink.isNull else {
+            if showStatus {
+                onStatusMessage?("Fit", "viewfinder", true)
+            }
+            return
+        }
+        let margin = min(36, min(bounds.width, bounds.height) * 0.06)
+        let scale = min((bounds.width - 2 * margin) / max(ink.width, 1),
+                        (bounds.height - 2 * margin) / max(ink.height, 1))
+        let zoom = min(Self.maxZoom, max(Self.minZoom, scale))
+        let center = CGPoint(x: ink.midX, y: ink.midY)
+        stopFit()
+        scrollView.stopScrollingAndZooming()
+        if UIAccessibility.isReduceMotionEnabled {
+            setViewport(center: center, zoom: zoom)
+            scheduleSave()
+            if showStatus {
+                onStatusMessage?("Fit", "viewfinder", false)
+            }
+            return
+        }
+
+        inkFit = InkFit(startCenter: worldPoint(from: CGPoint(x: bounds.midX, y: bounds.midY)),
+                        startZoom: scrollView.zoomScale, center: center, zoom: zoom)
+        let link = CADisplayLink(target: self, selector: #selector(advanceFit))
+        fitLink = link
+        link.add(to: .main, forMode: .common)
+        if showStatus {
+            onStatusMessage?("Fit", "viewfinder", false)
+        }
+    }
+
+    @objc private func advanceFit(_ link: CADisplayLink) {
+        guard let fit = inkFit else { return }
+        let elapsed = link.targetTimestamp - fit.startTime
+        if elapsed >= 0.85 {
+            setViewport(center: fit.center, zoom: fit.zoom)
+            stopFit()
+            return
+        }
+
+        // Drive both axes and zoom from one spring. Interpolate the remaining
+        // distance in screen points so zooming in never pushes the ink farther away.
+        let progress = fit.spring.value(target: 1.0, time: elapsed)
+        let zoom = min(Self.maxZoom, max(Self.minZoom,
+            fit.startZoom * pow(fit.zoom / fit.startZoom, progress)))
+        let dx = (fit.startCenter.x - fit.center.x) * fit.startZoom
+        let dy = (fit.startCenter.y - fit.center.y) * fit.startZoom
+        let distance = hypot(dx, dy)
+        // A long trip across the infinite canvas should only overshoot by a few points.
+        let remaining = max(1 - progress, -8 / max(1, distance))
+        let center = CGPoint(x: fit.center.x + dx * remaining / zoom,
+                             y: fit.center.y + dy * remaining / zoom)
+        setViewport(center: center, zoom: zoom)
+    }
+
+    private func setViewport(center: CGPoint, zoom: CGFloat) {
+        // Rebase the virtual scroll area so even very distant ink is reachable.
+        isRecentering = true
+        let middle = Self.virtualCanvasSize * 0.5
+        worldOrigin = CGPoint(x: middle - center.x, y: middle - center.y)
+        scrollView.zoomScale = zoom
+        let offset = middle * scrollView.zoomScale
+        scrollView.contentOffset = CGPoint(x: offset - bounds.midX, y: offset - bounds.midY)
+        isRecentering = false
+        syncRenderView()
+    }
+
+    private func stopFit() {
+        guard let fitLink else { return }
+        fitLink.invalidate()
+        self.fitLink = nil
+        inkFit = nil
+        scheduleSave()
+    }
+
     @objc private func handleThreeFingerUndo() {
         guard !scrollView.didTriggerThreeFingerPinchSpread else { return }
         guard let previous = undoHistory.popLast() else {
@@ -68,6 +196,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         }
         redoHistory.append(renderView.strokes)
         renderView.strokes = previous
+        scheduleSave()
         clearLassoSelection()
         renderView.setNeedsDisplay()
         onStatusMessage?("Undo", "arrow.uturn.backward", false)
@@ -81,6 +210,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         }
         undoHistory.append(renderView.strokes)
         renderView.strokes = next
+        scheduleSave()
         clearLassoSelection()
         renderView.setNeedsDisplay()
         onStatusMessage?("Redo", "arrow.uturn.forward", false)
@@ -96,6 +226,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         guard !selectedIndices.isEmpty else { return }
         undoHistory.append(renderView.strokes)
         redoHistory.removeAll(keepingCapacity: true)
+        scheduleSave()
         renderView.strokes = renderView.strokes.enumerated()
             .filter { !selectedIndices.contains($0.offset) }
             .map(\.element)
@@ -142,6 +273,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
         undoHistory.append(renderView.strokes)
         redoHistory.removeAll(keepingCapacity: true)
+        scheduleSave()
 
         let startIndex = renderView.strokes.count
         for stroke in copiedStrokes {
@@ -189,7 +321,99 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         }
     }
 
-    private struct Stroke {
+    // Encode the path verbs and control points together so curves and closed
+    // highlighter outlines survive a round trip without resampling.
+    private nonisolated struct Archive: Codable {
+        var center: CGPoint
+        var zoom: CGFloat
+        var strokes: [Stroke]
+    }
+
+    private static let writes = DispatchQueue(label: "Slate.canvas", qos: .utility)
+    private var documentURL: URL?
+    private var reportError: ((String) -> Void)?
+    private var pendingSave: DispatchWorkItem?
+    private var restoredCenter = CGPoint.zero
+    private var restoredZoom: CGFloat = 1
+
+    func loadCanvas(_ url: URL, onError: @escaping (String) -> Void) {
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: url.path) {
+                let archive = try PropertyListDecoder().decode(Archive.self, from: Data(contentsOf: url))
+                restoredCenter = archive.center
+                restoredZoom = archive.zoom
+                renderView.strokes = archive.strokes
+            }
+            documentURL = url
+            reportError = onError
+            NotificationCenter.default.addObserver(self, selector: #selector(flushCanvas),
+                name: UIApplication.willResignActiveNotification, object: nil)
+        } catch {
+            scrollView.isUserInteractionEnabled = false
+            DispatchQueue.main.async { onError("Couldn’t read the canvas. The original file is unchanged.") }
+        }
+    }
+
+    private func scheduleSave() {
+        guard documentURL != nil, viewportSize != .zero else { return }
+        pendingSave?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.saveCanvas() }
+        pendingSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    @objc func flushCanvas() {
+        stopFit()
+        if pendingSave != nil { saveCanvas() }
+        Self.writes.sync {}
+    }
+
+    private func saveCanvas() {
+        pendingSave?.cancel()
+        pendingSave = nil
+        guard let documentURL, let reportError else { return }
+        let archive = Archive(center: worldPoint(from: CGPoint(x: bounds.midX, y: bounds.midY)),
+                              zoom: scrollView.zoomScale, strokes: strokesBeforeErase ?? strokesBeforeTransform ?? renderView.strokes)
+        Self.writes.async {
+            do {
+                let data = try PropertyListEncoder().encode(archive)
+                try data.write(to: documentURL, options: .atomic)
+            } catch {
+                DispatchQueue.main.async { reportError("Couldn’t save the drawing. " + error.localizedDescription) }
+            }
+        }
+    }
+
+    fileprivate nonisolated struct Stroke: Codable, @unchecked Sendable {
+        private enum PayloadError: Error { case invalidPath }
+        func encode(to encoder: Encoder) throws {
+            var values = [Double]()
+            path.applyWithBlock { ptr in
+                let element = ptr.pointee
+                values.append(Double(element.type.rawValue))
+                let count: Int
+                switch element.type {
+                case .moveToPoint, .addLineToPoint: count = 1
+                case .addQuadCurveToPoint: count = 2
+                case .addCurveToPoint: count = 3
+                case .closeSubpath: count = 0
+                @unknown default: count = 0
+                }
+                for i in 0..<count {
+                    values.append(element.points[i].x)
+                    values.append(element.points[i].y)
+                }
+            }
+            var output = encoder.unkeyedContainer()
+            try output.encode(values.withUnsafeBytes { Data($0) })
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            color.getRed(&r, green: &g, blue: &b, alpha: &a)
+            try output.encode([r, g, b, a])
+            try output.encode(isHighlight)
+            try output.encode(selectionAngle)
+        }
+
         let path: CGPath
         let bounds: CGRect
         let color: UIColor
@@ -382,6 +606,124 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         }
     }
 
+    private final class ThreeFingerDoubleTapGestureRecognizer: UIGestureRecognizer {
+        private static let maxTapDuration: TimeInterval = 0.40
+        private static let maxDoubleTapGap: TimeInterval = 0.45
+        private static let maxTapMovement: CGFloat = 24.0
+        private static let maxCentroidDrift: CGFloat = 120.0
+
+        private var activeTouches: [UITouch: CGPoint] = [:]
+        private var clusterTouchCount = 0
+        private var clusterStartTime: TimeInterval = 0
+        private var clusterInvalidated = false
+        private var clusterCentroidSum: CGPoint = .zero
+        private var firstTapTime: TimeInterval?
+        private var firstTapCentroid: CGPoint = .zero
+
+        override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
+            false
+        }
+
+        override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
+            false
+        }
+
+        override func shouldRequireFailure(of otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            false
+        }
+
+        override func shouldBeRequiredToFail(by otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            false
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesBegan(touches, with: event)
+            let now = CACurrentMediaTime()
+            if activeTouches.isEmpty {
+                if let firstTime = firstTapTime, now - firstTime > Self.maxDoubleTapGap {
+                    firstTapTime = nil
+                }
+                clusterTouchCount = 0
+                clusterStartTime = now
+                clusterInvalidated = false
+                clusterCentroidSum = .zero
+            }
+
+            for touch in touches where touch.type == .direct {
+                guard activeTouches[touch] == nil else { continue }
+                let loc = touch.location(in: view)
+                activeTouches[touch] = loc
+                clusterTouchCount += 1
+                clusterCentroidSum.x += loc.x
+                clusterCentroidSum.y += loc.y
+                if clusterTouchCount > 3 {
+                    clusterInvalidated = true
+                }
+            }
+        }
+
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesMoved(touches, with: event)
+            guard !clusterInvalidated else { return }
+            for touch in touches {
+                guard let startLoc = activeTouches[touch] else { continue }
+                let loc = touch.location(in: view)
+                if hypot(loc.x - startLoc.x, loc.y - startLoc.y) > Self.maxTapMovement {
+                    clusterInvalidated = true
+                    break
+                }
+            }
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesCancelled(touches, with: event)
+            for touch in touches {
+                activeTouches.removeValue(forKey: touch)
+            }
+            clusterInvalidated = true
+            if activeTouches.isEmpty {
+                firstTapTime = nil
+            }
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesEnded(touches, with: event)
+            for touch in touches {
+                activeTouches.removeValue(forKey: touch)
+            }
+            guard activeTouches.isEmpty else { return }
+
+            let now = CACurrentMediaTime()
+            let duration = now - clusterStartTime
+            guard !clusterInvalidated, clusterTouchCount == 3, duration <= Self.maxTapDuration else {
+                firstTapTime = nil
+                return
+            }
+
+            let centroid = CGPoint(x: clusterCentroidSum.x / 3.0, y: clusterCentroidSum.y / 3.0)
+            if let firstTime = firstTapTime,
+               clusterStartTime - firstTime <= Self.maxDoubleTapGap,
+               hypot(centroid.x - firstTapCentroid.x, centroid.y - firstTapCentroid.y) <= Self.maxCentroidDrift {
+                firstTapTime = nil
+                state = .recognized
+            } else {
+                firstTapTime = now
+                firstTapCentroid = centroid
+            }
+        }
+
+        override func reset() {
+            super.reset()
+            activeTouches.removeAll()
+            clusterTouchCount = 0
+            clusterStartTime = 0
+            clusterInvalidated = false
+            clusterCentroidSum = .zero
+            firstTapTime = nil
+            firstTapCentroid = .zero
+        }
+    }
+
     private final class PencilScrollView: UIScrollView {
         var onPencilBegan: ((UITouch, UIEvent?) -> Void)?
         var onPencilMoved: ((UITouch, UIEvent?) -> Void)?
@@ -390,12 +732,15 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         var onThreeFingerPinch: (() -> Void)?
         var onThreeFingerSpread: ((CGPoint) -> Void)?
 
+        var onTouchBegan: (() -> Void)?
+        var isDrawing: Bool { activePencilTouch != nil }
         private var activePencilTouch: UITouch?
         private var threeFingerInitialRadius: CGFloat?
         private var threeFingerInitialCentroid: CGPoint = .zero
         private(set) var didTriggerThreeFingerPinchSpread = false
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            onTouchBegan?()
             if activePencilTouch == nil, let pencil = touches.first(where: { $0.type == .pencil }) {
                 activePencilTouch = pencil
                 onPencilBegan?(pencil, event)
@@ -524,7 +869,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     private var didTransformSelection = false
 
     private var worldOrigin = CGPoint(x: virtualCanvasSize * 0.5, y: virtualCanvasSize * 0.5)
-    private var hasCenteredInitially = false
+    private var viewportSize: CGSize = .zero
     private var isRecentering = false
     private var shapeHoldWorkItem: DispatchWorkItem?
     private var holdAnchorScreenPoint: CGPoint = .zero
@@ -576,6 +921,19 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         fingerTap.numberOfTouchesRequired = 1
         addGestureRecognizer(fingerTap)
 
+        let fitTap = ThreeFingerDoubleTapGestureRecognizer(target: self, action: #selector(fitInk))
+        fitTap.allowedTouchTypes = [directTouch]
+        fitTap.delaysTouchesEnded = false
+        fitTap.cancelsTouchesInView = false
+        addGestureRecognizer(fitTap)
+
+        slidePan.minimumNumberOfTouches = 3
+        slidePan.maximumNumberOfTouches = 3
+        slidePan.allowedTouchTypes = [directTouch]
+        slidePan.cancelsTouchesInView = false
+        slidePan.delegate = self
+        addGestureRecognizer(slidePan)
+
         let undoSwipe = UISwipeGestureRecognizer(target: self, action: #selector(handleThreeFingerUndo))
         undoSwipe.direction = .left
         undoSwipe.numberOfTouchesRequired = 3
@@ -597,6 +955,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         scrollView.addSubview(zoomContentView)
         scrollView.contentSize = zoomContentView.bounds.size
 
+        scrollView.onTouchBegan = { [weak self] in self?.stopFit() }
         scrollView.onPencilBegan = { [weak self] touch, event in
             self?.handlePencilBegan(touch, event: event)
         }
@@ -626,15 +985,28 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if !hasCenteredInitially, bounds.width > 0, bounds.height > 0 {
-            hasCenteredInitially = true
+        let previous = viewportSize
+        guard bounds.width > 0, bounds.height > 0, previous != bounds.size else { return }
+        let refit = inkFit != nil
+        viewportSize = bounds.size
+        if previous == .zero {
+            scrollView.zoomScale = restoredZoom
             let centerOffset = CGPoint(
-                x: worldOrigin.x - bounds.width * 0.5,
-                y: worldOrigin.y - bounds.height * 0.5
+                x: (worldOrigin.x + restoredCenter.x) * restoredZoom - bounds.width * 0.5,
+                y: (worldOrigin.y + restoredCenter.y) * restoredZoom - bounds.height * 0.5
             )
             scrollView.setContentOffset(centerOffset, animated: false)
-            syncRenderView()
+        } else {
+            // Offsets are already in zoomed screen points. Keep the same world point
+            // centered when the iPad rotates or its window changes size.
+            let offset = scrollView.contentOffset
+            scrollView.setContentOffset(CGPoint(
+                x: offset.x + (previous.width - bounds.width) * 0.5,
+                y: offset.y + (previous.height - bounds.height) * 0.5
+            ), animated: false)
         }
+        syncRenderView()
+        if refit { performFitInk(showStatus: false) }
     }
 
     // MARK: - UIScrollViewDelegate
@@ -676,6 +1048,8 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     private func recenterIfNeeded() {
+        guard !isRecentering else { return }
+        scheduleSave()
         let zoom = scrollView.zoomScale
         let contentWidth = Self.virtualCanvasSize * zoom
         let contentHeight = Self.virtualCanvasSize * zoom
@@ -868,6 +1242,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             if didEraseInGesture, let before = strokesBeforeErase {
                 undoHistory.append(before)
                 redoHistory.removeAll(keepingCapacity: true)
+                scheduleSave()
             }
             finishErasing()
             renderView.setNeedsDisplay()
@@ -879,6 +1254,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
                 if didTransformSelection, let before = strokesBeforeTransform {
                     undoHistory.append(before)
                     redoHistory.removeAll(keepingCapacity: true)
+                    scheduleSave()
                 }
                 activeSelectionInteraction = nil
                 strokesBeforeTransform = nil
@@ -1253,6 +1629,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             if didTransformSelection, let before = strokesBeforeTransform {
                 undoHistory.append(before)
                 redoHistory.removeAll(keepingCapacity: true)
+                scheduleSave()
             }
             activeSelectionInteraction = nil
             strokesBeforeTransform = nil
@@ -1457,6 +1834,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         let path = nib?.outline(of: centerline) ?? centerline
         undoHistory.append(renderView.strokes)
         redoHistory.removeAll(keepingCapacity: true)
+        scheduleSave()
         let pad = Self.strokeWidth * 2.0
         let bounds = path.boundingBoxOfPath.insetBy(dx: -pad, dy: -pad)
         renderView.strokes.append(Stroke(path: path, bounds: bounds,
@@ -1757,5 +2135,45 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         let d4 = cross(a, b, d)
         return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0))
             && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
+    }
+}
+
+extension InfiniteCanvasView.Stroke {
+    nonisolated init(from decoder: Decoder) throws {
+        var input = try decoder.unkeyedContainer()
+        let data = try input.decode(Data.self)
+        let result = CGMutablePath()
+        try data.withUnsafeBytes { bytes in
+            var i = 0
+            func number() throws -> Double {
+                guard i + 8 <= bytes.count else { throw PayloadError.invalidPath }
+                defer { i += 8 }
+                let n = bytes.loadUnaligned(fromByteOffset: i, as: Double.self)
+                guard n.isFinite else { throw PayloadError.invalidPath }
+                return n
+            }
+            func point() throws -> CGPoint { try CGPoint(x: number(), y: number()) }
+            while i < bytes.count {
+                guard let verb = Int32(exactly: try number()), let type = CGPathElementType(rawValue: verb)
+                else { throw PayloadError.invalidPath }
+                switch type {
+                case .moveToPoint: result.move(to: try point())
+                case .addLineToPoint: result.addLine(to: try point())
+                case .addQuadCurveToPoint:
+                    let control = try point()
+                    result.addQuadCurve(to: try point(), control: control)
+                case .addCurveToPoint:
+                    let first = try point(), second = try point()
+                    result.addCurve(to: try point(), control1: first, control2: second)
+                case .closeSubpath: result.closeSubpath()
+                @unknown default: throw PayloadError.invalidPath
+                }
+            }
+        }
+        let rgba = try input.decode([CGFloat].self)
+        guard rgba.count == 4 else { throw PayloadError.invalidPath }
+        self.init(path: result, bounds: result.boundingBoxOfPath.insetBy(dx: -4, dy: -4),
+                  color: UIColor(red: rgba[0], green: rgba[1], blue: rgba[2], alpha: rgba[3]),
+                  isHighlight: try input.decode(Bool.self), selectionAngle: try input.decode(CGFloat.self))
     }
 }
