@@ -1,21 +1,20 @@
 import SwiftUI
 
 struct ContentView: View {
-    @State private var lowered = false
+    let library: NotebookLibrary
+    @State private var lowered: Bool
+    @State private var canvasActions = CanvasSelectionActions()
+
+    init(library: NotebookLibrary) {
+        self.library = library
+        _lowered = State(initialValue: library.activeID == nil)
+        _problem = State(initialValue: library.startupProblem)
+    }
     @State private var pull: CGFloat = 0
     @State private var lastMotion: (time: TimeInterval, velocity: CGFloat)?
     @State private var problem: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private static let notebookColors: [Color] = [
-        Color(red: 0.16, green: 0.16, blue: 0.17), // Black
-        Color(red: 0.88, green: 0.18, blue: 0.16), // Red
-        Color(red: 0.94, green: 0.46, blue: 0.14), // Orange
-        Color(red: 0.96, green: 0.78, blue: 0.16), // Yellow
-        Color(red: 0.10, green: 0.56, blue: 0.40), // Green
-        Color(red: 0.12, green: 0.42, blue: 0.86), // Blue
-        Color(red: 0.62, green: 0.52, blue: 0.84)  // Lilac
-    ]
+    @Environment(\.scenePhase) private var scenePhase
 
     private static let overscrollBuffer: CGFloat = 72
     private static let newBookArmThreshold: CGFloat = 160
@@ -26,12 +25,7 @@ struct ContentView: View {
     private static let separatorGap: CGFloat = 16
     private static let focusedBookScale: CGFloat = 1.05
 
-    @State private var notebooks: [NotebookItem] = [
-        NotebookItem(title: "CMSC132", tint: notebookColors[0]),
-        NotebookItem(title: "CHEM135", tint: notebookColors[1]),
-        NotebookItem(title: "FIRE120", tint: notebookColors[2]),
-        NotebookItem(title: "MATH141", tint: notebookColors[3])
-    ]
+    private var notebooks: [NotebookItem] { library.notebooks }
     @State private var showArchived = false
     @State private var dividerOpacity: Double = 0
     @State private var archiveRevealOffsetX: CGFloat = 0
@@ -71,17 +65,8 @@ struct ContentView: View {
     @State private var renamingBookID: UUID?
     @State private var renamingText = ""
     @FocusState private var focusedRenameID: UUID?
-
-    // Continue using the last open drawing without altering any other saved files.
-    private static let canvasURL: URL = {
-        struct PreviousSession: Decodable { let activeID: UUID }
-        let directory = URL.applicationSupportDirectory
-        if let data = try? Data(contentsOf: directory.appending(path: "Library.json")),
-           let session = try? JSONDecoder().decode(PreviousSession.self, from: data) {
-            return directory.appending(path: session.activeID.uuidString + ".canvas")
-        }
-        return directory.appending(path: "Slate.canvas")
-    }()
+    @State private var canvasSwitchDirection: Int = 1
+    @State private var pendingDelete: (id: UUID, title: String, bookWidth: CGFloat)?
 
     private var normalCount: Int {
         notebooks.prefix(while: { !$0.isArchived }).count
@@ -170,6 +155,7 @@ struct ContentView: View {
             creationReveal = nil
             dismissMenu()
             commitRename()
+            pendingDelete = nil
         }
     }
 
@@ -192,7 +178,15 @@ struct ContentView: View {
     private func createNewNotebook(step: CGFloat) {
         let pullRight = max(0, -scrollOffsetX)
         let title = uniqueNotebookTitle(for: "Untitled")
-        let newBook = NotebookItem(title: title, tint: Self.notebookColors[0])
+        let newBook = NotebookItem(title: title)
+        if library.activeID != nil { canvasActions.flush?() }
+        canvasSwitchDirection = -1
+        do {
+            try library.add(newBook, openImmediately: true)
+        } catch {
+            problem = "Couldn’t create the notebook. " + error.localizedDescription
+            return
+        }
 
         creationReveal = NewBookRevealState(
             id: newBook.id,
@@ -202,7 +196,6 @@ struct ContentView: View {
             bookOpacity: 1,
             compensateScroll: true
         )
-        notebooks.insert(newBook, at: 0)
         beginRename(for: newBook.id)
 
         let revealID = newBook.id
@@ -221,6 +214,45 @@ struct ContentView: View {
         }
     }
 
+    private func saveNotebooks(_ updated: [NotebookItem], activeID: UUID? = nil) -> Bool {
+        do {
+            try library.replaceNotebooks(updated, activeID: activeID)
+            return true
+        } catch {
+            problem = "Couldn’t save the notebook library. " + error.localizedDescription
+            return false
+        }
+    }
+
+    private func reorderedNotebooks(from index: Int, to slot: Int, archived: Bool) -> [NotebookItem] {
+        var updated = notebooks
+        var book = updated.remove(at: index)
+        book.isArchived = archived
+        updated.insert(book, at: slot)
+        return updated
+    }
+
+    private func openNotebook(_ id: UUID, travel: CGFloat, step: CGFloat) {
+        if renamingBookID != nil { commitRename() }
+        guard renamingBookID == nil else { return }
+        if id != library.activeID {
+            canvasActions.flush?()
+            if let oldIndex = notebooks.firstIndex(where: { $0.id == library.activeID }),
+               let newIndex = notebooks.firstIndex(where: { $0.id == id }) {
+                canvasSwitchDirection = newIndex >= oldIndex ? 1 : -1
+            } else {
+                canvasSwitchDirection = 1
+            }
+            do {
+                try library.open(id)
+            } catch {
+                problem = "Couldn’t open the notebook. " + error.localizedDescription
+                return
+            }
+        }
+        settle(false, travel: travel, step: step)
+    }
+
     private func beginRename(for id: UUID) {
         guard let item = notebooks.first(where: { $0.id == id }) else { return }
         renamingText = item.title
@@ -237,7 +269,9 @@ struct ContentView: View {
         guard let id = renamingBookID else { return }
         let trimmed = renamingText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty, let index = notebooks.firstIndex(where: { $0.id == id }) {
-            notebooks[index].title = uniqueNotebookTitle(for: trimmed, excluding: id)
+            var updated = notebooks
+            updated[index].title = uniqueNotebookTitle(for: trimmed, excluding: id)
+            guard saveNotebooks(updated) else { return }
         }
         focusedRenameID = nil
         withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.34, bounce: 0.20)) {
@@ -310,17 +344,76 @@ struct ContentView: View {
         }
     }
 
-    private func deleteNotebook(for id: UUID) {
+    private func deleteNotebook(for id: UUID, bookWidth: CGFloat) {
         clearActiveState(for: id)
         dismissMenu()
         guard let index = notebooks.firstIndex(where: { $0.id == id }) else { return }
+        var updated = notebooks
+        updated.remove(at: index)
+        var replacementID: UUID?
+        if updated.isEmpty {
+            let replacement = NotebookItem(title: "Untitled")
+            do {
+                try InfiniteCanvasView.createBlankCanvas(at: library.canvasURL(for: replacement.id))
+            } catch {
+                problem = "Couldn’t create a new notebook. " + error.localizedDescription
+                return
+            }
+            updated = [replacement]
+            replacementID = replacement.id
+            creationReveal = NewBookRevealState(
+                id: replacement.id,
+                rowShiftX: 0,
+                bookShiftX: -(40 + bookWidth),
+                bookScale: 1,
+                bookOpacity: 1,
+                compensateScroll: false
+            )
+        }
+        if library.activeID == id {
+            canvasActions.flush?()
+            if replacementID != nil {
+                canvasSwitchDirection = -1
+            } else {
+                canvasSwitchDirection = index == 0 ? 1 : -1
+            }
+        }
+        let nextActiveID = replacementID ?? (library.activeID == id ? updated.first?.id : nil)
         let anim: Animation = reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.46, bounce: 0.30)
-        withAnimation(anim) {
-            _ = notebooks.remove(at: index)
+        let deleted = withAnimation(anim) {
+            guard saveNotebooks(updated, activeID: nextActiveID) else { return false }
             if archivedCount == 0 {
                 dividerOpacity = 0
                 showArchived = false
             }
+            return true
+        }
+        guard deleted else {
+            if let replacementID {
+                if creationReveal?.id == replacementID { creationReveal = nil }
+                try? InfiniteCanvasView.removeCanvas(at: library.canvasURL(for: replacementID))
+            }
+            return
+        }
+        if let replacementID {
+            let revealAnim: Animation = reduceMotion
+                ? .easeOut(duration: 0.14)
+                : .spring(duration: 0.46, bounce: 0.22)
+            DispatchQueue.main.async {
+                guard creationReveal?.id == replacementID else { return }
+                withAnimation(revealAnim, completionCriteria: .removed) {
+                    creationReveal?.bookShiftX = 0
+                } completion: {
+                    if creationReveal?.id == replacementID {
+                        creationReveal = nil
+                    }
+                }
+            }
+        }
+        do {
+            try InfiniteCanvasView.removeCanvas(at: library.canvasURL(for: id))
+        } catch {
+            problem = "Couldn’t remove the drawing file. " + error.localizedDescription
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
@@ -336,6 +429,7 @@ struct ContentView: View {
         guard let index = notebooks.firstIndex(where: { $0.id == id }),
               !notebooks[index].isArchived else { return }
         let targetIndex = max(0, normalCount - 1)
+        let updated = reorderedNotebooks(from: index, to: targetIndex, archived: true)
         let anim: Animation = reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.46, bounce: 0.30)
 
         if !showArchived {
@@ -349,10 +443,9 @@ struct ContentView: View {
             )
             archivingBook = (id: id, center: startCenter, scale: startScale, opacity: 1)
 
-            withAnimation(anim) {
-                var book = notebooks.remove(at: index)
-                book.isArchived = true
-                notebooks.insert(book, at: targetIndex)
+            guard withAnimation(anim, { saveNotebooks(updated) }) else {
+                archivingBook = nil
+                return
             }
 
             let fade: Animation = .easeOut(duration: reduceMotion ? 0.14 : 0.38)
@@ -369,10 +462,9 @@ struct ContentView: View {
             }
         } else {
             archivingFrontID = id
-            withAnimation(anim) {
-                var book = notebooks.remove(at: index)
-                book.isArchived = true
-                notebooks.insert(book, at: targetIndex)
+            guard withAnimation(anim, { saveNotebooks(updated) }) else {
+                archivingFrontID = nil
+                return
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.46) {
                 if archivingFrontID == id {
@@ -389,12 +481,11 @@ struct ContentView: View {
         guard let index = notebooks.firstIndex(where: { $0.id == id }),
               notebooks[index].isArchived else { return }
         let targetIndex = normalCount
+        let updated = reorderedNotebooks(from: index, to: targetIndex, archived: false)
         let hidesArchived = archivedCount <= 1
         let anim: Animation = reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.46, bounce: 0.30)
         withAnimation(anim) {
-            var book = notebooks.remove(at: index)
-            book.isArchived = false
-            notebooks.insert(book, at: targetIndex)
+            guard saveNotebooks(updated) else { return }
             if hidesArchived {
                 dividerOpacity = 0
                 showArchived = false
@@ -871,9 +962,15 @@ struct ContentView: View {
                     : 0
                 let initialVelocity = dist > 1 ? min(28, max(-28, speedAlong / dist)) : 0
 
-                var moving = notebooks.remove(at: drag.sourceIndex)
-                moving.isArchived = archivedAfterDrop
-                notebooks.insert(moving, at: slot)
+                let updated = reorderedNotebooks(from: drag.sourceIndex, to: slot, archived: archivedAfterDrop)
+                guard saveNotebooks(updated) else {
+                    withAnimation(spring) {
+                        dragBook = nil
+                        pressedBookID = nil
+                        activeGesture = nil
+                    }
+                    return
+                }
                 settlingBook = SettlingBookState(id: item.id, slot: slot, offset: delta)
                 dragBook = nil
                 pressedBookID = nil
@@ -1075,6 +1172,7 @@ struct ContentView: View {
                             title: item.title,
                             tint: item.tint,
                             width: bookWidth,
+                            showsLabel: item.showsLabel,
                             isRenaming: isRenaming,
                             renamingText: $renamingText,
                             focusedRenameID: $focusedRenameID,
@@ -1095,8 +1193,11 @@ struct ContentView: View {
                             .overlay {
                                 NotebookGestureOverlay(
                                     onTap: {
-                                        if menuVisible { dismissMenu() }
-                                        if renamingBookID != nil { commitRename() }
+                                        if menuVisible {
+                                            dismissMenu()
+                                        } else {
+                                            openNotebook(item.id, travel: travel, step: step)
+                                        }
                                     },
                                     onLongPress: { recognizer in
                                         handleBookGesture(
@@ -1129,6 +1230,9 @@ struct ContentView: View {
                             .offset(x: revealShiftX)
                             .modifier(ArchiveShelfOffset(x: archiveShiftX))
                             .zIndex(archivingFrontID == item.id ? 5 : 0)
+                            .accessibilityAction(named: "Open notebook") {
+                                openNotebook(item.id, travel: travel, step: step)
+                            }
                     }
                 }
                 .frame(width: max(geometry.size.width, totalRowWidth), height: travel, alignment: .leading)
@@ -1254,7 +1358,7 @@ struct ContentView: View {
                 let cueLeftInShelf = newBookArmed ? firstSlotLeft - step : -bookWidth + peekDepth * pullProgress - pullRight
                 NewNotebookPullCue(
                     title: uniqueNotebookTitle(for: "Untitled"),
-                    tint: Self.notebookColors[0],
+                    tint: NotebookItem.colors[0],
                     bookWidth: bookWidth,
                     bookHeight: bookHeight,
                     progress: pullProgress,
@@ -1307,34 +1411,39 @@ struct ContentView: View {
                 .zIndex(45)
             }
 
-            CanvasSurface(url: Self.canvasURL, reveal: { track($0, travel: travel, step: step) },
-                          onError: { problem = $0 })
-                .clipShape(.rect(cornerRadius: radius, style: .circular))
-                .overlay(alignment: .top) {
-                    CanvasRim(radius: radius)
-                        .opacity(min(1, offset / 48))
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-                .allowsHitTesting(!lowered)
-                .overlay {
-                    if lowered {
-                        Color.clear.contentShape(Rectangle())
-                            .onTapGesture {
-                                if menuVisible {
-                                    dismissMenu()
-                                } else if renamingBookID != nil {
-                                    commitRename()
-                                } else {
-                                    settle(false, travel: travel, step: step)
-                                }
+            CanvasSurface(
+                url: library.activeID.map { library.canvasURL(for: $0) },
+                switchDirection: canvasSwitchDirection,
+                reveal: { track($0, travel: travel, step: step) },
+                onError: { problem = $0 },
+                canvasActions: canvasActions
+            )
+            .clipShape(.rect(cornerRadius: radius, style: .circular))
+            .overlay(alignment: .top) {
+                CanvasRim(radius: radius)
+                    .opacity(min(1, offset / 48))
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .allowsHitTesting(!lowered)
+            .overlay {
+                if lowered {
+                    Color.clear.contentShape(Rectangle())
+                        .onTapGesture {
+                            if menuVisible {
+                                dismissMenu()
+                            } else if renamingBookID != nil {
+                                commitRename()
+                            } else {
+                                settle(false, travel: travel, step: step)
                             }
-                            .gesture(ReturnPan { track($0, travel: travel, step: step) })
-                            .accessibilityLabel("Return to canvas")
-                    }
+                        }
+                        .gesture(ReturnPan { track($0, travel: travel, step: step) })
+                        .accessibilityLabel("Return to canvas")
                 }
-                .modifier(TrayOffset(y: offset))
-                .accessibilityAction(named: "Slide canvas down") { settle(true, travel: travel, step: step) }
+            }
+            .modifier(TrayOffset(y: offset))
+            .accessibilityAction(named: "Slide canvas down") { settle(true, travel: travel, step: step) }
 
             if let menuID = menuBookID {
                 let liveIndex = menuVisible ? notebooks.firstIndex(where: { $0.id == menuID }) : nil
@@ -1350,7 +1459,7 @@ struct ContentView: View {
                     )
                     let localX = globalCenter.x - trayGlobalFrame.minX
                     let localBottomY = globalCenter.y - trayGlobalFrame.minY + bookHeight / 2
-                    let menuWidth: CGFloat = menuShowingColors ? 352 : 208
+                    let menuWidth: CGFloat = menuShowingColors ? 352 : 256
                     let pointerSize: CGFloat = 10
                     let gap: CGFloat = 6
                     let menuOriginX = min(max(localX - menuWidth / 2, 16), max(16, geometry.size.width - menuWidth - 16))
@@ -1358,7 +1467,8 @@ struct ContentView: View {
                     let pointerX = min(max(localX - menuOriginX, 44), menuWidth - 44)
                     let anchor = UnitPoint(x: pointerX / menuWidth, y: 0)
                     let switchAnim: Animation = reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.46, bounce: 0.30)
-                    let selectedColor = notebooks.first(where: { $0.id == menuID })?.tint ?? Self.notebookColors[0]
+                    let menuBook = notebooks.first(where: { $0.id == menuID })
+                    let selectedColor = menuBook?.tint ?? NotebookItem.colors[0]
 
                     ZStack(alignment: .topLeading) {
                         Color.clear
@@ -1368,12 +1478,23 @@ struct ContentView: View {
                             pointerX: pointerX,
                             pointerSize: pointerSize,
                             showingColors: menuShowingColors,
+                            showsLabel: menuBook?.showsLabel ?? true,
                             isArchived: menuBookArchived,
-                            colors: Self.notebookColors,
+                            colors: NotebookItem.colors,
                             selectedColor: selectedColor,
                             reduceMotion: reduceMotion,
                             onRename: {
                                 beginRename(for: menuID)
+                            },
+                            onToggleLabel: {
+                                if let current = notebooks.firstIndex(where: { $0.id == menuID }) {
+                                    var updated = notebooks
+                                    updated[current].showsLabel.toggle()
+                                    let saved = withAnimation(.easeInOut(duration: reduceMotion ? 0.12 : 0.22)) {
+                                        saveNotebooks(updated)
+                                    }
+                                    if saved { dismissMenu() }
+                                }
                             },
                             onRecolor: {
                                 withAnimation(switchAnim) {
@@ -1381,9 +1502,12 @@ struct ContentView: View {
                                 }
                             },
                             onSelectColor: { color in
-                                if let current = notebooks.firstIndex(where: { $0.id == menuID }) {
+                                if let current = notebooks.firstIndex(where: { $0.id == menuID }),
+                                   let colorIndex = NotebookItem.colors.firstIndex(of: color) {
+                                    var updated = notebooks
+                                    updated[current].colorIndex = colorIndex
                                     withAnimation(.easeInOut(duration: 0.22)) {
-                                        notebooks[current].tint = color
+                                        _ = saveNotebooks(updated)
                                     }
                                 }
                                 dismissMenu()
@@ -1401,7 +1525,9 @@ struct ContentView: View {
                                 }
                             },
                             onDelete: {
-                                deleteNotebook(for: menuID)
+                                let title = notebooks.first(where: { $0.id == menuID })?.title ?? "Notebook"
+                                dismissMenu()
+                                pendingDelete = (id: menuID, title: title, bookWidth: bookWidth)
                             },
                             dismiss: dismissMenu
                         )
@@ -1421,7 +1547,7 @@ struct ContentView: View {
                     x: drag.originCenter.x + drag.offset.width - trayGlobalFrame.minX,
                     y: drag.originCenter.y + drag.offset.height - trayGlobalFrame.minY
                 )
-                NotebookCard(title: item.title, tint: item.tint, width: bookWidth)
+                NotebookCard(title: item.title, tint: item.tint, width: bookWidth, showsLabel: item.showsLabel)
                     .frame(width: bookWidth, height: bookHeight)
                     .scaleEffect(reduceMotion ? 1.0 : 1.10)
                     .shadow(color: .black.opacity(0.55), radius: 18, y: 12)
@@ -1442,7 +1568,7 @@ struct ContentView: View {
                     x: targetCenter.x - trayGlobalFrame.minX,
                     y: targetCenter.y - trayGlobalFrame.minY
                 )
-                NotebookCard(title: item.title, tint: item.tint, width: bookWidth)
+                NotebookCard(title: item.title, tint: item.tint, width: bookWidth, showsLabel: item.showsLabel)
                     .frame(width: bookWidth, height: bookHeight)
                     .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
                     .offset(settling.offset)
@@ -1455,7 +1581,7 @@ struct ContentView: View {
                     x: archiving.center.x - trayGlobalFrame.minX,
                     y: archiving.center.y - trayGlobalFrame.minY
                 )
-                NotebookCard(title: item.title, tint: item.tint, width: bookWidth)
+                NotebookCard(title: item.title, tint: item.tint, width: bookWidth, showsLabel: item.showsLabel)
                     .frame(width: bookWidth, height: bookHeight)
                     .scaleEffect(archiving.scale)
                     .opacity(archiving.opacity)
@@ -1469,7 +1595,7 @@ struct ContentView: View {
                     x: fading.center.x - trayGlobalFrame.minX,
                     y: fading.center.y - trayGlobalFrame.minY
                 )
-                NotebookCard(title: item.title, tint: item.tint, width: bookWidth)
+                NotebookCard(title: item.title, tint: item.tint, width: bookWidth, showsLabel: item.showsLabel)
                     .frame(width: bookWidth, height: bookHeight)
                     .opacity(fading.opacity)
                     .position(localCenter)
@@ -1490,6 +1616,9 @@ struct ContentView: View {
                 commitRename()
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { commitRename() }
+        }
         .onChange(of: renamingText) { _, newValue in
             if renamingBookID != nil, newValue.contains("\n") {
                 renamingText = newValue.replacingOccurrences(of: "\n", with: "")
@@ -1504,14 +1633,26 @@ struct ContentView: View {
                                              set: { if !$0 { problem = nil } })) {
             Button("OK") { problem = nil }
         } message: { Text(problem ?? "") }
+        .alert(
+            "Delete “\(pendingDelete?.title ?? "Notebook")”?",
+            isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }
+            )
+        ) {
+            Button("Delete", role: .destructive) {
+                if let target = pendingDelete {
+                    pendingDelete = nil
+                    deleteNotebook(for: target.id, bookWidth: target.bookWidth)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingDelete = nil
+            }
+        } message: {
+            Text("This notebook and its contents will be permanently deleted.")
+        }
     }
-}
-
-private struct NotebookItem: Identifiable, Equatable {
-    let id = UUID()
-    var title: String
-    var tint: Color
-    var isArchived: Bool = false
 }
 
 private struct NotebookDrag: Equatable {
@@ -1731,11 +1872,13 @@ private struct NotebookContextMenu: View {
     let pointerX: CGFloat
     let pointerSize: CGFloat
     let showingColors: Bool
+    let showsLabel: Bool
     let isArchived: Bool
     let colors: [Color]
     let selectedColor: Color
     let reduceMotion: Bool
     let onRename: () -> Void
+    let onToggleLabel: () -> Void
     let onRecolor: () -> Void
     let onSelectColor: (Color) -> Void
     let onToggleArchive: () -> Void
@@ -1758,6 +1901,8 @@ private struct NotebookContextMenu: View {
                 HStack(spacing: 0) {
                     menuButton("Rename", systemImage: "pencil", action: onRename)
                     menuButton("Recolor", systemImage: "paintpalette", action: onRecolor)
+                    menuButton(showsLabel ? "Hide Label" : "Show Label",
+                               systemImage: showsLabel ? "tag.slash" : "tag", action: onToggleLabel)
                     menuButton(
                         isArchived ? "Unarchive" : "Archive",
                         systemImage: isArchived ? "arrow.up.bin" : "archivebox",
@@ -1832,6 +1977,7 @@ private struct NotebookCard: View {
     let title: String
     let tint: Color
     let width: CGFloat
+    var showsLabel: Bool = true
     var isRenaming: Bool = false
     var renamingText: Binding<String>?
     var focusedRenameID: FocusState<UUID?>.Binding?
@@ -1854,7 +2000,6 @@ private struct NotebookCard: View {
                         .focused(focusedRenameID, equals: id)
                         .submitLabel(.done)
                         .onSubmit { onCommitRename?() }
-                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Color(white: 0.14))
                         .multilineTextAlignment(.center)
                         .lineLimit(1...2)
@@ -1872,7 +2017,6 @@ private struct NotebookCard: View {
                         }
                 } else {
                     Text(title)
-                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Color(white: 0.14))
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
@@ -1880,6 +2024,7 @@ private struct NotebookCard: View {
                         .transition(.identity)
                 }
             }
+            .font(.system(size: 11, weight: .semibold))
             .padding(.horizontal, 5)
             .padding(.vertical, 5)
             .frame(width: width * 0.54)
@@ -1892,6 +2037,7 @@ private struct NotebookCard: View {
                     }
                     .shadow(color: .black.opacity(0.24), radius: 1.5, y: 1)
             }
+            .opacity(showsLabel || isRenaming ? 1 : 0)
             .animation(nil, value: isRenaming)
             .animation(nil, value: title)
             .offset(x: -width * 0.033, y: width * 0.30)
@@ -1949,7 +2095,7 @@ private struct ArchiveOverscrollCue: View {
     var body: some View {
         let clampedProgress = min(1, max(0, progress))
 
-        NotebookCard(title: firstArchived.title, tint: firstArchived.tint, width: bookWidth)
+        NotebookCard(title: firstArchived.title, tint: firstArchived.tint, width: bookWidth, showsLabel: firstArchived.showsLabel)
             .frame(width: bookWidth, height: bookHeight)
             .opacity(0.66 + 0.16 * clampedProgress)
             .scaleEffect(0.95)
@@ -2074,9 +2220,11 @@ private struct ShelfMenuDismissTap: UIGestureRecognizerRepresentable {
 }
 
 private struct CanvasSurface: View {
-    let url: URL
+    let url: URL?
+    let switchDirection: Int
     let reveal: (UIPanGestureRecognizer) -> Void
     let onError: (String) -> Void
+    let canvasActions: CanvasSelectionActions
     private struct StatusChip: Equatable {
         let id = UUID()
         let title: String
@@ -2090,11 +2238,10 @@ private struct CanvasSurface: View {
     @State private var menuPosition: CGPoint = .zero
     @State private var isMenuVisible = false
     @State private var canvasSize: CGSize = .zero
-    @State private var canvasActions = CanvasSelectionActions()
 
     var body: some View {
         InfiniteCanvas(
-            url: url, reveal: reveal, onError: onError,
+            url: url, switchDirection: switchDirection, reveal: reveal, onError: onError,
             selection: selection,
             actions: canvasActions,
             onEdgeDrag: handleDrag,
@@ -2276,6 +2423,6 @@ private struct CanvasSurface: View {
 }
 
 #Preview {
-    ContentView()
+    ContentView(library: NotebookLibrary(directory: URL.temporaryDirectory.appending(path: UUID().uuidString)))
         .preferredColorScheme(.dark)
 }

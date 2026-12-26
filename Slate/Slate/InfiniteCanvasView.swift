@@ -4,10 +4,12 @@ import UIKit
 final class CanvasSelectionActions {
     var delete: (() -> Void)?
     var copy: (() -> Void)?
+    var flush: (() -> Void)?
 }
 
 struct InfiniteCanvas: UIViewRepresentable {
-    let url: URL
+    let url: URL?
+    let switchDirection: Int
     let reveal: (UIPanGestureRecognizer) -> Void
     let onError: (String) -> Void
 
@@ -20,25 +22,30 @@ struct InfiniteCanvas: UIViewRepresentable {
     func makeUIView(context: Context) -> InfiniteCanvasView {
         let view = InfiniteCanvasView()
         view.onReveal = reveal
-        view.loadCanvas(url, onError: onError)
+        view.switchCanvas(to: url, direction: switchDirection, animated: false, onError: onError)
         view.toolSelection = selection
         view.onEdgeDrag = onEdgeDrag
         view.onStatusMessage = onStatusMessage
         view.onSelectionAnchorChange = onSelectionAnchorChange
         actions.delete = { [weak view] in view?.deleteSelectedStrokes() }
         actions.copy = { [weak view] in view?.copySelectedStrokes() }
+        actions.flush = { [weak view] in view?.flushCanvas() }
         return view
     }
 
     static func dismantleUIView(_ view: InfiniteCanvasView, coordinator: ()) { view.flushCanvas() }
 
     func updateUIView(_ uiView: InfiniteCanvasView, context: Context) {
+        if uiView.currentDocumentURL != url {
+            uiView.switchCanvas(to: url, direction: switchDirection, animated: true, onError: onError)
+        }
         uiView.toolSelection = selection
         uiView.onReveal = reveal
         uiView.onStatusMessage = onStatusMessage
         uiView.onSelectionAnchorChange = onSelectionAnchorChange
         actions.delete = { [weak uiView] in uiView?.deleteSelectedStrokes() }
         actions.copy = { [weak uiView] in uiView?.copySelectedStrokes() }
+        actions.flush = { [weak uiView] in uiView?.flushCanvas() }
     }
 }
 
@@ -347,7 +354,120 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     private var restoredCenter = CGPoint.zero
     private var restoredZoom: CGFloat = 1
 
-    func loadCanvas(_ url: URL, onError: @escaping (String) -> Void) {
+    static func createBlankCanvas(at url: URL) throws {
+        let data = try PropertyListEncoder().encode(Archive(center: .zero, zoom: 1, strokes: []))
+        try data.write(to: url, options: .atomic)
+    }
+
+    static func removeCanvas(at url: URL) throws {
+        try writes.sync {
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {}
+        }
+    }
+
+    private var switchGeneration = 0
+    private weak var transitionSnapshot: UIView?
+
+    var currentDocumentURL: URL? { documentURL }
+
+    func switchCanvas(to url: URL?, direction: Int = 1, animated: Bool = true, onError: @escaping (String) -> Void) {
+        switchGeneration += 1
+        let gen = switchGeneration
+        scrollView.isUserInteractionEnabled = false
+
+        transitionSnapshot?.removeFromSuperview()
+        transitionSnapshot = nil
+        renderView.layer.removeAllAnimations()
+        renderView.transform = .identity
+
+        let shouldAnimate = animated && viewportSize != .zero && !bounds.isEmpty && documentURL != nil
+        let oldZoom = scrollView.zoomScale
+        let outgoingSnapshot = shouldAnimate ? renderView.snapshotView(afterScreenUpdates: false) : nil
+
+        if documentURL != nil, documentURL != url {
+            flushCanvas()
+        }
+        stopFit()
+        scrollView.stopScrollingAndZooming()
+        clearLassoSelection()
+        strokesBeforeErase = nil
+        undoHistory.removeAll()
+        redoHistory.removeAll()
+        undoManager?.removeAllActions()
+        restoredCenter = .zero
+        restoredZoom = 1
+
+        var loadSucceeded = false
+        if let url {
+            renderView.strokes = []
+            loadSucceeded = loadCanvas(url, onError: onError)
+            if viewportSize != .zero {
+                setViewport(center: restoredCenter, zoom: restoredZoom)
+            }
+        } else {
+            documentURL = nil
+            renderView.strokes = []
+            if viewportSize != .zero {
+                setViewport(center: .zero, zoom: 1)
+            }
+        }
+
+        guard let outgoingSnapshot else {
+            scrollView.isUserInteractionEnabled = url != nil && loadSucceeded
+            return
+        }
+
+        scrollView.isUserInteractionEnabled = false
+        outgoingSnapshot.frame = bounds
+        outgoingSnapshot.isUserInteractionEnabled = false
+        insertSubview(outgoingSnapshot, aboveSubview: renderView)
+        transitionSnapshot = outgoingSnapshot
+
+        let dir = CGFloat(direction >= 0 ? 1 : -1)
+        let rawRatio = restoredZoom / max(oldZoom, 0.001)
+        let hasZoomChange = abs(rawRatio - 1) > 0.03
+        let clampedRatio = min(2.4, max(1 / 2.4, rawRatio))
+        let outgoingEndScale: CGFloat = hasZoomChange ? clampedRatio : 0.94
+        let incomingStartScale: CGFloat = hasZoomChange ? (1 / clampedRatio) : 0.94
+        let incomingStartX = dir * (bounds.width * (0.5 + 0.5 * incomingStartScale) + 24)
+        let outgoingEndX = -dir * (bounds.width * (0.5 + 0.5 * outgoingEndScale) + 24)
+
+        if UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(withDuration: 0.16, delay: 0, options: [.curveEaseOut]) {
+                outgoingSnapshot.alpha = 0
+            } completion: { [weak self, weak outgoingSnapshot] _ in
+                outgoingSnapshot?.removeFromSuperview()
+                guard let self, self.switchGeneration == gen else { return }
+                self.transitionSnapshot = nil
+                self.scrollView.isUserInteractionEnabled = self.documentURL != nil && loadSucceeded
+            }
+            return
+        }
+
+        renderView.transform = CGAffineTransform(translationX: incomingStartX, y: 0)
+            .scaledBy(x: incomingStartScale, y: incomingStartScale)
+        let timing = UISpringTimingParameters(duration: 0.48, bounce: 0.12)
+        let animator = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
+        animator.addAnimations {
+            outgoingSnapshot.transform = CGAffineTransform(translationX: outgoingEndX, y: 0)
+                .scaledBy(x: outgoingEndScale, y: outgoingEndScale)
+            outgoingSnapshot.alpha = hasZoomChange && clampedRatio > 1.2 ? 0.65 : 0.85
+            self.renderView.transform = .identity
+        }
+        animator.addCompletion { [weak self, weak outgoingSnapshot] _ in
+            outgoingSnapshot?.removeFromSuperview()
+            guard let self, self.switchGeneration == gen else { return }
+            self.transitionSnapshot = nil
+            self.renderView.transform = .identity
+            self.scrollView.isUserInteractionEnabled = self.documentURL != nil && loadSucceeded
+        }
+        animator.startAnimation()
+    }
+
+    @discardableResult
+    func loadCanvas(_ url: URL, onError: @escaping (String) -> Void) -> Bool {
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             if FileManager.default.fileExists(atPath: url.path) {
@@ -358,11 +478,12 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             }
             documentURL = url
             reportError = onError
-            NotificationCenter.default.addObserver(self, selector: #selector(flushCanvas),
-                name: UIApplication.willResignActiveNotification, object: nil)
+            scrollView.isUserInteractionEnabled = true
+            return true
         } catch {
             scrollView.isUserInteractionEnabled = false
             DispatchQueue.main.async { onError("Couldn’t read the canvas. The original file is unchanged.") }
+            return false
         }
     }
 
@@ -388,6 +509,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
                               zoom: scrollView.zoomScale, strokes: strokesBeforeErase ?? strokesBeforeTransform ?? renderView.strokes)
         Self.writes.async {
             do {
+                guard FileManager.default.fileExists(atPath: documentURL.path) else { return }
                 let data = try PropertyListEncoder().encode(archive)
                 try data.write(to: documentURL, options: .atomic)
             } catch {
@@ -892,6 +1014,9 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = Self.canvasBackground
+        clipsToBounds = true
+        NotificationCenter.default.addObserver(self, selector: #selector(flushCanvas),
+            name: UIApplication.willResignActiveNotification, object: nil)
 
         renderView.frame = bounds
         renderView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -909,6 +1034,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
         scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.scrollsToTop = false
         scrollView.delaysContentTouches = false
         scrollView.decelerationRate = .fast
         scrollView.isMultipleTouchEnabled = true
