@@ -147,25 +147,36 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     @objc private func advanceFit(_ link: CADisplayLink) {
         guard let fit = inkFit else { return }
         let elapsed = link.targetTimestamp - fit.startTime
-        if elapsed >= 0.85 {
+        let finishTime = 0.85
+        if elapsed >= finishTime {
             setViewport(center: fit.center, zoom: fit.zoom)
             stopFit()
             return
         }
 
-        // Drive both axes and zoom from one spring. Interpolate the remaining
-        // distance in screen points so zooming in never pushes the ink farther away.
-        let progress = fit.spring.value(target: 1.0, time: elapsed)
+        // Ease the spring to rest so the final frame can land exactly on the fit.
+        let settleDuration = 0.20
+        let settle = Self.fitEase((elapsed - (finishTime - settleDuration)) / settleDuration)
+        let springRemaining = (1 - fit.spring.value(target: 1.0, time: elapsed)) * (1 - settle)
         let zoom = min(Self.maxZoom, max(Self.minZoom,
-            fit.startZoom * pow(fit.zoom / fit.startZoom, progress)))
+            fit.startZoom * pow(fit.zoom / fit.startZoom, 1 - springRemaining)))
+
+        // Keep the bounce local so a distant start cannot amplify the spring's tail.
+        // Measure the approach in screen points so zooming does not push the ink away.
         let dx = (fit.startCenter.x - fit.center.x) * fit.startZoom
         let dy = (fit.startCenter.y - fit.center.y) * fit.startZoom
         let distance = hypot(dx, dy)
-        // A long trip across the infinite canvas should only overshoot by a few points.
-        let remaining = max(1 - progress, -8 / max(1, distance))
+        let springShare = min(1, 180 / max(1, distance))
+        let approachRemaining = 1 - Self.fitEase(elapsed / 0.38)
+        let remaining = (1 - springShare) * approachRemaining + springShare * springRemaining
         let center = CGPoint(x: fit.center.x + dx * remaining / zoom,
                              y: fit.center.y + dy * remaining / zoom)
         setViewport(center: center, zoom: zoom)
+    }
+
+    private static func fitEase(_ progress: Double) -> Double {
+        let t = min(1, max(0, progress))
+        return t * t * t * (t * (6 * t - 15) + 10)
     }
 
     private func setViewport(center: CGPoint, zoom: CGFloat) {

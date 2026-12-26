@@ -24,6 +24,7 @@ struct ContentView: View {
     private static let archiveRevealDisarmThreshold: CGFloat = 94
     private static let archiveDismissalRemainingTravel: CGFloat = 28
     private static let separatorGap: CGFloat = 16
+    private static let focusedBookScale: CGFloat = 1.05
 
     @State private var notebooks: [NotebookItem] = [
         NotebookItem(title: "CMSC132", tint: notebookColors[0]),
@@ -36,9 +37,10 @@ struct ContentView: View {
     @State private var archiveRevealOffsetX: CGFloat = 0
     @State private var archiveRevealScale: CGFloat = 1
     @State private var archiveRevealOpacity: Double = 1
+    @State private var archiveDismissalOpacity: Double = 1
     @State private var archiveRevealGen = 0
     @State private var archivePeekVisible = false
-    @State private var archivingBook: (id: UUID, center: CGPoint, offsetX: CGFloat, scale: CGFloat, opacity: Double)?
+    @State private var archivingBook: (id: UUID, center: CGPoint, scale: CGFloat, opacity: Double)?
     @State private var archivingFrontID: UUID?
     @State private var trayGeneration = 0
     @State private var pressedBookID: UUID?
@@ -46,6 +48,7 @@ struct ContentView: View {
     @State private var menuBookIndex: Int?
     @State private var menuBookArchived = false
     @State private var menuVisible = false
+    @State private var menuFrame: CGRect = .null
     @State private var menuShowingColors = false
     @State private var menuGeneration = 0
     @State private var dragBook: NotebookDrag?
@@ -54,6 +57,7 @@ struct ContentView: View {
     @State private var activeGesture: BookGestureSession?
     @State private var rowGlobalFrame: CGRect = .zero
     @State private var trayGlobalFrame: CGRect = .zero
+    @State private var shelfGlobalFrame: CGRect = .zero
     @State private var scrollOffsetX: CGFloat = 0
     @State private var scrollPosition = ScrollPosition(x: 0)
     @State private var secondaryScrollAnchorX: CGFloat?
@@ -103,17 +107,6 @@ struct ContentView: View {
         40 + CGFloat(slot) * step + ((showSeparator && isArchivedSlot) ? Self.separatorGap : 0)
     }
 
-    private func archiveCloseSlideOut(step: CGFloat) -> CGFloat {
-        let viewportWidth = max(320, trayGlobalFrame.width)
-        let currentScreenLeft = slotLeftX(
-            for: normalCount,
-            isArchivedSlot: true,
-            step: step,
-            showSeparator: true
-        ) - scrollOffsetX
-        return max(240, viewportWidth - currentScreenLeft + 40)
-    }
-
     private func finalizeArchivedClose(step: CGFloat) {
         guard showArchived else { return }
         showArchived = false
@@ -121,6 +114,7 @@ struct ContentView: View {
         archiveRevealOffsetX = 0
         archiveRevealScale = 1
         archiveRevealOpacity = 1
+        archiveDismissalOpacity = 1
         archiveRevealTracking = false
         didOverscrollForArchiveReveal = false
         archivePeekVisible = false
@@ -134,6 +128,9 @@ struct ContentView: View {
     }
 
     private func settle(_ down: Bool, travel: CGFloat, velocity: CGFloat = 0, step: CGFloat = 182) {
+        if down && !lowered {
+            finalizeArchivedClose(step: step)
+        }
         trayGeneration += 1
         let gen = trayGeneration
         let remaining = (down ? travel : 0) - ((lowered ? travel : 0) + pull)
@@ -141,32 +138,22 @@ struct ContentView: View {
         let speed = abs(remaining) > 1 ? min(36, max(-36, velocity / remaining)) : 0
         let motion: Animation = reduceMotion ? .easeOut(duration: 0.12)
             : .interpolatingSpring(duration: 0.46, bounce: down ? 0.24 : 0.08, initialVelocity: speed)
-        let slideOut = showArchived ? archiveCloseSlideOut(step: step) : 0
-
-        withAnimation(motion, completionCriteria: .logicallyComplete) {
+        withAnimation(motion) {
             lowered = down
             pull = 0
-            if showArchived {
-                if down {
-                    dividerOpacity = 1
-                    archiveRevealOffsetX = 0
-                    archiveRevealScale = 1
-                    archiveRevealOpacity = 1
-                } else {
-                    dividerOpacity = 0
-                    archiveRevealOffsetX = slideOut
-                    archiveRevealScale = 0.95
-                    archiveRevealOpacity = 0.85
-                }
-            }
-        } completion: {
-            if !down, trayGeneration == gen, !lowered {
-                finalizeArchivedClose(step: step)
+            if down && showArchived {
+                dividerOpacity = 1
+                archiveRevealOffsetX = 0
+                archiveRevealScale = 1
+                archiveRevealOpacity = 1
+                archiveDismissalOpacity = 1
             }
         }
         if !down && showArchived {
-            let earlyConfirmDelay: TimeInterval = reduceMotion ? 0.10 : 0.34
-            DispatchQueue.main.asyncAfter(deadline: .now() + earlyConfirmDelay) {
+            withAnimation(.easeOut(duration: reduceMotion ? 0.10 : 0.34), completionCriteria: .logicallyComplete) {
+                dividerOpacity = 0
+                archiveDismissalOpacity = 0
+            } completion: {
                 if trayGeneration == gen, !lowered {
                     finalizeArchivedClose(step: step)
                 }
@@ -338,7 +325,12 @@ struct ContentView: View {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
+    private func isBookFocused(_ id: UUID) -> Bool {
+        pressedBookID == id || (menuBookID == id && menuVisible) || renamingBookID == id
+    }
+
     private func archiveNotebook(for id: UUID, bookWidth: CGFloat, step: CGFloat, travel: CGFloat) {
+        let startScale = isBookFocused(id) && !reduceMotion ? Self.focusedBookScale : 1
         clearActiveState(for: id)
         dismissMenu()
         guard let index = notebooks.firstIndex(where: { $0.id == id }),
@@ -355,8 +347,7 @@ struct ContentView: View {
                 step: step,
                 travel: travel
             )
-            let slideRight = max(180, min(280, trayGlobalFrame.maxX - startCenter.x + bookWidth * 0.4))
-            archivingBook = (id: id, center: startCenter, offsetX: 0, scale: 1, opacity: 1)
+            archivingBook = (id: id, center: startCenter, scale: startScale, opacity: 1)
 
             withAnimation(anim) {
                 var book = notebooks.remove(at: index)
@@ -364,11 +355,12 @@ struct ContentView: View {
                 notebooks.insert(book, at: targetIndex)
             }
 
-            let slideAnim: Animation = reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.38, bounce: 0.14)
+            let fade: Animation = .easeOut(duration: reduceMotion ? 0.14 : 0.38)
             DispatchQueue.main.async {
                 guard archivingBook?.id == id else { return }
-                withAnimation(slideAnim, completionCriteria: .removed) {
-                    archivingBook = (id: id, center: startCenter, offsetX: slideRight, scale: 0.92, opacity: 0)
+                withAnimation(fade, completionCriteria: .removed) {
+                    archivingBook?.scale = 1
+                    archivingBook?.opacity = 0
                 } completion: {
                     if archivingBook?.id == id {
                         archivingBook = nil
@@ -455,6 +447,7 @@ struct ContentView: View {
         archiveRevealOffsetX = startOffset
         archiveRevealScale = 0.95
         archiveRevealOpacity = 0.80
+        archiveDismissalOpacity = 1
         dividerOpacity = 0
         showArchived = true
 
@@ -926,11 +919,16 @@ struct ContentView: View {
 
     private func updatePull(_ state: UIGestureRecognizer.State, y: CGFloat, velocity: CGFloat, travel: CGFloat, step: CGFloat) {
         let start = lowered ? travel : 0
+        let dismissalTravel = travel - Self.archiveDismissalRemainingTravel
         let now = CACurrentMediaTime()
         switch state {
         case .began, .changed:
             if state == .began {
                 trayGeneration += 1
+                if !lowered {
+                    // A new pan can interrupt the spring after the tray has committed to closing.
+                    finalizeArchivedClose(step: step)
+                }
             }
             lastMotion = (now, velocity)
             let position = max(0, start + y)
@@ -945,20 +943,19 @@ struct ContentView: View {
                 pull = displacement
                 if lowered && showArchived {
                     let upwardTravel = max(0, -displacement)
-                    let dismissalTravel = travel - Self.archiveDismissalRemainingTravel
                     if upwardTravel >= dismissalTravel {
                         finalizeArchivedClose(step: step)
                     } else {
                         let closeProgress = upwardTravel / dismissalTravel
-                        let slideOut = archiveCloseSlideOut(step: step)
                         dividerOpacity = Double(1 - min(1, closeProgress * 1.4))
-                        archiveRevealOffsetX = slideOut * closeProgress
-                        archiveRevealScale = 1 - 0.05 * closeProgress
-                        archiveRevealOpacity = Double(1 - 0.15 * closeProgress)
+                        archiveDismissalOpacity = Double(1 - closeProgress)
                     }
                 }
             }
         case .ended:
+            if lowered && -y >= dismissalTravel {
+                finalizeArchivedClose(step: step)
+            }
             // A staggered three-finger lift can leave UIKit's final sample nearly stationary.
             var release = velocity
             if let lastMotion, now - lastMotion.time < 0.05,
@@ -1063,14 +1060,14 @@ struct ContentView: View {
                             showSeparator: hasSeparator
                         )
                         let isRenaming = renamingBookID == item.id
-                        let isFocused = pressedBookID == item.id || (menuBookID == item.id && menuVisible) || isRenaming
+                        let isFocused = isBookFocused(item.id)
                         let isRevealingBook = creationReveal?.id == item.id
                         let rowCompX = creationReveal?.compensateScroll == true ? min(0, scrollOffsetX) : 0
                         let revealShiftX = isRevealingBook
                             ? (creationReveal?.bookShiftX ?? 0)
                             : (creationReveal?.rowShiftX ?? 0)
                         let archiveScale = item.isArchived ? archiveRevealScale : 1
-                        let archiveOpacity = item.isArchived ? archiveRevealOpacity : 1
+                        let archiveOpacity = item.isArchived ? archiveRevealOpacity * archiveDismissalOpacity : 1
                         let archiveShiftX = item.isArchived ? archiveRevealOffsetX : 0
 
                         NotebookCard(
@@ -1086,7 +1083,7 @@ struct ContentView: View {
                             .frame(width: bookWidth, height: bookHeight)
                             .contentShape(Rectangle())
                             .scaleEffect(
-                                (isFocused && !reduceMotion ? 1.05 : 1)
+                                (isFocused && !reduceMotion ? Self.focusedBookScale : 1)
                                 * (isRevealingBook ? (creationReveal?.bookScale ?? 1) : 1)
                                 * archiveScale
                             )
@@ -1245,6 +1242,7 @@ struct ContentView: View {
             .scrollDisabled(pressedBookID != nil || dragBook != nil)
             .frame(height: travel)
             .background(.black)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { shelfGlobalFrame = $0 }
             .allowsHitTesting(lowered)
 
             let pullRight = max(0, -scrollOffsetX)
@@ -1252,14 +1250,8 @@ struct ContentView: View {
             let pullProgress = min(1, max(0, effectivePullRight / max(1, Self.newBookArmThreshold - Self.overscrollBuffer)))
             if lowered && didOverscrollForPullCreate && effectivePullRight > 0 {
                 let peekDepth = bookWidth * 0.50
-                let peekRestLeft = peekDepth - bookWidth
-                let peekingLeft: CGFloat = if newBookArmed {
-                    40
-                } else if effectivePullRight <= peekDepth {
-                    -bookWidth + effectivePullRight
-                } else {
-                    peekRestLeft + (effectivePullRight - peekDepth) * 0.08
-                }
+                let firstSlotLeft = slotLeftX(for: 0, isArchivedSlot: false, step: step, showSeparator: hasSeparator)
+                let cueLeftInShelf = newBookArmed ? firstSlotLeft - step : -bookWidth + peekDepth * pullProgress - pullRight
                 NewNotebookPullCue(
                     title: uniqueNotebookTitle(for: "Untitled"),
                     tint: Self.notebookColors[0],
@@ -1269,11 +1261,12 @@ struct ContentView: View {
                     armed: newBookArmed
                 )
                 .opacity(min(1, effectivePullRight / 14))
-                .position(x: peekingLeft + bookWidth / 2, y: travel / 2)
+                .position(x: cueLeftInShelf + bookWidth / 2, y: travel / 2)
                 .animation(
                     reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.46, bounce: 0.30),
                     value: newBookArmed
                 )
+                .offset(x: pullRight)
                 .zIndex(40)
             }
 
@@ -1369,6 +1362,7 @@ struct ContentView: View {
 
                     ZStack(alignment: .topLeading) {
                         Color.clear
+                            .allowsHitTesting(false)
                         NotebookContextMenu(
                             menuWidth: menuWidth,
                             pointerX: pointerX,
@@ -1414,6 +1408,7 @@ struct ContentView: View {
                         .scaleEffect(menuVisible ? 1 : (reduceMotion ? 0.94 : 0.01), anchor: anchor)
                         .opacity(menuVisible ? 1 : 0)
                         .offset(x: menuOriginX, y: menuOriginY)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { menuFrame = $0 }
                     }
                     .allowsHitTesting(menuVisible)
                     .zIndex(50)
@@ -1465,7 +1460,6 @@ struct ContentView: View {
                     .scaleEffect(archiving.scale)
                     .opacity(archiving.opacity)
                     .shadow(color: .black.opacity(0.28 * archiving.opacity), radius: 10, y: 6)
-                    .offset(x: archiving.offsetX)
                     .position(localCenter)
                     .allowsHitTesting(false)
                     .zIndex(100)
@@ -1483,6 +1477,13 @@ struct ContentView: View {
                     .zIndex(100)
             }
         }
+        .contentShape(Rectangle())
+        .gesture(ShelfMenuDismissTap(
+            shouldDismissAt: { location in
+                lowered && menuVisible && shelfGlobalFrame.contains(location) && !menuFrame.contains(location)
+            },
+            onDismiss: dismissMenu
+        ))
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { trayGlobalFrame = $0 }
         .onChange(of: focusedRenameID) { _, newValue in
             if newValue == nil, renamingBookID != nil {
@@ -2024,6 +2025,51 @@ private struct ReturnPan: UIGestureRecognizerRepresentable {
 
     func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
         update(recognizer)
+    }
+}
+
+private struct ShelfMenuDismissTap: UIGestureRecognizerRepresentable {
+    let shouldDismissAt: (CGPoint) -> Bool
+    let onDismiss: () -> Void
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var shouldDismissAt: (CGPoint) -> Bool
+
+        init(shouldDismissAt: @escaping (CGPoint) -> Bool) {
+            self.shouldDismissAt = shouldDismissAt
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            shouldDismissAt(touch.location(in: gestureRecognizer.view?.window))
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+    }
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator(shouldDismissAt: shouldDismissAt)
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UITapGestureRecognizer {
+        let tap = UITapGestureRecognizer()
+        tap.cancelsTouchesInView = false
+        tap.delegate = context.coordinator
+        return tap
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: UITapGestureRecognizer, context: Context) {
+        context.coordinator.shouldDismissAt = shouldDismissAt
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UITapGestureRecognizer, context: Context) {
+        if recognizer.state == .ended, shouldDismissAt(recognizer.location(in: recognizer.view?.window)) {
+            onDismiss()
+        }
     }
 }
 
