@@ -268,6 +268,8 @@ private struct ToolTipArtwork: View {
                 .offset(x: tool == .eraser ? -column : 0)
                 .frame(width: column)
                 .clipped()
+                .hueRotation(isGreen ? .degrees(65) : .zero)
+                .saturation(isGreen ? 0.57 : 1)
                 .overlay(alignment: .bottom) {
                     // Match the sleeve boundaries in the 512 × 1024 atlas cells.
                     let eraser = tool == .eraser
@@ -290,8 +292,6 @@ private struct ToolTipArtwork: View {
                         .blendMode(.sourceAtop)
                 }
                 .compositingGroup()
-                .hueRotation(isGreen ? .degrees(65) : .zero)
-                .saturation(isGreen ? 0.57 : 1)
                 .shadow(color: .black.opacity(0.35), radius: 3, y: 2)
         }
     }
