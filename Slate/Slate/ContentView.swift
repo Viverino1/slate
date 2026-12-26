@@ -9,124 +9,15 @@ struct ContentView: View {
 
     private static let notebookCount = 32
 
-    private static let notebookCovers: [UIImage] = {
-        let template = UIImage(resource: .notebookCover)
-        let coverHueRange: ClosedRange<CGFloat> = 0.45...0.80
-
-        let specs: [(hueShift: CGFloat, saturationScale: CGFloat, valueScale: CGFloat)] = [
-            (0,      0,    0.24), // Black
-            (-0.605, 0.92, 1.02), // Red
-            (-0.540, 0.95, 1.08), // Orange
-            (-0.470, 0.92, 1.16), // Yellow
-            (-0.155, 0.90, 0.92), // Green
-            (0,      1.00, 1.00), // Blue
-            (0.115,  0.46, 1.06)  // Lilac
-        ]
-
-        return specs.map { spec in
-            recolorHardcover(
-                template,
-                hueShift: spec.hueShift,
-                saturationScale: spec.saturationScale,
-                hueRange: coverHueRange,
-                valueTransform: { min(1, $0 * spec.valueScale) }
-            )
-        }
-    }()
-
-    private static func recolorHardcover(
-        _ source: UIImage,
-        hueShift: CGFloat,
-        saturationScale: CGFloat = 1,
-        hueRange: ClosedRange<CGFloat>? = nil,
-        valueTransform: ((CGFloat) -> CGFloat)? = nil
-    ) -> UIImage {
-        guard let cgImage = source.cgImage else { return source }
-        let width = cgImage.width
-        let height = cgImage.height
-        let bytesPerPixel = 4
-        let bytesPerRow = width * bytesPerPixel
-        var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
-        guard let context = CGContext(
-            data: &pixels,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return source }
-
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-        for offset in stride(from: 0, to: pixels.count, by: bytesPerPixel) {
-            let a = pixels[offset + 3]
-            guard a > 0 else { continue }
-            let invA = 1.0 / CGFloat(a)
-            let r = CGFloat(pixels[offset]) * invA
-            let g = CGFloat(pixels[offset + 1]) * invA
-            let b = CGFloat(pixels[offset + 2]) * invA
-
-            let maxC = max(r, g, b)
-            let minC = min(r, g, b)
-            let delta = maxC - minC
-            guard maxC > 0.06, delta > 0 else { continue }
-            let saturation = delta / maxC
-
-            var hue: CGFloat
-            if maxC == r {
-                hue = ((g - b) / delta).truncatingRemainder(dividingBy: 6)
-            } else if maxC == g {
-                hue = (b - r) / delta + 2
-            } else {
-                hue = (r - g) / delta + 4
-            }
-            hue /= 6
-            if hue < 0 { hue += 1 }
-
-            if let hueRange, !hueRange.contains(hue) { continue }
-            let satLow: CGFloat = hueRange != nil ? 0.10 : 0.22
-            let satHigh: CGFloat = hueRange != nil ? 0.22 : 0.30
-            guard saturation > satLow else { continue }
-            let tSat = min(1, max(0, (saturation - satLow) / (satHigh - satLow)))
-            let blend = tSat * tSat * (3 - 2 * tSat)
-
-            var shiftedHue = (hue + hueShift).truncatingRemainder(dividingBy: 1)
-            if shiftedHue < 0 { shiftedHue += 1 }
-
-            let newSaturation = min(1, max(0, saturation * saturationScale))
-            let newValue = min(1, max(0, valueTransform?(maxC) ?? maxC))
-
-            let h6 = shiftedHue * 6
-            let sector = Int(floor(h6))
-            let f = h6 - CGFloat(sector)
-            let p = newValue * (1 - newSaturation)
-            let q = newValue * (1 - newSaturation * f)
-            let t = newValue * (1 - newSaturation * (1 - f))
-
-            let nr, ng, nb: CGFloat
-            switch sector % 6 {
-            case 0: (nr, ng, nb) = (newValue, t, p)
-            case 1: (nr, ng, nb) = (q, newValue, p)
-            case 2: (nr, ng, nb) = (p, newValue, t)
-            case 3: (nr, ng, nb) = (p, q, newValue)
-            case 4: (nr, ng, nb) = (t, p, newValue)
-            default: (nr, ng, nb) = (newValue, p, q)
-            }
-
-            let outR = r + (nr - r) * blend
-            let outG = g + (ng - g) * blend
-            let outB = b + (nb - b) * blend
-
-            let alphaScale = CGFloat(a)
-            pixels[offset] = UInt8(clamping: Int((outR * alphaScale).rounded()))
-            pixels[offset + 1] = UInt8(clamping: Int((outG * alphaScale).rounded()))
-            pixels[offset + 2] = UInt8(clamping: Int((outB * alphaScale).rounded()))
-        }
-
-        guard let output = context.makeImage() else { return source }
-        return UIImage(cgImage: output, scale: source.scale, orientation: source.imageOrientation)
-    }
+    private static let notebookTints: [Color] = [
+        Color(red: 0.16, green: 0.16, blue: 0.17), // Black
+        Color(red: 0.88, green: 0.18, blue: 0.16), // Red
+        Color(red: 0.94, green: 0.46, blue: 0.14), // Orange
+        Color(red: 0.96, green: 0.78, blue: 0.16), // Yellow
+        Color(red: 0.10, green: 0.56, blue: 0.40), // Green
+        Color(red: 0.12, green: 0.42, blue: 0.86), // Blue
+        Color(red: 0.62, green: 0.52, blue: 0.84)  // Lilac
+    ]
 
     // Continue using the last open drawing without altering any other saved files.
     private static let canvasURL: URL = {
@@ -209,12 +100,18 @@ struct ContentView: View {
             ScrollView {
                 LazyVGrid(columns: columns, alignment: .leading, spacing: verticalSpacing) {
                     ForEach(0..<Self.notebookCount, id: \.self) { index in
-                        let cover = Self.notebookCovers[index % Self.notebookCovers.count]
-                        Image(uiImage: cover)
-                            .resizable()
-                            .interpolation(.high)
-                            .scaledToFit()
-                            .accessibilityHidden(true)
+                        let tint = Self.notebookTints[index % Self.notebookTints.count]
+                        ZStack {
+                            Image(.notebookPages)
+                                .resizable()
+                                .interpolation(.high)
+                            Image(.notebookCover)
+                                .resizable()
+                                .interpolation(.high)
+                                .colorMultiply(tint)
+                        }
+                        .scaledToFit()
+                        .accessibilityHidden(true)
                     }
                 }
                 .frame(width: gridWidth, alignment: .topLeading)

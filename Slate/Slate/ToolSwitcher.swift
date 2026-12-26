@@ -259,20 +259,15 @@ private struct ToolTipArtwork: View {
 
     var body: some View {
         GeometryReader { bounds in
-            // The atlas contains three upright tools in equal-width columns.
             let column = bounds.size.width
-            Image(.toolTips)
+            let eraser = tool == .eraser
+            Image(eraser ? .eraserTip : .highlighterTip)
                 .resizable()
                 .interpolation(.high)
-                .frame(width: column * 3, height: column * 2)
-                .offset(x: tool == .eraser ? -column : 0)
-                .frame(width: column)
-                .clipped()
-                .hueRotation(isGreen ? .degrees(65) : .zero)
-                .saturation(isGreen ? 0.57 : 1)
+                .colorMultiply(tipTint)
+                .frame(width: column, height: column * 2)
                 .overlay(alignment: .bottom) {
-                    // Match the sleeve boundaries in the 512 × 1024 atlas cells.
-                    let eraser = tool == .eraser
+                    // Match the sleeve boundaries in the 512 × 1024 tip cells.
                     LinearGradient.blackBarrel(from: UnitPoint(x: eraser ? 0.05 : 0.12, y: 0.5),
                                                to: UnitPoint(x: eraser ? 0.85 : 0.86, y: 0.5))
                         .frame(height: column * (eraser ? 546 : 444) / 512)
@@ -296,9 +291,9 @@ private struct ToolTipArtwork: View {
         }
     }
 
-    private var isGreen: Bool {
-        if case .ink(.markerGreen) = option { return true }
-        return false
+    private var tipTint: Color {
+        guard tool == .highlighter, case .ink(let color) = option else { return .white }
+        return color == .yellow ? Color(red: 0.94, green: 1.0, blue: 0.12) : color
     }
 }
 
