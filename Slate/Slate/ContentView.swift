@@ -9,6 +9,10 @@ struct ContentView: View {
 
     private static let notebookCount = 32
 
+    private static let notebookTitles: [String] = [
+        "CMSC132", "CHEM135", "FIRE120", "MATH141"
+    ]
+
     private static let notebookTints: [Color] = [
         Color(red: 0.16, green: 0.16, blue: 0.17), // Black
         Color(red: 0.88, green: 0.18, blue: 0.16), // Red
@@ -85,40 +89,29 @@ struct ContentView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let travel = geometry.size.height * 0.52
             let bookWidth: CGFloat = 136
+            let bookHeight = bookWidth * (373.0 / 259.0)
+            let verticalPadding: CGFloat = 28
             let horizontalSpacing: CGFloat = 46
-            let verticalSpacing: CGFloat = 28
-            let availableWidth = geometry.size.width * 0.92
-            let columnCount = max(1, Int((availableWidth + horizontalSpacing) / (bookWidth + horizontalSpacing)))
-            let gridWidth = min(availableWidth, CGFloat(columnCount) * bookWidth + CGFloat(max(0, columnCount - 1)) * horizontalSpacing)
-            let columns = Array(repeating: GridItem(.flexible(), spacing: horizontalSpacing), count: columnCount)
+            let travel = min(geometry.size.height * 0.75, bookHeight + verticalPadding * 2)
             let offset = (lowered ? travel : 0) + pull
             let radius = 30 * min(1, offset / max(1, travel))
 
             // The exposed area owns its scroll gestures independently of the tray.
-            ScrollView {
-                LazyVGrid(columns: columns, alignment: .leading, spacing: verticalSpacing) {
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: horizontalSpacing) {
                     ForEach(0..<Self.notebookCount, id: \.self) { index in
                         let tint = Self.notebookTints[index % Self.notebookTints.count]
-                        ZStack {
-                            Image(.notebookPages)
-                                .resizable()
-                                .interpolation(.high)
-                            Image(.notebookCover)
-                                .resizable()
-                                .interpolation(.high)
-                                .colorMultiply(tint)
-                        }
-                        .scaledToFit()
-                        .accessibilityHidden(true)
+                        let title = Self.notebookTitles[index % Self.notebookTitles.count]
+                        NotebookCard(title: title, tint: tint, width: bookWidth)
+                            .frame(width: bookWidth, height: bookHeight)
                     }
                 }
-                .frame(width: gridWidth, alignment: .topLeading)
-                .padding(.vertical, 28)
-                .frame(maxWidth: .infinity, alignment: .top)
+                .padding(.horizontal, 40)
+                .frame(height: travel)
             }
-            .scrollBounceBehavior(.always, axes: .vertical)
+            .scrollIndicators(.hidden)
+            .scrollBounceBehavior(.always, axes: .horizontal)
             .frame(height: travel)
             .background(.black)
             .allowsHitTesting(lowered)
@@ -152,6 +145,47 @@ struct ContentView: View {
                                              set: { if !$0 { problem = nil } })) {
             Button("OK") { problem = nil }
         } message: { Text(problem ?? "") }
+    }
+}
+
+private struct NotebookCard: View {
+    let title: String
+    let tint: Color
+    let width: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Image(.notebookPages)
+                .resizable()
+                .interpolation(.high)
+            Image(.notebookCover)
+                .resizable()
+                .interpolation(.high)
+                .colorMultiply(tint)
+
+            Text(title)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Color(white: 0.14))
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.85)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+                .frame(width: width * 0.48)
+                .background {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(Color(red: 0.94, green: 0.92, blue: 0.87))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(.black.opacity(0.14), lineWidth: 0.5)
+                        }
+                        .shadow(color: .black.opacity(0.24), radius: 1.5, y: 1)
+                }
+                .offset(x: -width * 0.033, y: width * 0.30)
+        }
+        .scaledToFit()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
     }
 }
 
