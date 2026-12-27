@@ -13,7 +13,7 @@ private struct CanvasUniforms {
     var invScale: Float
     var gridSpacing: Float
     var gridRadius: Float
-    var pad0: Float = 0
+    var backgroundStyle: UInt32
     var bgColor: SIMD4<Float>
     var gridColor: SIMD4<Float>
 }
@@ -530,6 +530,7 @@ final class CanvasMetalRenderer {
         var lassoPoints: [CGPoint]
         var selectionFrame: InfiniteCanvasView.SelectionFrame?
         var bgColor: UIColor
+        var backgroundStyle: CanvasBackground
         var gridColor: UIColor
         var gridSpacing: CGFloat
         var strokeWidth: CGFloat
@@ -557,6 +558,7 @@ final class CanvasMetalRenderer {
         let contentOffset: CGPoint
         let worldOrigin: CGPoint
         let zoom: CGFloat
+        let backgroundStyle: CanvasBackground
         let strokesVersion: UInt64
     }
 
@@ -870,6 +872,7 @@ final class CanvasMetalRenderer {
             contentOffset: state.contentOffset,
             worldOrigin: state.worldOrigin,
             zoom: state.zoom,
+            backgroundStyle: state.backgroundStyle,
             strokesVersion: state.strokesVersion
         )
 
@@ -1960,7 +1963,7 @@ final class CanvasMetalRenderer {
     private func makeCanvasUniforms(state: RenderState, scale: Float) -> CanvasUniforms {
         let worldAtTopLeftX = Double(state.contentOffset.x) / Double(state.zoom) - Double(state.worldOrigin.x)
         let worldAtTopLeftY = Double(state.contentOffset.y) / Double(state.zoom) - Double(state.worldOrigin.y)
-        let spacing = Double(state.gridSpacing)
+        let spacing = state.backgroundStyle == .paper ? 4096.0 : Double(state.gridSpacing)
         let phaseX = worldAtTopLeftX.truncatingRemainder(dividingBy: spacing)
         let phaseY = worldAtTopLeftY.truncatingRemainder(dividingBy: spacing)
 
@@ -1972,6 +1975,7 @@ final class CanvasMetalRenderer {
             invScale: 1.0 / scale,
             gridSpacing: Float(state.gridSpacing),
             gridRadius: 2.8,
+            backgroundStyle: UInt32(state.backgroundStyle.rawValue),
             bgColor: rgba(state.bgColor),
             gridColor: rgba(state.gridColor)
         )

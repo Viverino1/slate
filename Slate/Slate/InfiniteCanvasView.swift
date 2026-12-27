@@ -10,9 +10,9 @@ final class CanvasSelectionActions {
 
 struct InfiniteCanvas: UIViewRepresentable {
     let url: URL?
+    let background: CanvasBackground
     let switchDirection: Int
     let reveal: (UIPanGestureRecognizer) -> Void
-    let onShowPages: () -> Void
     let onInteractionBegan: () -> Void
     let onError: (String) -> Void
 
@@ -25,8 +25,8 @@ struct InfiniteCanvas: UIViewRepresentable {
     func makeUIView(context: Context) -> InfiniteCanvasView {
         let view = InfiniteCanvasView()
         view.onReveal = reveal
-        view.onShowPages = onShowPages
         view.onInteractionBegan = onInteractionBegan
+        view.canvasBackgroundStyle = background
         view.toolSelection = selection
         view.onEdgeDrag = onEdgeDrag
         view.onStatusMessage = onStatusMessage
@@ -49,8 +49,8 @@ struct InfiniteCanvas: UIViewRepresentable {
         } else {
             uiView.toolSelection = selection
         }
+        uiView.canvasBackgroundStyle = background
         uiView.onReveal = reveal
-        uiView.onShowPages = onShowPages
         uiView.onInteractionBegan = onInteractionBegan
         uiView.onStatusMessage = onStatusMessage
         uiView.onSelectionAnchorChange = onSelectionAnchorChange
@@ -62,8 +62,16 @@ struct InfiniteCanvas: UIViewRepresentable {
 
 final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     var onReveal: ((UIPanGestureRecognizer) -> Void)?
-    var onShowPages: (() -> Void)?
     var onInteractionBegan: (() -> Void)?
+    var canvasBackgroundStyle: CanvasBackground {
+        get { renderView.backgroundStyle }
+        set {
+            guard renderView.backgroundStyle != newValue else { return }
+            renderView.backgroundStyle = newValue
+            renderView.setNeedsDisplay()
+        }
+    }
+
     var toolSelection = ToolSelection() {
         didSet {
             if oldValue.tool != toolSelection.tool, toolSelection.tool != .lasso {
@@ -102,16 +110,11 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         guard gestureRecognizer === slidePan else { return super.gestureRecognizerShouldBegin(gestureRecognizer) }
         let v = slidePan.velocity(in: window)
-        return v.y > abs(v.x) && !scrollView.didTriggerThreeFingerPinchSpread
+        return abs(v.y) > abs(v.x) && !scrollView.didTriggerThreeFingerPinchSpread
     }
 
     @objc private func slideCanvas(_ pan: UIPanGestureRecognizer) {
         onReveal?(pan)
-    }
-
-    @objc private func handleThreeFingerSwipeUp() {
-        guard !scrollView.didTriggerThreeFingerPinchSpread else { return }
-        onShowPages?()
     }
 
     // MARK: - Fit ink
@@ -730,6 +733,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
         private let metalRenderer: CanvasMetalRenderer?
 
+        var backgroundStyle: CanvasBackground = .stars
         var contentOffset: CGPoint = .zero
         var worldOrigin: CGPoint = .zero
         var zoom: CGFloat = 1.0
@@ -878,6 +882,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
                 lassoPoints: lassoPoints,
                 selectionFrame: selectionFrame,
                 bgColor: InfiniteCanvasView.canvasBackground,
+                backgroundStyle: backgroundStyle,
                 gridColor: InfiniteCanvasView.gridColor,
                 gridSpacing: InfiniteCanvasView.gridSpacing,
                 strokeWidth: InfiniteCanvasView.strokeWidth
@@ -1258,12 +1263,6 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         redoSwipe.numberOfTouchesRequired = 3
         redoSwipe.allowedTouchTypes = [directTouch]
         addGestureRecognizer(redoSwipe)
-
-        let pagesSwipe = UISwipeGestureRecognizer(target: self, action: #selector(handleThreeFingerSwipeUp))
-        pagesSwipe.direction = .up
-        pagesSwipe.numberOfTouchesRequired = 3
-        pagesSwipe.allowedTouchTypes = [directTouch]
-        addGestureRecognizer(pagesSwipe)
 
         scrollView.panGestureRecognizer.allowedTouchTypes = [directTouch]
         scrollView.panGestureRecognizer.maximumNumberOfTouches = 2

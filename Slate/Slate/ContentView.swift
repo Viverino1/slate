@@ -3,8 +3,8 @@ import SwiftUI
 struct ContentView: View {
     let library: NotebookLibrary
     @State private var lowered: Bool
-    @State private var pagesOpen = false
-    @State private var showPageMenu = false
+    @State private var pageMotion = PageBarMotion()
+    @State private var pageMenu: PageMenu?
     @State private var isRenamingPage = false
     @State private var pageRenameDismissTrigger = 0
     @State private var canvasActions = CanvasSelectionActions()
@@ -131,7 +131,11 @@ struct ContentView: View {
             : .interpolatingSpring(duration: 0.46, bounce: down ? 0.24 : 0.08, initialVelocity: speed)
         withAnimation(motion) {
             lowered = down
-            if down { pagesOpen = false }
+            if down {
+                pageMotion.open = false
+                pageMotion.parked = true
+                pageMotion.drag = nil
+            }
             pull = 0
             if down && showArchived {
                 dividerOpacity = 1
@@ -1005,8 +1009,67 @@ struct ContentView: View {
 
     private func track(_ pan: UIPanGestureRecognizer, travel: CGFloat, step: CGFloat) {
         // Measure in window coordinates because the canvas itself moves.
-        updatePull(pan.state, y: pan.translation(in: pan.view?.window).y,
-                   velocity: pan.velocity(in: pan.view?.window).y, travel: travel, step: step)
+        let y = pan.translation(in: pan.view?.window).y
+        let velocity = pan.velocity(in: pan.view?.window).y
+        // Lock the destination on recognition so reversing retraces the same pull.
+        if pageMotion.drag != nil || (pan.state == .began && !lowered && velocity < 0) {
+            trackPages(pan.state, distance: -y, velocity: -velocity)
+        } else {
+            updatePull(pan.state, y: y, velocity: velocity, travel: travel, step: step)
+        }
+    }
+
+    private func releaseVelocity(_ velocity: CGFloat) -> CGFloat {
+        defer { lastMotion = nil }
+        // A staggered three-finger lift can leave UIKit's final sample nearly stationary.
+        if let lastMotion, CACurrentMediaTime() - lastMotion.time < 0.05,
+           abs(velocity) < 80, abs(lastMotion.velocity) > 300 {
+            return lastMotion.velocity
+        }
+        return velocity
+    }
+
+    private func trackPages(_ state: UIGestureRecognizer.State, distance: CGFloat, velocity: CGFloat) {
+        let travel = PageBarMotion.travel
+        let limit = travel * 0.22
+        switch state {
+        case .began, .changed:
+            lastMotion = (CACurrentMediaTime(), velocity)
+            let excess = max(0, distance - travel)
+            var transaction = Transaction()
+            transaction.isContinuous = true
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                pageMotion.parked = false
+                pageMotion.drag = min(travel, max(0, distance)) + limit * excess / (limit + excess)
+            }
+        default:
+            // UIKit can retain the last nonzero velocity through a stationary hold.
+            let paused = lastMotion.map { CACurrentMediaTime() - $0.time > 0.10 } ?? false
+            let release = releaseVelocity(paused ? 0 : velocity)
+            let open = state == .ended && distance >= 12 && distance + release * 0.14 > travel * 0.45
+            let remaining = (open ? travel : 0) - pageMotion.lift
+            let slope = 1 - max(0, pageMotion.lift - travel) / limit
+            let speed = state == .ended && abs(remaining) > 1
+                ? min(36, max(-36, release * slope * slope / remaining)) : 0
+            let motion: Animation = reduceMotion ? .easeOut(duration: 0.14)
+                : .interpolatingSpring(duration: 0.46, bounce: open ? 0.22 : 0.30,
+                                       initialVelocity: open ? speed : max(0, speed))
+            settlePages(open, animation: motion)
+        }
+    }
+
+    private func settlePages(_ open: Bool, animation: Animation? = nil) {
+        let dismissal: Animation = reduceMotion ? .easeOut(duration: 0.12)
+            : .interpolatingSpring(duration: 0.50, bounce: 0.30, initialVelocity: 0)
+        withAnimation(animation ?? dismissal, completionCriteria: .removed) {
+            pageMotion.open = open
+            pageMotion.drag = nil
+            if !open { pageMenu = nil }
+        } completion: {
+            // A new pull can interrupt the dismissal before the spring finishes.
+            if !pageMotion.open && pageMotion.drag == nil { pageMotion.parked = true }
+        }
     }
 
     private func updatePull(_ state: UIGestureRecognizer.State, y: CGFloat, velocity: CGFloat, travel: CGFloat, step: CGFloat) {
@@ -1021,10 +1084,8 @@ struct ContentView: View {
                     // A new pan can interrupt the spring after the tray has committed to closing.
                     finalizeArchivedClose(step: step)
                 }
-                if pagesOpen {
-                    withAnimation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.30, bounce: 0.10)) {
-                        pagesOpen = false
-                    }
+                if pageMotion.open {
+                    settlePages(false)
                 }
             }
             lastMotion = (now, velocity)
@@ -1053,13 +1114,7 @@ struct ContentView: View {
             if lowered && -y >= dismissalTravel {
                 finalizeArchivedClose(step: step)
             }
-            // A staggered three-finger lift can leave UIKit's final sample nearly stationary.
-            var release = velocity
-            if let lastMotion, now - lastMotion.time < 0.05,
-               abs(release) < 80, abs(lastMotion.velocity) > 300 {
-                release = lastMotion.velocity
-            }
-            lastMotion = nil
+            let release = releaseVelocity(velocity)
             let direction: CGFloat = lowered ? -1 : 1
             let projected = direction * (y + release * 0.14)
             let change = direction * y >= 24 && projected > travel * 0.4
@@ -1424,31 +1479,24 @@ struct ContentView: View {
 
             CanvasSurface(
                 url: library.activeNotebook.map { library.canvasURL(for: $0.currentPage.id) },
+                background: library.activeNotebook?.currentPage.background ?? .stars,
                 switchDirection: canvasSwitchDirection,
                 travel: travel,
                 step: step,
                 reveal: { track($0, travel: travel, step: step) },
-                onShowPages: {
-                    guard !lowered, !pagesOpen else { return }
-                    withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.36, bounce: 0.20)) {
-                        pagesOpen = true
-                    }
-                },
                 onInteractionBegan: {
-                    guard pagesOpen else { return }
+                    guard pageMotion.open else { return }
                     if isRenamingPage {
                         pageRenameDismissTrigger += 1
                         return
                     }
-                    if showPageMenu {
+                    if pageMenu != nil {
                         withAnimation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.28, bounce: 0.14)) {
-                            showPageMenu = false
+                            pageMenu = nil
                         }
                         return
                     }
-                    withAnimation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.28, bounce: 0.10)) {
-                        pagesOpen = false
-                    }
+                    settlePages(false)
                 },
                 onError: { problem = $0 },
                 canvasActions: canvasActions,
@@ -1666,7 +1714,7 @@ struct ContentView: View {
         .clipped()
         .ignoresSafeArea()
 
-            if pagesOpen && !lowered, let book = library.activeNotebook {
+            if !lowered, let book = library.activeNotebook {
                 VStack(spacing: 0) {
                     Spacer(minLength: 0)
                     PageControlBar(
@@ -1680,7 +1728,7 @@ struct ContentView: View {
                                     canvasSwitchDirection = 1
                                 case .delete:
                                     canvasSwitchDirection = book.pageIndex + 1 < book.pages.count ? 1 : -1
-                                case .rename:
+                                case .background, .rename:
                                     break
                                 }
                                 try library.changePage(change, in: book.id, pageID: book.currentPage.id)
@@ -1690,16 +1738,17 @@ struct ContentView: View {
                                 return false
                             }
                         },
-                        showPageMenu: $showPageMenu,
+                        pageMenu: $pageMenu,
                         isRenaming: $isRenamingPage,
                         dismissRenameTrigger: pageRenameDismissTrigger,
                         reduceMotion: reduceMotion
                     )
                     .padding(.bottom, isRenamingPage ? 14 : 22)
+                    .modifier(PageBarPosition(motion: pageMotion))
                 }
                 .ignoresSafeArea(.container)
                 .zIndex(10)
-                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                .transition(.identity)
             }
         }
         .statusBarHidden(true)
@@ -1741,16 +1790,57 @@ private func selectTitleOnFocus(_ notification: Notification, text: Binding<Stri
     }
 }
 
-private func menuIcon(_ label: String, systemImage: String, destructive: Bool = false, action: @escaping () -> Void) -> some View {
+private func menuIcon(_ label: String, systemImage: String, destructive: Bool = false, selected: Bool = false, action: @escaping () -> Void) -> some View {
     Button(action: action) {
         Image(systemName: systemImage)
             .font(.system(size: 18, weight: .medium))
-            .foregroundStyle(destructive ? Color(red: 1, green: 0.38, blue: 0.38) : .white.opacity(0.92))
+            .foregroundStyle(destructive ? Color(red: 1, green: 0.38, blue: 0.38) : selected ? .black : .white.opacity(0.92))
             .frame(width: 48, height: 48)
+            .background(selected ? Color.white : .clear, in: Circle().inset(by: 5))
             .contentShape(Circle())
     }
     .buttonStyle(.plain)
     .accessibilityLabel(label)
+}
+
+private enum PageMenu {
+    case actions, background
+}
+
+private extension View {
+    func menuBubble(width: CGFloat, pointerX: CGFloat, pointsUp: Bool, pointerSize: CGFloat = 10) -> some View {
+        let shape = PopoverBubbleShape(pointerX: pointerX, pointerSize: pointerSize, cornerRadius: 32, pointsUp: pointsUp)
+        return padding(8)
+            .frame(width: width, height: 64)
+            .clipped()
+            .padding(pointsUp ? .top : .bottom, pointerSize)
+            .glassEffect(.clear.tint(.black.opacity(0.28)).interactive(), in: shape)
+            .shadow(color: .black.opacity(0.38), radius: 14, y: 6)
+    }
+}
+
+// Keep the glass controls laid out offscreen. Only the position modifier observes
+// drag samples, so moving the bar doesn't rebuild the canvas or the notebook shelf.
+@Observable private final class PageBarMotion {
+    static let travel: CGFloat = 88
+    var parked = true
+    var open = false
+    var drag: CGFloat?
+    var lift: CGFloat { drag ?? (open ? Self.travel : 0) }
+}
+
+private struct PageBarPosition: ViewModifier {
+    let motion: PageBarMotion
+
+    func body(content: Content) -> some View {
+        let interactive = motion.open && motion.drag == nil
+        content
+            .offset(y: PageBarMotion.travel - motion.lift)
+            // Suppress even the glass shadow at rest without fading during the pull.
+            .opacity(motion.parked ? 0 : 1)
+            .allowsHitTesting(interactive)
+            .accessibilityHidden(!interactive)
+    }
 }
 
 private struct PageControlBar: View {
@@ -1761,7 +1851,7 @@ private struct PageControlBar: View {
     private var pages: [NotebookPage] { book.pages }
     private var activeIndex: Int { book.pageIndex }
     @State private var confirmDelete = false
-    @Binding var showPageMenu: Bool
+    @Binding var pageMenu: PageMenu?
     @Binding var isRenaming: Bool
     let dismissRenameTrigger: Int
     let reduceMotion: Bool
@@ -1777,6 +1867,7 @@ private struct PageControlBar: View {
         guard pages.indices.contains(target) else { return }
         if isRenaming && !saveRenameDraft() { return }
         guard changePage(.select(target)) else { return }
+        pageMenu = nil
         if isRenaming {
             selectTitle(pages[target].title)
             renameFocused = true
@@ -1791,7 +1882,7 @@ private struct PageControlBar: View {
     private func beginRename() {
         selectTitle(currentTitle)
         withAnimation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.26, bounce: 0.14)) {
-            showPageMenu = false
+            pageMenu = nil
             isRenaming = true
         }
         DispatchQueue.main.async {
@@ -1814,21 +1905,21 @@ private struct PageControlBar: View {
     private func showPageActions() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.42, bounce: 0.30)) {
-            showPageMenu = true
+            pageMenu = .actions
         }
     }
 
     private func insertPageAfterCurrent() {
         guard changePage(.insertAfter) else { return }
         editNewPage = true
-        showPageMenu = false
+        pageMenu = nil
     }
 
     private func deleteCurrentPage() {
         let replacesLastPage = pages.count == 1
         guard changePage(.delete) else { return }
         editNewPage = replacesLastPage
-        showPageMenu = false
+        pageMenu = nil
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
@@ -1836,7 +1927,7 @@ private struct PageControlBar: View {
         let pillShape = Capsule()
 
         VStack(spacing: 10) {
-            if showPageMenu {
+            if pageMenu == .actions {
                 pageActionMenu
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.82, anchor: .bottom).combined(with: .opacity))
             }
@@ -1924,6 +2015,38 @@ private struct PageControlBar: View {
             .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.46, bounce: 0.30), value: currentTitle)
             .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.46, bounce: 0.30), value: activeIndex)
         }
+        .padding(.horizontal, 92)
+        .frame(maxWidth: .infinity)
+        .overlay(alignment: .bottomLeading) {
+            ZStack(alignment: .bottomLeading) {
+                Button {
+                    if isRenaming { commitRename() }
+                    withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.42, bounce: 0.30)) {
+                        pageMenu = pageMenu == .background ? nil : .background
+                    }
+                } label: {
+                    Image(systemName: "square.3.layers.3d")
+                        .font(.system(size: 21, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(width: 56, height: 56)
+                        .glassEffect(Self.pageGlass.interactive(), in: Circle())
+                        .shadow(color: .black.opacity(0.38), radius: 14, y: 6)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Canvas background")
+                .accessibilityValue(book.currentPage.background.label)
+                .padding(.leading, 22)
+
+                if pageMenu == .background {
+                    // The button center is 50 points from the leading edge.
+                    backgroundPicker
+                        .transition(reduceMotion ? .opacity : .scale(scale: 0.01, anchor: UnitPoint(x: 42.0 / 256, y: 1)).combined(with: .opacity))
+                        .padding(.leading, 8)
+                        .padding(.bottom, 62)
+                }
+            }
+        }
         .alert("Delete “\(currentTitle)”?", isPresented: $confirmDelete) {
             Button("Delete", role: .destructive, action: deleteCurrentPage)
             Button("Cancel", role: .cancel) {}
@@ -1947,29 +2070,33 @@ private struct PageControlBar: View {
         }
         .onDisappear {
             if isRenaming { commitRename() }
-            showPageMenu = false
+            pageMenu = nil
         }
     }
 
+    private var backgroundPicker: some View {
+        HStack(spacing: 0) {
+            ForEach(CanvasBackground.allCases, id: \.self) { style in
+                let selected = book.currentPage.background == style
+                menuIcon(style.label, systemImage: style.symbol, selected: selected) {
+                    guard changePage(.background(style)) else { return }
+                    withAnimation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.28, bounce: 0.14)) {
+                        pageMenu = nil
+                    }
+                }
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .menuBubble(width: 256, pointerX: 42, pointsUp: false)
+    }
+
     private var pageActionMenu: some View {
-        let menuWidth: CGFloat = 160
-        let pointerSize: CGFloat = 10
-        let shape = PopoverBubbleShape(
-            pointerX: menuWidth / 2,
-            pointerSize: pointerSize,
-            cornerRadius: 32,
-            pointsUp: false
-        )
-        return HStack(spacing: 0) {
+        HStack(spacing: 0) {
             menuIcon("Insert page after", systemImage: "plus", action: insertPageAfterCurrent)
             menuIcon("Rename page", systemImage: "pencil", action: beginRename)
             menuIcon("Delete page", systemImage: "trash", destructive: true) { confirmDelete = true }
         }
-        .padding(8)
-        .frame(width: menuWidth, height: 64)
-        .padding(.bottom, pointerSize)
-        .glassEffect(Self.pageGlass.interactive(), in: shape)
-        .shadow(color: .black.opacity(0.38), radius: 14, y: 6)
+        .menuBubble(width: 160, pointerX: 80, pointsUp: false)
     }
 }
 
@@ -2226,7 +2353,6 @@ private struct NotebookContextMenu: View {
     let onDelete: () -> Void
 
     var body: some View {
-        let shape = PopoverBubbleShape(pointerX: pointerX, pointerSize: pointerSize, cornerRadius: 32)
         let contentTransition: AnyTransition = reduceMotion ? .opacity : .scale(scale: 0.72).combined(with: .opacity)
 
         ZStack {
@@ -2253,12 +2379,7 @@ private struct NotebookContextMenu: View {
                 .transition(contentTransition)
             }
         }
-        .padding(8)
-        .frame(width: menuWidth, height: 64)
-        .clipped()
-        .padding(.top, pointerSize)
-        .glassEffect(.clear.tint(.black.opacity(0.28)).interactive(), in: shape)
-        .shadow(color: .black.opacity(0.38), radius: 14, y: 6)
+        .menuBubble(width: menuWidth, pointerX: pointerX, pointsUp: true, pointerSize: pointerSize)
     }
 
     private func colorSwatch(_ index: Int) -> some View {
@@ -2526,11 +2647,11 @@ private final class ShelfScrollBox {
 
 private struct CanvasSurface: View, Equatable {
     let url: URL?
+    let background: CanvasBackground
     let switchDirection: Int
     let travel: CGFloat
     let step: CGFloat
     let reveal: (UIPanGestureRecognizer) -> Void
-    let onShowPages: () -> Void
     let onInteractionBegan: () -> Void
     let onError: (String) -> Void
     let canvasActions: CanvasSelectionActions
@@ -2547,6 +2668,7 @@ private struct CanvasSurface: View, Equatable {
 
     static func == (lhs: CanvasSurface, rhs: CanvasSurface) -> Bool {
         lhs.url == rhs.url
+            && lhs.background == rhs.background
             && lhs.switchDirection == rhs.switchDirection
             && lhs.travel == rhs.travel
             && lhs.step == rhs.step
@@ -2561,9 +2683,9 @@ private struct CanvasSurface: View, Equatable {
     var body: some View {
         InfiniteCanvas(
             url: url,
+            background: background,
             switchDirection: switchDirection,
             reveal: reveal,
-            onShowPages: onShowPages,
             onInteractionBegan: onInteractionBegan,
             onError: onError,
             selection: selection,

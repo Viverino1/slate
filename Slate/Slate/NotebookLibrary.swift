@@ -9,12 +9,49 @@ func uniqueTitle(_ desired: String, among titles: [String]) -> String {
     return "\(desired)\(suffix)"
 }
 
+// Raw values are shared with the Metal background pass and persisted in Index.json.
+enum CanvasBackground: Int, Codable, CaseIterable {
+    case dots = 0, stars = 1, lines = 2, grid = 3, paper = 4
+
+    var label: String {
+        switch self {
+        case .dots: "Dots"
+        case .stars: "Stars"
+        case .lines: "Lines"
+        case .grid: "Grid"
+        case .paper: "Paper"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .dots: "circle.grid.3x3.fill"
+        case .stars: "sparkle"
+        case .lines: "line.3.horizontal"
+        case .grid: "grid"
+        case .paper: "doc"
+        }
+    }
+}
+
 struct NotebookPage: Identifiable, Equatable, Codable {
     let id: UUID
     var title: String
+    private var savedBackground: CanvasBackground?
+
+    var background: CanvasBackground {
+        get { savedBackground ?? .stars }
+        set { savedBackground = newValue }
+    }
+
+    init(id: UUID, title: String) {
+        self.id = id
+        self.title = title
+    }
 }
 
 enum PageChange {
+    case background(CanvasBackground)
     case select(Int)
     case rename(String)
     case insertAfter
@@ -138,6 +175,9 @@ final class NotebookLibrary {
         var created: URL?
         var removed: URL?
         switch change {
+        case .background(let style):
+            guard pages[position].background != style else { return }
+            pages[position].background = style
         case .select(let target):
             guard pages.indices.contains(target), target != position else { return }
             position = target

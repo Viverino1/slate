@@ -9,7 +9,7 @@ struct CanvasUniforms {
     float invScale;
     float gridSpacing;
     float gridRadius;
-    float pad0;
+    uint backgroundStyle;
     float4 bgColor;
     float4 gridColor;
 };
@@ -104,12 +104,44 @@ inline float sdGeminiStar(float2 p, float R, float k) {
     return rc - length(q - c);
 }
 
+// Periodic value noise keeps the paper attached to the page across viewport rebases.
+static float grainHash(int2 cell, uint2 mask) {
+    uint2 p = uint2(cell) & mask;
+    uint h = p.x * 0x9e3779b9u + p.y * 0x85ebca6bu;
+    h = (h ^ (h >> 16)) * 0x7feb352du;
+    h = (h ^ (h >> 15)) * 0x846ca68bu;
+    return float(h ^ (h >> 16)) * (1.0 / 4294967296.0) - 0.5;
+}
+
+static float grain(float2 world, float2 frequency) {
+    float2 p = world * frequency;
+    uint2 mask = uint2(4096.0 * frequency) - 1u;
+    int2 cell = int2(floor(p));
+    float2 f = smoothstep(0.0, 1.0, fract(p));
+    return mix(mix(grainHash(cell, mask), grainHash(cell + int2(1,0), mask), f.x),
+               mix(grainHash(cell + int2(0,1), mask), grainHash(cell + int2(1,1), mask), f.x), f.y);
+}
+
 fragment float4 dotGridFragment(QuadVertexOut in [[stage_in]],
                                 constant CanvasUniforms &u [[buffer(0)]]) {
     float2 viewPt = in.position.xy * u.invScale;
     float2 worldRel = u.gridPhase + viewPt / u.zoom;
-    float2 nearest = round(worldRel / u.gridSpacing) * u.gridSpacing;
-    float distWorld = sdGeminiStar(worldRel - nearest, u.gridRadius, 1.05);
+    // CanvasBackground raw values. Fade the faint fibers before they become subpixel speckle.
+    if (u.backgroundStyle == 4u) {
+        float fiber = grain(worldRel, float2(0.125, 0.5));
+        float mottling = grain(worldRel, float2(0.03125));
+        float detail = smoothstep(0.5, 1.5, u.zoom * u.scale);
+        float gray = 0.115 + mottling * 0.012 + fiber * 0.010 * detail;
+        return float4(gray, gray, gray * 1.04, 1.0);
+    }
+    float2 d = worldRel - round(worldRel / u.gridSpacing) * u.gridSpacing;
+    float distWorld;
+    switch (u.backgroundStyle) {
+        case 0u: distWorld = length(d) - 1.5; break;
+        case 2u: distWorld = abs(d.y) - 0.34; break;
+        case 3u: distWorld = min(abs(d.x), abs(d.y)) - 0.30; break;
+        default: distWorld = sdGeminiStar(d, u.gridRadius, 1.05); break;
+    }
     float distPx = distWorld * u.zoom * u.scale;
     float cov = clamp(0.5 - distPx, 0.0, 1.0);
     float3 rgb = mix(u.bgColor.rgb, u.gridColor.rgb, u.gridColor.a * cov);
