@@ -11,6 +11,8 @@ struct InfiniteCanvas: UIViewRepresentable {
     let url: URL?
     let switchDirection: Int
     let reveal: (UIPanGestureRecognizer) -> Void
+    let onShowPages: () -> Void
+    let onInteractionBegan: () -> Void
     let onError: (String) -> Void
 
     var selection: ToolSelection
@@ -22,6 +24,8 @@ struct InfiniteCanvas: UIViewRepresentable {
     func makeUIView(context: Context) -> InfiniteCanvasView {
         let view = InfiniteCanvasView()
         view.onReveal = reveal
+        view.onShowPages = onShowPages
+        view.onInteractionBegan = onInteractionBegan
         view.switchCanvas(to: url, direction: switchDirection, animated: false, onError: onError)
         view.toolSelection = selection
         view.onEdgeDrag = onEdgeDrag
@@ -41,6 +45,8 @@ struct InfiniteCanvas: UIViewRepresentable {
         }
         uiView.toolSelection = selection
         uiView.onReveal = reveal
+        uiView.onShowPages = onShowPages
+        uiView.onInteractionBegan = onInteractionBegan
         uiView.onStatusMessage = onStatusMessage
         uiView.onSelectionAnchorChange = onSelectionAnchorChange
         actions.delete = { [weak uiView] in uiView?.deleteSelectedStrokes() }
@@ -51,6 +57,8 @@ struct InfiniteCanvas: UIViewRepresentable {
 
 final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     var onReveal: ((UIPanGestureRecognizer) -> Void)?
+    var onShowPages: (() -> Void)?
+    var onInteractionBegan: (() -> Void)?
     var toolSelection = ToolSelection() {
         didSet {
             if oldValue.tool != toolSelection.tool, toolSelection.tool != .lasso {
@@ -87,6 +95,11 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
     @objc private func slideCanvas(_ pan: UIPanGestureRecognizer) {
         onReveal?(pan)
+    }
+
+    @objc private func handleThreeFingerSwipeUp() {
+        guard !scrollView.didTriggerThreeFingerPinchSpread else { return }
+        onShowPages?()
     }
 
     // MARK: - Fit ink
@@ -1083,6 +1096,12 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         redoSwipe.allowedTouchTypes = [directTouch]
         addGestureRecognizer(redoSwipe)
 
+        let pagesSwipe = UISwipeGestureRecognizer(target: self, action: #selector(handleThreeFingerSwipeUp))
+        pagesSwipe.direction = .up
+        pagesSwipe.numberOfTouchesRequired = 3
+        pagesSwipe.allowedTouchTypes = [directTouch]
+        addGestureRecognizer(pagesSwipe)
+
         scrollView.panGestureRecognizer.allowedTouchTypes = [directTouch]
         scrollView.panGestureRecognizer.maximumNumberOfTouches = 2
         scrollView.pinchGestureRecognizer?.allowedTouchTypes = [directTouch]
@@ -1092,7 +1111,10 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         scrollView.addSubview(zoomContentView)
         scrollView.contentSize = zoomContentView.bounds.size
 
-        scrollView.onTouchBegan = { [weak self] in self?.stopFit() }
+        scrollView.onTouchBegan = { [weak self] in
+            self?.stopFit()
+            self?.onInteractionBegan?()
+        }
         scrollView.onPencilBegan = { [weak self] touch, event in
             self?.handlePencilBegan(touch, event: event)
         }
