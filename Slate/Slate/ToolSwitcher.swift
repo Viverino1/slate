@@ -4,7 +4,7 @@ private extension Color {
     static let markerGreen = Color(red: 0.38, green: 1.0, blue: 0.42)
 }
 
-enum CanvasTool: Int, CaseIterable {
+enum CanvasTool: Int, CaseIterable, Codable {
     case pen, highlighter, lasso, eraser
 
     var options: [ToolOption] {
@@ -21,9 +21,19 @@ enum ToolOption {
     case ink(Color), precision, object
 }
 
-struct ToolSelection {
+struct ToolSelection: Codable, Equatable {
     var toolIndex = 0
     var optionIndices: [CanvasTool: Int] = [:]
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let index = try values.decode(Int.self, forKey: .toolIndex)
+        toolIndex = CanvasTool(rawValue: index)?.rawValue ?? 0
+        let options = try values.decode([CanvasTool: Int].self, forKey: .optionIndices)
+        optionIndices = options.filter { $0.key.options.indices.contains($0.value) }
+    }
 
     var tool: CanvasTool {
         CanvasTool.allCases[toolIndex]
@@ -141,7 +151,7 @@ struct ToolSwitcher: View {
             try? await Task.sleep(for: .milliseconds(100))
             if !Task.isCancelled { settled = true }
         }
-        .animation(.bouncy(duration: 0.48), value: choosingOption)
+        .animation(reduceMotion ? nil : .bouncy(duration: 0.48), value: choosingOption)
     }
 
     private var toolWheel: some View {
@@ -168,7 +178,7 @@ struct ToolSwitcher: View {
             }
         }
         .opacity(choosingOption ? 0.65 : 1)
-        .animation(.spring(duration: 0.46, bounce: 0.3), value: position)
+        .animation(reduceMotion ? nil : .spring(duration: 0.46, bounce: 0.3), value: position)
         // Keep the explicit release animation, even when the drag spring is still moving.
         .transaction { if coasting { $0.disablesAnimations = true } }
         .offset(x: coasting ? 4 : 0)
@@ -207,7 +217,7 @@ struct ToolSwitcher: View {
                     .opacity(1 - distance * 0.19)
             }
         }
-        .animation(.spring(duration: 0.46, bounce: 0.3), value: position)
+        .animation(reduceMotion ? nil : .spring(duration: 0.46, bounce: 0.3), value: position)
     }
 }
 

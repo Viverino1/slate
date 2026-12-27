@@ -438,7 +438,7 @@ enum ShapeRecognizer {
         return current
     }
 
-    static func snapPolygonNear45(_ vertices: [CGPoint], center: CGPoint, thresholdDegrees: CGFloat = 10.0) -> [CGPoint] {
+    static func snapPolygonNear45(_ vertices: [CGPoint], center: CGPoint, thresholdDegrees: CGFloat) -> [CGPoint] {
         guard vertices.count >= 3 else { return vertices }
 
         let step = CGFloat.pi / 4.0
@@ -470,10 +470,6 @@ enum ShapeRecognizer {
                 y: center.y + dx * sinA + dy * cosA
             )
         }
-    }
-
-    private static func alignTriangle(_ vertices: [CGPoint], center: CGPoint) -> [CGPoint] {
-        snapPolygonNear45(vertices, center: center, thresholdDegrees: 10.0)
     }
 
     private static func fitRectangleOrSquare(vertices: [CGPoint], center: CGPoint) -> [CGPoint]? {

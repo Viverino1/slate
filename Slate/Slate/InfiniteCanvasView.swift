@@ -26,10 +26,10 @@ struct InfiniteCanvas: UIViewRepresentable {
         view.onReveal = reveal
         view.onShowPages = onShowPages
         view.onInteractionBegan = onInteractionBegan
-        view.switchCanvas(to: url, direction: switchDirection, animated: false, onError: onError)
         view.toolSelection = selection
         view.onEdgeDrag = onEdgeDrag
         view.onStatusMessage = onStatusMessage
+        view.switchCanvas(to: url, direction: switchDirection, animated: false, onError: onError)
         view.onSelectionAnchorChange = onSelectionAnchorChange
         actions.delete = { [weak view] in view?.deleteSelectedStrokes() }
         actions.copy = { [weak view] in view?.copySelectedStrokes() }
@@ -40,10 +40,14 @@ struct InfiniteCanvas: UIViewRepresentable {
     static func dismantleUIView(_ view: InfiniteCanvasView, coordinator: ()) { view.flushCanvas() }
 
     func updateUIView(_ uiView: InfiniteCanvasView, context: Context) {
+        // Switching clears the outgoing selection and restores the incoming one.
+        // Don't publish either intermediate position while SwiftUI is updating.
+        uiView.onSelectionAnchorChange = nil
         if uiView.currentDocumentURL != url {
-            uiView.switchCanvas(to: url, direction: switchDirection, animated: true, onError: onError)
+            uiView.switchCanvas(to: url, direction: switchDirection, animated: true, selection: selection, onError: onError)
+        } else {
+            uiView.toolSelection = selection
         }
-        uiView.toolSelection = selection
         uiView.onReveal = reveal
         uiView.onShowPages = onShowPages
         uiView.onInteractionBegan = onInteractionBegan
@@ -62,7 +66,14 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     var toolSelection = ToolSelection() {
         didSet {
             if oldValue.tool != toolSelection.tool, toolSelection.tool != .lasso {
+                let wasSelected = !selectedIndices.isEmpty
                 clearLassoSelection()
+                if wasSelected {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.notifySelectionMenuPosition(animated: false)
+                    }
+                }
+                renderView.setNeedsDisplay()
             }
         }
     }
@@ -219,14 +230,65 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         scheduleSave()
     }
 
+    // Store just the range to reverse, so adding a stroke doesn't archive the entire page again.
+    private nonisolated struct Edit: Codable {
+        let start: Int
+        let count: Int
+        let replacement: [Stroke]
+
+        func apply(to strokes: inout [Stroke]) -> Edit {
+            let range = start..<(start + count)
+            let inverse = Edit(start: start, count: replacement.count, replacement: Array(strokes[range]))
+            strokes.replaceSubrange(range, with: replacement)
+            return inverse
+        }
+
+        static func validStack(_ stack: [Edit], startingAt size: Int) -> Bool {
+            var size = size
+            for edit in stack.reversed() {
+                guard edit.start >= 0, edit.start <= size,
+                      edit.count >= 0, edit.count <= size - edit.start else { return false }
+                size += edit.replacement.count - edit.count
+            }
+            return true
+        }
+    }
+
+    private func recordAppend(start: Int) {
+        let count = renderView.strokes.count - start
+        guard count > 0 else { return }
+        record(Edit(start: start, count: count, replacement: []))
+    }
+
+    private func recordChange(from before: [Stroke]) {
+        let after = renderView.strokes
+        var start = 0
+        let limit = min(before.count, after.count)
+        while start < limit, before[start].path === after[start].path { start += 1 }
+        var tail = 0
+        while tail < limit - start, before[before.count - tail - 1].path === after[after.count - tail - 1].path {
+            tail += 1
+        }
+        let previous = before[start..<(before.count - tail)]
+        let count = after.count - start - tail
+        guard !previous.isEmpty || count > 0 else { return }
+        record(Edit(start: start, count: count, replacement: Array(previous)))
+    }
+
+    private func record(_ edit: Edit) {
+        undoHistory.append(edit)
+        redoHistory.removeAll(keepingCapacity: true)
+        scheduleSave()
+    }
+
     @objc private func handleThreeFingerUndo() {
-        guard !scrollView.didTriggerThreeFingerPinchSpread else { return }
+        guard !scrollView.didTriggerThreeFingerPinchSpread, !scrollView.isDrawing,
+              activeSelectionInteraction == nil else { return }
         guard let previous = undoHistory.popLast() else {
             onStatusMessage?("Undo", "arrow.uturn.backward", true)
             return
         }
-        redoHistory.append(renderView.strokes)
-        renderView.strokes = previous
+        redoHistory.append(previous.apply(to: &renderView.strokes))
         scheduleSave()
         clearLassoSelection()
         renderView.setNeedsDisplay()
@@ -234,13 +296,13 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     @objc private func handleThreeFingerRedo() {
-        guard !scrollView.didTriggerThreeFingerPinchSpread else { return }
+        guard !scrollView.didTriggerThreeFingerPinchSpread, !scrollView.isDrawing,
+              activeSelectionInteraction == nil else { return }
         guard let next = redoHistory.popLast() else {
             onStatusMessage?("Redo", "arrow.uturn.forward", true)
             return
         }
-        undoHistory.append(renderView.strokes)
-        renderView.strokes = next
+        undoHistory.append(next.apply(to: &renderView.strokes))
         scheduleSave()
         clearLassoSelection()
         renderView.setNeedsDisplay()
@@ -255,12 +317,11 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
     func deleteSelectedStrokes() {
         guard !selectedIndices.isEmpty else { return }
-        undoHistory.append(renderView.strokes)
-        redoHistory.removeAll(keepingCapacity: true)
-        scheduleSave()
-        renderView.strokes = renderView.strokes.enumerated()
+        let before = renderView.strokes
+        renderView.strokes = before.enumerated()
             .filter { !selectedIndices.contains($0.offset) }
             .map(\.element)
+        recordChange(from: before)
         clearLassoSelection()
         renderView.setNeedsDisplay()
         onStatusMessage?("Delete", "trash", false)
@@ -280,10 +341,60 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             return
         }
         copiedStrokes = copied
+        if let clipboardURL, let reportError {
+            Self.writes.async {
+                do {
+                    let data = try PropertyListEncoder().encode(copied)
+                    try data.write(to: clipboardURL, options: .atomic)
+                } catch {
+                    DispatchQueue.main.async { reportError("Couldn’t save copied ink. " + error.localizedDescription) }
+                }
+            }
+        }
+        if let image = Self.clipboardImage(for: copied) {
+            UIPasteboard.general.image = image
+        }
         onStatusMessage?("Copy", "doc.on.doc", false)
     }
 
+    // One editable clipboard per library. Only an explicit copy touches the system pasteboard.
+    private var clipboardURL: URL?
+
+    private func restoreClipboard(for page: URL) {
+        let url = page.deletingLastPathComponent().appending(path: "Clipboard.plist")
+        guard url != clipboardURL else { return }
+        clipboardURL = url
+        copiedStrokes = (try? PropertyListDecoder().decode([Stroke].self, from: Data(contentsOf: url))) ?? []
+    }
+
+    private static func clipboardImage(for strokes: [Stroke]) -> UIImage? {
+        let ink = strokes.reduce(CGRect.null) { $0.union($1.path.boundingBoxOfPath) }
+        guard !ink.isNull else { return nil }
+        let bounds = ink.insetBy(dx: -8, dy: -8)
+        // Bound bitmap memory even when copying ink spread across the infinite canvas.
+        let scale = min(3, 4096 / max(bounds.width, bounds.height))
+        guard scale.isFinite, scale > 0 else { return nil }
+        let size = CGSize(width: ceil(bounds.width * scale), height: ceil(bounds.height * scale))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        format.preferredRange = .standard
+        return UIGraphicsImageRenderer(size: size, format: format).image { renderer in
+            let ctx = renderer.cgContext
+            ctx.setFillColor(UIColor.black.cgColor)
+            ctx.fill(CGRect(origin: .zero, size: size))
+            ctx.scaleBy(x: scale, y: scale)
+            ctx.translateBy(x: -bounds.minX, y: -bounds.minY)
+            ctx.setLineWidth(strokeWidth)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            for stroke in strokes where stroke.isHighlight { stroke.draw(in: ctx) }
+            for stroke in strokes where !stroke.isHighlight { stroke.draw(in: ctx) }
+        }
+    }
+
     private func handleThreeFingerPaste(at viewCenter: CGPoint) {
+        guard !scrollView.isDrawing, activeSelectionInteraction == nil else { return }
         guard !copiedStrokes.isEmpty else {
             onStatusMessage?("Paste", "doc.on.clipboard", true)
             return
@@ -302,10 +413,6 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         let dy = targetWorld.y - sourceRect.midY
         var transform = CGAffineTransform(translationX: dx, y: dy)
 
-        undoHistory.append(renderView.strokes)
-        redoHistory.removeAll(keepingCapacity: true)
-        scheduleSave()
-
         let startIndex = renderView.strokes.count
         for stroke in copiedStrokes {
             if let movedPath = stroke.path.copy(using: &transform) {
@@ -319,6 +426,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             }
         }
         let endIndex = renderView.strokes.count
+        recordAppend(start: startIndex)
         selectedIndices = Set(startIndex..<endIndex)
         updateSelectionBox()
         renderView.setNeedsDisplay()
@@ -358,6 +466,9 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         var center: CGPoint
         var zoom: CGFloat
         var strokes: [Stroke]
+        var undo: [Edit]?
+        var redo: [Edit]?
+        var selected: Set<Int>?
     }
 
     private static let writes = DispatchQueue(label: "Slate.canvas", qos: .utility)
@@ -383,9 +494,10 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     private var switchGeneration = 0
     private weak var transitionSnapshot: UIView?
 
-    var currentDocumentURL: URL? { documentURL }
+    // A failed read must never leave the previous page as the save destination.
+    private(set) var currentDocumentURL: URL?
 
-    func switchCanvas(to url: URL?, direction: Int = 1, animated: Bool = true, onError: @escaping (String) -> Void) {
+    func switchCanvas(to url: URL?, direction: Int = 1, animated: Bool = true, selection: ToolSelection? = nil, onError: @escaping (String) -> Void) {
         switchGeneration += 1
         let gen = switchGeneration
         scrollView.isUserInteractionEnabled = false
@@ -399,12 +511,15 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         let oldZoom = scrollView.zoomScale
         let outgoingSnapshot = shouldAnimate ? renderView.snapshotView(afterScreenUpdates: false) : nil
 
+        scrollView.cancelActivePencil()
         if documentURL != nil, documentURL != url {
             flushCanvas()
         }
         stopFit()
         scrollView.stopScrollingAndZooming()
+        documentURL = nil
         clearLassoSelection()
+        if let selection { toolSelection = selection }
         strokesBeforeErase = nil
         undoHistory.removeAll()
         redoHistory.removeAll()
@@ -412,6 +527,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         restoredCenter = .zero
         restoredZoom = 1
 
+        currentDocumentURL = url
         var loadSucceeded = false
         if let url {
             renderView.strokes = []
@@ -420,13 +536,17 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
                 setViewport(center: restoredCenter, zoom: restoredZoom)
             }
         } else {
-            documentURL = nil
             renderView.strokes = []
             if viewportSize != .zero {
                 setViewport(center: .zero, zoom: 1)
             }
         }
 
+        // Publish the restored selection after SwiftUI has finished updating this view.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.switchGeneration == gen else { return }
+            self.notifySelectionMenuPosition(animated: false)
+        }
         guard let outgoingSnapshot else {
             scrollView.isUserInteractionEnabled = url != nil && loadSucceeded
             return
@@ -482,13 +602,24 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     @discardableResult
     func loadCanvas(_ url: URL, onError: @escaping (String) -> Void) -> Bool {
         do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: url.path) {
-                let archive = try PropertyListDecoder().decode(Archive.self, from: Data(contentsOf: url))
-                restoredCenter = archive.center
-                restoredZoom = archive.zoom
-                renderView.strokes = archive.strokes
+            let archive = try PropertyListDecoder().decode(Archive.self, from: Data(contentsOf: url))
+            guard archive.center.x.isFinite, archive.center.y.isFinite, archive.zoom.isFinite,
+                  archive.zoom > 0 else { throw CocoaError(.fileReadCorruptFile) }
+            restoredCenter = archive.center
+            restoredZoom = min(Self.maxZoom, max(Self.minZoom, archive.zoom))
+            renderView.strokes = archive.strokes.filter { !$0.path.isEmpty }
+            if renderView.strokes.count == archive.strokes.count {
+                let undo = archive.undo ?? []
+                let redo = archive.redo ?? []
+                if Edit.validStack(undo, startingAt: archive.strokes.count),
+                   Edit.validStack(redo, startingAt: archive.strokes.count) {
+                    undoHistory = undo
+                    redoHistory = redo
+                }
+                selectedIndices = (archive.selected ?? []).filter { archive.strokes.indices.contains($0) }
+                if !selectedIndices.isEmpty { updateSelectionBox() }
             }
+            restoreClipboard(for: url)
             documentURL = url
             reportError = onError
             scrollView.isUserInteractionEnabled = true
@@ -519,7 +650,9 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         pendingSave = nil
         guard let documentURL, let reportError else { return }
         let archive = Archive(center: worldPoint(from: CGPoint(x: bounds.midX, y: bounds.midY)),
-                              zoom: scrollView.zoomScale, strokes: strokesBeforeErase ?? strokesBeforeTransform ?? renderView.strokes)
+                              zoom: scrollView.zoomScale,
+                              strokes: strokesBeforeErase ?? strokesBeforeTransform ?? renderView.strokes,
+                              undo: undoHistory, redo: redoHistory, selected: selectedIndices)
         Self.writes.async {
             do {
                 guard FileManager.default.fileExists(atPath: documentURL.path) else { return }
@@ -532,6 +665,17 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     fileprivate nonisolated struct Stroke: Codable, @unchecked Sendable {
+        @MainActor func draw(in context: CGContext) {
+            context.addPath(path)
+            if isHighlight {
+                context.setFillColor(color.cgColor)
+                context.fillPath()
+            } else {
+                context.setStrokeColor(color.cgColor)
+                context.strokePath()
+            }
+        }
+
         private enum PayloadError: Error { case invalidPath }
         func encode(to encoder: Encoder) throws {
             var values = [Double]()
@@ -638,9 +782,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
 
             // Draw marker passes below handwriting regardless of creation order.
             for stroke in strokes where stroke.isHighlight && stroke.bounds.intersects(worldRect) {
-                ctx.setFillColor(stroke.color.cgColor)
-                ctx.addPath(stroke.path)
-                ctx.fillPath()
+                stroke.draw(in: ctx)
             }
             if let activeNib, !activePoints.isEmpty {
                 let line = estimatedShape?.path ?? InfiniteCanvasView.smoothPath(for: activePoints)
@@ -650,9 +792,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             }
 
             for stroke in strokes where !stroke.isHighlight && stroke.bounds.intersects(worldRect) {
-                ctx.setStrokeColor(stroke.color.cgColor)
-                ctx.addPath(stroke.path)
-                ctx.strokePath()
+                stroke.draw(in: ctx)
             }
 
             if activeNib == nil, !activePoints.isEmpty {
@@ -912,10 +1052,15 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             super.touchesEnded(touches, with: event)
         }
 
+        func cancelActivePencil() {
+            guard let pencil = activePencilTouch else { return }
+            activePencilTouch = nil
+            onPencilCancelled?(pencil)
+        }
+
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
             if let pencil = activePencilTouch, touches.contains(pencil) {
-                activePencilTouch = nil
-                onPencilCancelled?(pencil)
+                cancelActivePencil()
             }
             updateThreeFingerLock(from: event)
             super.touchesCancelled(touches, with: event)
@@ -999,16 +1144,20 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     private lazy var edgePan = UIPanGestureRecognizer(target: self, action: #selector(edgeDragged))
     private lazy var selectionPan = UIPanGestureRecognizer(target: self, action: #selector(handleSelectionPan))
 
-    private var undoHistory: [[Stroke]] = []
-    private var redoHistory: [[Stroke]] = []
+    private var undoHistory: [Edit] = []
+    private var redoHistory: [Edit] = []
     private var copiedStrokes: [Stroke] = []
     private var pencilTool: CanvasTool = .pen
-    private var isErasing = false
+    private var eraserMode: ToolOption?
     private var lastEraserWorldPoint: CGPoint?
     private var strokesBeforeErase: [Stroke]?
     private var didEraseInGesture = false
 
-    private var selectedIndices: Set<Int> = []
+    private var selectedIndices: Set<Int> = [] {
+        didSet {
+            if oldValue != selectedIndices { scheduleSave() }
+        }
+    }
     private var activeSelectionInteraction: SelectionInteraction?
     private var strokesBeforeTransform: [Stroke]?
     private var frameBeforeTransform: SelectionFrame?
@@ -1149,12 +1298,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         let refit = inkFit != nil
         viewportSize = bounds.size
         if previous == .zero {
-            scrollView.zoomScale = restoredZoom
-            let centerOffset = CGPoint(
-                x: (worldOrigin.x + restoredCenter.x) * restoredZoom - bounds.width * 0.5,
-                y: (worldOrigin.y + restoredCenter.y) * restoredZoom - bounds.height * 0.5
-            )
-            scrollView.setContentOffset(centerOffset, animated: false)
+            setViewport(center: restoredCenter, zoom: restoredZoom)
         } else {
             // Offsets are already in zoomed screen points. Keep the same world point
             // centered when the iPad rotates or its window changes size.
@@ -1297,9 +1441,9 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         pencilTool = toolSelection.tool
         resetShapeEstimation()
 
-        if activeEraserMode != nil {
+        if let mode = activeEraserMode {
             clearLassoSelection()
-            isErasing = true
+            eraserMode = mode
             strokesBeforeErase = renderView.strokes
             didEraseInGesture = false
             let pt = worldPoint(from: touch.preciseLocation(in: self))
@@ -1325,7 +1469,6 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         }
 
         clearLassoSelection()
-        isErasing = false
         let highlighting = pencilTool == .highlighter
         renderView.activeNib = highlighting ? HighlighterNib(roll: touch.rollAngle) : nil
         renderView.activeStrokeColor = highlighting ? activeInkColor.withAlphaComponent(0.46) : activeInkColor
@@ -1337,7 +1480,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     private func handlePencilMoved(_ touch: UITouch, event: UIEvent?) {
-        if isErasing {
+        if eraserMode != nil {
             let samples = event?.coalescedTouches(for: touch) ?? [touch]
             for sample in samples {
                 let pt = worldPoint(from: sample.preciseLocation(in: self))
@@ -1394,14 +1537,12 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     private func handlePencilEnded(_ touch: UITouch, event: UIEvent?) {
-        if isErasing {
+        if eraserMode != nil {
             let pt = worldPoint(from: touch.preciseLocation(in: self))
             let prev = lastEraserWorldPoint ?? pt
             performErase(from: prev, to: pt)
             if didEraseInGesture, let before = strokesBeforeErase {
-                undoHistory.append(before)
-                redoHistory.removeAll(keepingCapacity: true)
-                scheduleSave()
+                recordChange(from: before)
             }
             finishErasing()
             renderView.setNeedsDisplay()
@@ -1411,9 +1552,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         if pencilTool == .lasso {
             if activeSelectionInteraction != nil {
                 if didTransformSelection, let before = strokesBeforeTransform {
-                    undoHistory.append(before)
-                    redoHistory.removeAll(keepingCapacity: true)
-                    scheduleSave()
+                    recordChange(from: before)
                 }
                 activeSelectionInteraction = nil
                 strokesBeforeTransform = nil
@@ -1447,7 +1586,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     private func handlePencilCancelled() {
-        if isErasing {
+        if eraserMode != nil {
             if let before = strokesBeforeErase {
                 renderView.strokes = before
             }
@@ -1477,7 +1616,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     }
 
     private func finishErasing() {
-        isErasing = false
+        eraserMode = nil
         lastEraserWorldPoint = nil
         strokesBeforeErase = nil
         didEraseInGesture = false
@@ -1488,7 +1627,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         let radius = Self.eraserScreenRadius / max(scrollView.zoomScale, 0.1)
         renderView.eraserIndicator = (center: end, radius: radius)
 
-        guard let mode = activeEraserMode else { return }
+        guard let mode = eraserMode else { return }
         switch mode {
         case .object:
             eraseObjects(from: start, to: end, radius: radius)
@@ -1786,9 +1925,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
             }
         case .ended:
             if didTransformSelection, let before = strokesBeforeTransform {
-                undoHistory.append(before)
-                redoHistory.removeAll(keepingCapacity: true)
-                scheduleSave()
+                recordChange(from: before)
             }
             activeSelectionInteraction = nil
             strokesBeforeTransform = nil
@@ -1866,7 +2003,7 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
         let lassoBox = pts.reduce(CGRect(origin: pts[0], size: .zero)) { rect, pt in
             rect.union(CGRect(origin: pt, size: .zero))
         }
-        let maxSeg = max(4.0 / zoom, 8.0 / zoom)
+        let maxSeg = 8.0 / zoom
         var hitSeeds: Set<Int> = []
 
         for (idx, stroke) in renderView.strokes.enumerated() {
@@ -1991,13 +2128,12 @@ final class InfiniteCanvasView: UIView, UIScrollViewDelegate, UIGestureRecognize
     private func commitStrokePath(_ centerline: CGPath) {
         let nib = renderView.activeNib
         let path = nib?.outline(of: centerline) ?? centerline
-        undoHistory.append(renderView.strokes)
-        redoHistory.removeAll(keepingCapacity: true)
-        scheduleSave()
+        guard !path.isEmpty else { return }
         let pad = Self.strokeWidth * 2.0
         let bounds = path.boundingBoxOfPath.insetBy(dx: -pad, dy: -pad)
         renderView.strokes.append(Stroke(path: path, bounds: bounds,
                                          color: renderView.activeStrokeColor, isHighlight: nib != nil))
+        recordAppend(start: renderView.strokes.count - 1)
     }
 
     private func scheduleShapeHoldTimer() {
@@ -2330,9 +2466,13 @@ extension InfiniteCanvasView.Stroke {
             }
         }
         let rgba = try input.decode([CGFloat].self)
-        guard rgba.count == 4 else { throw PayloadError.invalidPath }
+        let highlight = try input.decode(Bool.self)
+        let angle = try input.decode(CGFloat.self)
+        guard rgba.count == 4, rgba.allSatisfy(\.isFinite), angle.isFinite else {
+            throw PayloadError.invalidPath
+        }
         self.init(path: result, bounds: result.boundingBoxOfPath.insetBy(dx: -4, dy: -4),
                   color: UIColor(red: rgba[0], green: rgba[1], blue: rgba[2], alpha: rgba[3]),
-                  isHighlight: try input.decode(Bool.self), selectionAngle: try input.decode(CGFloat.self))
+                  isHighlight: highlight, selectionAngle: angle)
     }
 }

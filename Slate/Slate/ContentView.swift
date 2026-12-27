@@ -7,19 +7,6 @@ struct ContentView: View {
     @State private var showPageMenu = false
     @State private var isRenamingPage = false
     @State private var pageRenameDismissTrigger = 0
-    @State private var placeholderPages: [MockPage] = [
-        MockPage(title: "Page 1"),
-        MockPage(title: "Lecture Notes – Week 4 Integrals & Series"),
-        MockPage(title: "Page 3"),
-        MockPage(title: "Organic Chemistry Lab Mechanism Sketches"),
-        MockPage(title: "Page 5"),
-        MockPage(title: "Page 6"),
-        MockPage(title: "Page 7"),
-        MockPage(title: "Page 8"),
-        MockPage(title: "Page 9"),
-        MockPage(title: "Page 10")
-    ]
-    @State private var placeholderActivePageIndex = 0
     @State private var canvasActions = CanvasSelectionActions()
 
     init(library: NotebookLibrary) {
@@ -33,6 +20,7 @@ struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
+    private static let bookWidth: CGFloat = 136
     private static let overscrollBuffer: CGFloat = 72
     private static let newBookArmThreshold: CGFloat = 160
     private static let newBookDisarmThreshold: CGFloat = 146
@@ -122,14 +110,14 @@ struct ContentView: View {
         archivePeekVisible = false
         archiveRevealArmed = false
         let maxNorm = normalCount > 0
-            ? max(0, 40 + CGFloat(normalCount - 1) * step + 136 + 40 - max(320, trayGlobalFrame.width))
+            ? max(0, 40 + CGFloat(normalCount - 1) * step + Self.bookWidth + 40 - max(320, trayGlobalFrame.width))
             : 0
         if scrollOffsetX > maxNorm {
             scrollPosition.scrollTo(x: maxNorm)
         }
     }
 
-    private func settle(_ down: Bool, travel: CGFloat, velocity: CGFloat = 0, step: CGFloat = 182) {
+    private func settle(_ down: Bool, travel: CGFloat, velocity: CGFloat = 0, step: CGFloat) {
         if down && !lowered {
             finalizeArchivedClose(step: step)
         }
@@ -178,19 +166,7 @@ struct ContentView: View {
     }
 
     private func uniqueNotebookTitle(for desired: String, excluding excludedID: UUID? = nil) -> String {
-        let taken = Set(
-            notebooks
-                .filter { $0.id != excludedID }
-                .map { $0.title.lowercased() }
-        )
-        if !taken.contains(desired.lowercased()) {
-            return desired
-        }
-        var suffix = 1
-        while taken.contains("\(desired)\(suffix)".lowercased()) {
-            suffix += 1
-        }
-        return "\(desired)\(suffix)"
+        uniqueTitle(desired, among: notebooks.filter { $0.id != excludedID }.map(\.title))
     }
 
     private func createNewNotebook(step: CGFloat) {
@@ -210,8 +186,6 @@ struct ContentView: View {
             id: newBook.id,
             rowShiftX: pullRight - step,
             bookShiftX: 0,
-            bookScale: 1,
-            bookOpacity: 1,
             compensateScroll: true
         )
         beginRename(for: newBook.id)
@@ -367,7 +341,7 @@ struct ContentView: View {
         dismissMenu()
         guard let index = notebooks.firstIndex(where: { $0.id == id }) else { return }
         var updated = notebooks
-        updated.remove(at: index)
+        let deletedNotebook = updated.remove(at: index)
         var replacementID: UUID?
         if updated.isEmpty {
             let replacement = NotebookItem(title: "Untitled")
@@ -383,8 +357,6 @@ struct ContentView: View {
                 id: replacement.id,
                 rowShiftX: 0,
                 bookShiftX: -(40 + bookWidth),
-                bookScale: 1,
-                bookOpacity: 1,
                 compensateScroll: false
             )
         }
@@ -428,10 +400,12 @@ struct ContentView: View {
                 }
             }
         }
-        do {
-            try InfiniteCanvasView.removeCanvas(at: library.canvasURL(for: id))
-        } catch {
-            problem = "Couldn’t remove the drawing file. " + error.localizedDescription
+        for page in deletedNotebook.pages {
+            do {
+                try InfiniteCanvasView.removeCanvas(at: library.canvasURL(for: page.id))
+            } catch {
+                problem = "Couldn’t remove the drawing file. " + error.localizedDescription
+            }
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
@@ -1098,7 +1072,7 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             GeometryReader { geometry in
-            let bookWidth: CGFloat = 136
+            let bookWidth = Self.bookWidth
             let bookHeight = bookWidth * (373.0 / 259.0)
             let verticalPadding: CGFloat = 28
             let horizontalSpacing: CGFloat = 46
@@ -1206,13 +1180,10 @@ struct ContentView: View {
                             .contentShape(Rectangle())
                             .scaleEffect(
                                 (isFocused && !reduceMotion ? Self.focusedBookScale : 1)
-                                * (isRevealingBook ? (creationReveal?.bookScale ?? 1) : 1)
                                 * archiveScale
                             )
                             .shadow(color: .black.opacity(isFocused ? 0.45 : 0), radius: isFocused ? 10 : 0, y: isFocused ? 6 : 0)
-                            .opacity(
-                                isFloating ? 0 : (isRevealingBook ? (creationReveal?.bookOpacity ?? 1) : 1) * archiveOpacity
-                            )
+                            .opacity(isFloating ? 0 : archiveOpacity)
                             .transaction { if isFloating { $0.disablesAnimations = true } }
                             .overlay {
                                 NotebookGestureOverlay(
@@ -1382,7 +1353,7 @@ struct ContentView: View {
                 let cueLeftInShelf = newBookArmed ? firstSlotLeft - step : -bookWidth + peekDepth * pullProgress - pullRight
                 NewNotebookPullCue(
                     title: uniqueNotebookTitle(for: "Untitled"),
-                    tint: NotebookItem.colors[0],
+                    tint: NotebookItem.colors[0].color,
                     bookWidth: bookWidth,
                     bookHeight: bookHeight,
                     progress: pullProgress,
@@ -1436,7 +1407,7 @@ struct ContentView: View {
             }
 
             CanvasSurface(
-                url: library.activeID.map { library.canvasURL(for: $0) },
+                url: library.activeNotebook.map { library.canvasURL(for: $0.currentPage.id) },
                 switchDirection: canvasSwitchDirection,
                 reveal: { track($0, travel: travel, step: step) },
                 onShowPages: {
@@ -1462,7 +1433,9 @@ struct ContentView: View {
                     }
                 },
                 onError: { problem = $0 },
-                canvasActions: canvasActions
+                canvasActions: canvasActions,
+                selection: library.activeNotebook?.toolSelection ?? ToolSelection(),
+                saveSelection: library.selectTools
             )
             .clipShape(.rect(cornerRadius: radius, style: .circular))
             .overlay(alignment: .top) {
@@ -1514,7 +1487,6 @@ struct ContentView: View {
                     let anchor = UnitPoint(x: pointerX / menuWidth, y: 0)
                     let switchAnim: Animation = reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.46, bounce: 0.30)
                     let menuBook = notebooks.first(where: { $0.id == menuID })
-                    let selectedColor = menuBook?.tint ?? NotebookItem.colors[0]
 
                     ZStack(alignment: .topLeading) {
                         Color.clear
@@ -1526,8 +1498,7 @@ struct ContentView: View {
                             showingColors: menuShowingColors,
                             showsLabel: menuBook?.showsLabel ?? true,
                             isArchived: menuBookArchived,
-                            colors: NotebookItem.colors,
-                            selectedColor: selectedColor,
+                            selectedColor: menuBook?.colorIndex ?? 0,
                             reduceMotion: reduceMotion,
                             onRename: {
                                 beginRename(for: menuID)
@@ -1547,9 +1518,8 @@ struct ContentView: View {
                                     menuShowingColors = true
                                 }
                             },
-                            onSelectColor: { color in
-                                if let current = notebooks.firstIndex(where: { $0.id == menuID }),
-                                   let colorIndex = NotebookItem.colors.firstIndex(of: color) {
+                            onSelectColor: { colorIndex in
+                                if let current = notebooks.firstIndex(where: { $0.id == menuID }) {
                                     var updated = notebooks
                                     updated[current].colorIndex = colorIndex
                                     withAnimation(.easeInOut(duration: 0.22)) {
@@ -1574,8 +1544,7 @@ struct ContentView: View {
                                 let title = notebooks.first(where: { $0.id == menuID })?.title ?? "Notebook"
                                 dismissMenu()
                                 pendingDelete = (id: menuID, title: title, bookWidth: bookWidth)
-                            },
-                            dismiss: dismissMenu
+                            }
                         )
                         .scaleEffect(menuVisible ? 1 : (reduceMotion ? 0.94 : 0.01), anchor: anchor)
                         .opacity(menuVisible ? 1 : 0)
@@ -1663,7 +1632,10 @@ struct ContentView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { commitRename() }
+            if phase == .background {
+                commitRename()
+                if isRenamingPage { pageRenameDismissTrigger += 1 }
+            }
         }
         .onChange(of: renamingText) { _, newValue in
             if renamingBookID != nil, newValue.contains("\n") {
@@ -1675,12 +1647,30 @@ struct ContentView: View {
         .clipped()
         .ignoresSafeArea()
 
-            if pagesOpen && !lowered {
+            if pagesOpen && !lowered, let book = library.activeNotebook {
                 VStack(spacing: 0) {
                     Spacer(minLength: 0)
                     PageControlBar(
-                        pages: $placeholderPages,
-                        activeIndex: $placeholderActivePageIndex,
+                        book: book,
+                        changePage: { change in
+                            do {
+                                switch change {
+                                case .select(let target):
+                                    canvasSwitchDirection = target > book.pageIndex ? 1 : -1
+                                case .insertAfter:
+                                    canvasSwitchDirection = 1
+                                case .delete:
+                                    canvasSwitchDirection = book.pageIndex + 1 < book.pages.count ? 1 : -1
+                                case .rename:
+                                    break
+                                }
+                                try library.changePage(change, in: book.id, pageID: book.currentPage.id)
+                                return true
+                            } catch {
+                                problem = "Couldn’t update the page. " + error.localizedDescription
+                                return false
+                            }
+                        },
                         showPageMenu: $showPageMenu,
                         isRenaming: $isRenamingPage,
                         dismissRenameTrigger: pageRenameDismissTrigger,
@@ -1720,51 +1710,67 @@ struct ContentView: View {
     }
 }
 
-private struct MockPage: Equatable {
-    var title: String
+private func selectTitleOnFocus(_ notification: Notification, text: Binding<String>, selection: Binding<TextSelection?>) {
+    guard let input = notification.object as? (any UIResponder & UITextInput),
+          input.isFirstResponder else { return }
+    // UIKit sets the initial caret during focus. Apply the selection after that pass.
+    DispatchQueue.main.async {
+        guard input.isFirstResponder else { return }
+        let title = text.wrappedValue
+        selection.wrappedValue = TextSelection(range: title.startIndex..<title.endIndex)
+        input.selectedTextRange = input.textRange(from: input.beginningOfDocument, to: input.endOfDocument)
+    }
+}
+
+private func menuIcon(_ label: String, systemImage: String, destructive: Bool = false, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+        Image(systemName: systemImage)
+            .font(.system(size: 18, weight: .medium))
+            .foregroundStyle(destructive ? Color(red: 1, green: 0.38, blue: 0.38) : .white.opacity(0.92))
+            .frame(width: 48, height: 48)
+            .contentShape(Circle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(label)
 }
 
 private struct PageControlBar: View {
     private static let pageGlass = Glass.clear.tint(.black.opacity(0.28))
 
-    @Binding var pages: [MockPage]
-    @Binding var activeIndex: Int
+    let book: NotebookItem
+    let changePage: (PageChange) -> Bool
+    private var pages: [NotebookPage] { book.pages }
+    private var activeIndex: Int { book.pageIndex }
+    @State private var confirmDelete = false
     @Binding var showPageMenu: Bool
     @Binding var isRenaming: Bool
     let dismissRenameTrigger: Int
     let reduceMotion: Bool
 
     @State private var renameText = ""
+    @State private var renameSelection: TextSelection?
+    @State private var editNewPage = false
     @FocusState private var renameFocused: Bool
-    private var currentTitle: String {
-        pages.indices.contains(activeIndex) ? pages[activeIndex].title : "Page 1"
-    }
-
-    private func selectIndex(_ index: Int) {
-        guard pages.indices.contains(index) else { return }
-        withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.28, bounce: 0.16)) {
-            activeIndex = index
-        }
-    }
+    private var currentTitle: String { book.currentPage.title }
 
     private func stepPage(by delta: Int) {
-        let targetIndex = activeIndex + delta
-        guard pages.indices.contains(targetIndex) else { return }
+        let target = activeIndex + delta
+        guard pages.indices.contains(target) else { return }
+        if isRenaming && !saveRenameDraft() { return }
+        guard changePage(.select(target)) else { return }
         if isRenaming {
-            saveRenameDraft()
-            withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.46, bounce: 0.30)) {
-                activeIndex = targetIndex
-                renameText = pages[targetIndex].title
-            }
+            selectTitle(pages[target].title)
             renameFocused = true
-        } else {
-            selectIndex(targetIndex)
         }
+    }
+
+    private func selectTitle(_ title: String) {
+        renameText = title
+        renameSelection = TextSelection(range: title.startIndex..<title.endIndex)
     }
 
     private func beginRename() {
-        guard pages.indices.contains(activeIndex) else { return }
-        renameText = pages[activeIndex].title
+        selectTitle(currentTitle)
         withAnimation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.26, bounce: 0.14)) {
             showPageMenu = false
             isRenaming = true
@@ -1774,11 +1780,9 @@ private struct PageControlBar: View {
         }
     }
 
-    private func saveRenameDraft() {
-        let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty, pages.indices.contains(activeIndex) {
-            pages[activeIndex].title = trimmed
-        }
+    @discardableResult
+    private func saveRenameDraft() -> Bool {
+        changePage(.rename(renameText))
     }
 
     private func commitRename() {
@@ -1796,29 +1800,16 @@ private struct PageControlBar: View {
     }
 
     private func insertPageAfterCurrent() {
-        guard pages.indices.contains(activeIndex) else { return }
-        let titles = Set(pages.map(\.title))
-        var number = activeIndex + 2
-        while titles.contains("Page \(number)") { number += 1 }
-        withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.30, bounce: 0.16)) {
-            showPageMenu = false
-            pages.insert(MockPage(title: "Page \(number)"), at: activeIndex + 1)
-            activeIndex += 1
-        }
+        guard changePage(.insertAfter) else { return }
+        editNewPage = true
+        showPageMenu = false
     }
 
     private func deleteCurrentPage() {
-        guard pages.indices.contains(activeIndex) else { return }
-        withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.30, bounce: 0.16)) {
-            showPageMenu = false
-            if pages.count <= 1 {
-                pages[0] = MockPage(title: "Page 1")
-                activeIndex = 0
-            } else {
-                pages.remove(at: activeIndex)
-                activeIndex = min(activeIndex, pages.count - 1)
-            }
-        }
+        let replacesLastPage = pages.count == 1
+        guard changePage(.delete) else { return }
+        editNewPage = replacesLastPage
+        showPageMenu = false
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
@@ -1857,8 +1848,11 @@ private struct PageControlBar: View {
                             .opacity(0)
                             .accessibilityHidden(true)
                             .overlay {
-                                TextField("Page title", text: $renameText)
+                                TextField("Page title", text: $renameText, selection: $renameSelection)
                                     .focused($renameFocused)
+                                    .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)) {
+                                        selectTitleOnFocus($0, text: $renameText, selection: $renameSelection)
+                                    }
                                     .submitLabel(.done)
                                     .onSubmit { commitRename() }
                                     .font(.system(size: 16, weight: .semibold))
@@ -1911,6 +1905,17 @@ private struct PageControlBar: View {
             .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.46, bounce: 0.30), value: currentTitle)
             .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.46, bounce: 0.30), value: activeIndex)
         }
+        .alert("Delete “\(currentTitle)”?", isPresented: $confirmDelete) {
+            Button("Delete", role: .destructive, action: deleteCurrentPage)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This permanently deletes the page and its contents.")
+        }
+        .onChange(of: book.currentPage.id) {
+            guard editNewPage else { return }
+            editNewPage = false
+            beginRename()
+        }
         .onChange(of: renameFocused) { _, focused in
             if !focused && isRenaming {
                 commitRename()
@@ -1939,25 +1944,13 @@ private struct PageControlBar: View {
         return HStack(spacing: 0) {
             menuIcon("Insert page after", systemImage: "plus", action: insertPageAfterCurrent)
             menuIcon("Rename page", systemImage: "pencil", action: beginRename)
-            menuIcon("Delete page", systemImage: "trash", destructive: true, action: deleteCurrentPage)
+            menuIcon("Delete page", systemImage: "trash", destructive: true) { confirmDelete = true }
         }
         .padding(8)
         .frame(width: menuWidth, height: 64)
         .padding(.bottom, pointerSize)
         .glassEffect(Self.pageGlass.interactive(), in: shape)
         .shadow(color: .black.opacity(0.38), radius: 14, y: 6)
-    }
-
-    private func menuIcon(_ label: String, systemImage: String, destructive: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(destructive ? Color(red: 1, green: 0.38, blue: 0.38) : .white.opacity(0.92))
-                .frame(width: 48, height: 48)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
     }
 }
 
@@ -2043,8 +2036,6 @@ private struct NewBookRevealState: Equatable {
     let id: UUID
     var rowShiftX: CGFloat
     var bookShiftX: CGFloat
-    var bookScale: CGFloat
-    var bookOpacity: Double
     var compensateScroll: Bool
 }
 
@@ -2059,8 +2050,6 @@ private struct BookGestureSession {
 }
 
 private struct NotebookGestureOverlay: UIViewRepresentable {
-    var minimumPressDuration: TimeInterval = 0.28
-    var allowableMovement: CGFloat = 20
     let onTap: () -> Void
     let onLongPress: (UILongPressGestureRecognizer) -> Void
 
@@ -2103,8 +2092,8 @@ private struct NotebookGestureOverlay: UIViewRepresentable {
             target: context.coordinator,
             action: #selector(Coordinator.handleLongPress(_:))
         )
-        longPress.minimumPressDuration = minimumPressDuration
-        longPress.allowableMovement = allowableMovement
+        longPress.minimumPressDuration = 0.28
+        longPress.allowableMovement = 20
         longPress.delegate = context.coordinator
 
         let tap = UITapGestureRecognizer(
@@ -2208,16 +2197,14 @@ private struct NotebookContextMenu: View {
     let showingColors: Bool
     let showsLabel: Bool
     let isArchived: Bool
-    let colors: [Color]
-    let selectedColor: Color
+    let selectedColor: Int
     let reduceMotion: Bool
     let onRename: () -> Void
     let onToggleLabel: () -> Void
     let onRecolor: () -> Void
-    let onSelectColor: (Color) -> Void
+    let onSelectColor: (Int) -> Void
     let onToggleArchive: () -> Void
     let onDelete: () -> Void
-    let dismiss: () -> Void
 
     var body: some View {
         let shape = PopoverBubbleShape(pointerX: pointerX, pointerSize: pointerSize, cornerRadius: 32)
@@ -2226,23 +2213,23 @@ private struct NotebookContextMenu: View {
         ZStack {
             if showingColors {
                 HStack(spacing: 0) {
-                    ForEach(colors.indices, id: \.self) { idx in
-                        colorSwatch(colors[idx])
+                    ForEach(NotebookItem.colors.indices, id: \.self) { idx in
+                        colorSwatch(idx)
                     }
                 }
                 .transition(contentTransition)
             } else {
                 HStack(spacing: 0) {
-                    menuButton("Rename", systemImage: "pencil", action: onRename)
-                    menuButton("Recolor", systemImage: "paintpalette", action: onRecolor)
-                    menuButton(showsLabel ? "Hide Label" : "Show Label",
+                    menuIcon("Rename", systemImage: "pencil", action: onRename)
+                    menuIcon("Recolor", systemImage: "paintpalette", action: onRecolor)
+                    menuIcon(showsLabel ? "Hide Label" : "Show Label",
                                systemImage: showsLabel ? "tag.slash" : "tag", action: onToggleLabel)
-                    menuButton(
+                    menuIcon(
                         isArchived ? "Unarchive" : "Archive",
                         systemImage: isArchived ? "arrow.up.bin" : "archivebox",
                         action: onToggleArchive
                     )
-                    menuButton("Delete", systemImage: "trash", destructive: true, action: onDelete)
+                    menuIcon("Delete", systemImage: "trash", destructive: true, action: onDelete)
                 }
                 .transition(contentTransition)
             }
@@ -2255,22 +2242,11 @@ private struct NotebookContextMenu: View {
         .shadow(color: .black.opacity(0.38), radius: 14, y: 6)
     }
 
-    private func menuButton(_ label: String, systemImage: String, destructive: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(destructive ? Color(red: 1, green: 0.38, blue: 0.38) : .white.opacity(0.92))
-                .frame(width: 48, height: 48)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
-    }
-
-    private func colorSwatch(_ color: Color) -> some View {
-        let isSelected = color == selectedColor
+    private func colorSwatch(_ index: Int) -> some View {
+        let (name, color) = NotebookItem.colors[index]
+        let isSelected = index == selectedColor
         return Button {
-            onSelectColor(color)
+            onSelectColor(index)
         } label: {
             Circle()
                 .fill(color.gradient)
@@ -2284,11 +2260,13 @@ private struct NotebookContextMenu: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(name)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
 private struct NotebookCard: View {
-    var id: UUID = UUID()
+    var id: UUID?
     let title: String
     let tint: Color
     let width: CGFloat
@@ -2310,7 +2288,7 @@ private struct NotebookCard: View {
                 .colorMultiply(tint)
 
             Group {
-                if isRenaming, let renamingText, let focusedRenameID {
+                if isRenaming, let id, let renamingText, let focusedRenameID {
                     TextField("", text: renamingText, selection: $renameSelection, axis: .vertical)
                         .focused(focusedRenameID, equals: id)
                         .submitLabel(.done)
@@ -2325,10 +2303,10 @@ private struct NotebookCard: View {
                             renameSelection = TextSelection(range: text.startIndex..<text.endIndex)
                         }
                         .onReceive(NotificationCenter.default.publisher(for: UITextView.textDidBeginEditingNotification)) {
-                            selectAllIfFocused(from: $0, renamingText: renamingText)
+                            selectTitleOnFocus($0, text: renamingText, selection: $renameSelection)
                         }
                         .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)) {
-                            selectAllIfFocused(from: $0, renamingText: renamingText)
+                            selectTitleOnFocus($0, text: renamingText, selection: $renameSelection)
                         }
                 } else {
                     Text(title)
@@ -2361,20 +2339,6 @@ private struct NotebookCard: View {
         .compositingGroup()
         .accessibilityElement(children: isRenaming ? .contain : .ignore)
         .accessibilityLabel(title)
-    }
-
-    private func selectAllIfFocused(from notification: Notification, renamingText: Binding<String>) {
-        guard isRenaming,
-              let input = notification.object as? (any UIResponder & UITextInput),
-              input.isFirstResponder else { return }
-        DispatchQueue.main.async {
-            guard isRenaming, input.isFirstResponder else { return }
-            let text = renamingText.wrappedValue
-            renameSelection = TextSelection(range: text.startIndex..<text.endIndex)
-            if let allRange = input.textRange(from: input.beginningOfDocument, to: input.endOfDocument) {
-                input.selectedTextRange = allRange
-            }
-        }
     }
 }
 
@@ -2549,7 +2513,9 @@ private struct CanvasSurface: View {
         let isDimmed: Bool
     }
 
-    @State private var selection = ToolSelection()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let selection: ToolSelection
+    let saveSelection: (ToolSelection) throws -> Void
     @State private var drag: SwitcherDrag?
     @State private var statusChip: StatusChip?
     @State private var menuPosition: CGPoint = .zero
@@ -2570,7 +2536,7 @@ private struct CanvasSurface: View {
             onStatusMessage: showStatus,
             onSelectionAnchorChange: { anchor, animated in
                 if let anchor {
-                    if isMenuVisible && animated {
+                    if isMenuVisible && animated && !reduceMotion {
                         withAnimation(.spring(duration: 0.26, bounce: 0.25)) {
                             menuPosition = anchor
                         }
@@ -2647,9 +2613,10 @@ private struct CanvasSurface: View {
             .frame(width: 98, height: 40)
             .scaleEffect(isMenuVisible ? 1 : 0.65, anchor: .top)
             .opacity(isMenuVisible ? 1 : 0)
-            .animation(.spring(duration: 0.26, bounce: 0.25), value: isMenuVisible)
+            .animation(reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.25), value: isMenuVisible)
             .offset(x: clampedX - 49, y: clampedY - 20)
             .allowsHitTesting(isMenuVisible)
+            .accessibilityHidden(!isMenuVisible)
         }
         .overlay {
             ToolSwitcher(drag: drag, committedSelection: selection)
@@ -2697,7 +2664,7 @@ private struct CanvasSurface: View {
                     .id(statusChip.id)
                 }
             }
-            .animation(.spring(duration: 0.3, bounce: 0.25), value: statusChip)
+            .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.25), value: statusChip)
             .task(id: statusChip?.id) {
                 guard let current = statusChip else { return }
                 try? await Task.sleep(for: .milliseconds(1150))
@@ -2725,8 +2692,14 @@ private struct CanvasSurface: View {
         case .ended:
             guard var finished = drag else { return }
             finished.release(at: point, velocityY: gesture.velocity(in: gesture.view).y)
-            selection = finished.selection
-            guard finished.isCoasting else {
+            do {
+                try saveSelection(finished.selection)
+            } catch {
+                drag = nil
+                onError("Couldn’t save the tool settings. " + error.localizedDescription)
+                return
+            }
+            guard finished.isCoasting, !reduceMotion else {
                 drag = nil
                 return
             }

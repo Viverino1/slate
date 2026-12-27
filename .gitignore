@@ -10,3 +10,7 @@ build/
 *.ipa
 *.dSYM.zip
 *.dSYM
+
+# Local Xcode build products
+/Slate/.build-*/
+/main

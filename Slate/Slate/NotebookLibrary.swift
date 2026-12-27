@@ -1,11 +1,49 @@
 import SwiftUI
 
+func uniqueTitle(_ desired: String, among titles: [String]) -> String {
+    let taken = Set(titles.map { $0.lowercased() })
+    let base = desired.lowercased()
+    guard taken.contains(base) else { return desired }
+    var suffix = 1
+    while taken.contains("\(base)\(suffix)") { suffix += 1 }
+    return "\(desired)\(suffix)"
+}
+
+struct NotebookPage: Identifiable, Equatable, Codable {
+    let id: UUID
+    var title: String
+}
+
+enum PageChange {
+    case select(Int)
+    case rename(String)
+    case insertAfter
+    case delete
+}
+
 struct NotebookItem: Identifiable, Equatable, Codable {
     let id: UUID
     var title: String
     var colorIndex: Int
     var isArchived: Bool
     private var labelHidden: Bool?
+    var toolSelection: ToolSelection?
+
+    // Older indexes have one drawing named after the notebook. Keep that file in place.
+    fileprivate var storedPages: [NotebookPage]?
+    fileprivate var selectedPageIndex: Int?
+
+    var pages: [NotebookPage] {
+        if let storedPages, !storedPages.isEmpty { return storedPages }
+        return [NotebookPage(id: id, title: "Page 1")]
+    }
+
+    var pageIndex: Int {
+        guard let selectedPageIndex, pages.indices.contains(selectedPageIndex) else { return 0 }
+        return selectedPageIndex
+    }
+
+    var currentPage: NotebookPage { pages[pageIndex] }
 
     var showsLabel: Bool {
         get { labelHidden != true }
@@ -14,23 +52,24 @@ struct NotebookItem: Identifiable, Equatable, Codable {
 
     init(title: String, colorIndex: Int = 0) {
         id = UUID()
+        storedPages = [NotebookPage(id: id, title: "Untitled")]
         self.title = title
         self.colorIndex = colorIndex
         isArchived = false
     }
 
     var tint: Color {
-        Self.colors.indices.contains(colorIndex) ? Self.colors[colorIndex] : Self.colors[0]
+        Self.colors[Self.colors.indices.contains(colorIndex) ? colorIndex : 0].color
     }
 
-    static let colors: [Color] = [
-        Color(red: 0.16, green: 0.16, blue: 0.17), // Black
-        Color(red: 0.88, green: 0.18, blue: 0.16), // Red
-        Color(red: 0.94, green: 0.46, blue: 0.14), // Orange
-        Color(red: 0.96, green: 0.78, blue: 0.16), // Yellow
-        Color(red: 0.10, green: 0.56, blue: 0.40), // Green
-        Color(red: 0.12, green: 0.42, blue: 0.86), // Blue
-        Color(red: 0.62, green: 0.52, blue: 0.84)  // Lilac
+    static let colors: [(name: String, color: Color)] = [
+        ("Black", Color(red: 0.16, green: 0.16, blue: 0.17)),
+        ("Red", Color(red: 0.88, green: 0.18, blue: 0.16)),
+        ("Orange", Color(red: 0.94, green: 0.46, blue: 0.14)),
+        ("Yellow", Color(red: 0.96, green: 0.78, blue: 0.16)),
+        ("Green", Color(red: 0.10, green: 0.56, blue: 0.40)),
+        ("Blue", Color(red: 0.12, green: 0.42, blue: 0.86)),
+        ("Lilac", Color(red: 0.62, green: 0.52, blue: 0.84))
     ]
 }
 
@@ -75,6 +114,67 @@ final class NotebookLibrary {
 
     func canvasURL(for id: UUID) -> URL {
         directory.appending(path: id.uuidString + ".canvas")
+    }
+
+    var activeNotebook: NotebookItem? {
+        index.notebooks.first { $0.id == index.activeID }
+    }
+
+    func selectTools(_ selection: ToolSelection) throws {
+        guard let slot = index.notebooks.firstIndex(where: { $0.id == index.activeID }),
+              index.notebooks[slot].toolSelection != selection else { return }
+        var next = index
+        next.notebooks[slot].toolSelection = selection
+        try save(next)
+    }
+
+    func changePage(_ change: PageChange, in notebookID: UUID, pageID: UUID) throws {
+        guard let slot = index.notebooks.firstIndex(where: { $0.id == notebookID }) else { return }
+        var book = index.notebooks[slot]
+        var pages = book.pages
+        var position = book.pageIndex
+        guard pages[position].id == pageID else { return }
+
+        var created: URL?
+        var removed: URL?
+        switch change {
+        case .select(let target):
+            guard pages.indices.contains(target), target != position else { return }
+            position = target
+        case .rename(let title):
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != pages[position].title else { return }
+            let others = pages.filter { $0.id != pageID }.map(\.title)
+            pages[position].title = uniqueTitle(trimmed, among: others)
+        case .insertAfter:
+            position += 1
+            let title = uniqueTitle("Untitled", among: pages.map(\.title))
+            let page = NotebookPage(id: UUID(), title: title)
+            pages.insert(page, at: position)
+            created = canvasURL(for: page.id)
+        case .delete:
+            removed = canvasURL(for: pages.remove(at: position).id)
+            if pages.isEmpty {
+                let blank = NotebookPage(id: UUID(), title: "Untitled")
+                pages.append(blank)
+                created = canvasURL(for: blank.id)
+            }
+            position = min(position, pages.count - 1)
+        }
+
+        book.storedPages = pages
+        book.selectedPageIndex = position
+        var next = index
+        next.notebooks[slot] = book
+        // Publish only after the new file exists. Keep the old drawing until the index commits.
+        if let created { try InfiniteCanvasView.createBlankCanvas(at: created) }
+        do {
+            try save(next)
+        } catch {
+            if let created { try? InfiniteCanvasView.removeCanvas(at: created) }
+            throw error
+        }
+        if let removed { try InfiniteCanvasView.removeCanvas(at: removed) }
     }
 
     func add(_ notebook: NotebookItem, openImmediately: Bool = false) throws {
