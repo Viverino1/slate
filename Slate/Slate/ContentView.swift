@@ -1720,12 +1720,13 @@ struct ContentView: View {
     }
 }
 
-private struct MockPage: Identifiable, Equatable {
-    let id = UUID()
+private struct MockPage: Equatable {
     var title: String
 }
 
 private struct PageControlBar: View {
+    private static let pageGlass = Glass.clear.tint(.black.opacity(0.28))
+
     @Binding var pages: [MockPage]
     @Binding var activeIndex: Int
     @Binding var showPageMenu: Bool
@@ -1733,15 +1734,8 @@ private struct PageControlBar: View {
     let dismissRenameTrigger: Int
     let reduceMotion: Bool
 
-    @State private var showPageList = false
     @State private var renameText = ""
     @FocusState private var renameFocused: Bool
-    @State private var draggingPageID: UUID?
-    @State private var dragPageOffsetY: CGFloat = 0
-    @State private var dragStartPageIndex: Int?
-    @State private var dragStartWindowY: CGFloat = 0
-    @State private var lastPageDragEndedAt: TimeInterval = 0
-
     private var currentTitle: String {
         pages.indices.contains(activeIndex) ? pages[activeIndex].title : "Page 1"
     }
@@ -1794,6 +1788,25 @@ private struct PageControlBar: View {
         renameFocused = false
     }
 
+    private func showPageActions() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.42, bounce: 0.30)) {
+            showPageMenu = true
+        }
+    }
+
+    private func insertPageAfterCurrent() {
+        guard pages.indices.contains(activeIndex) else { return }
+        let titles = Set(pages.map(\.title))
+        var number = activeIndex + 2
+        while titles.contains("Page \(number)") { number += 1 }
+        withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.30, bounce: 0.16)) {
+            showPageMenu = false
+            pages.insert(MockPage(title: "Page \(number)"), at: activeIndex + 1)
+            activeIndex += 1
+        }
+    }
+
     private func deleteCurrentPage() {
         guard pages.indices.contains(activeIndex) else { return }
         withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.30, bounce: 0.16)) {
@@ -1811,17 +1824,11 @@ private struct PageControlBar: View {
 
     var body: some View {
         let pillShape = Capsule()
-        let rowHeight: CGFloat = 46
-        let visibleRows = min(pages.count, 6)
-        let listHeight = CGFloat(visibleRows) * rowHeight
 
         VStack(spacing: 10) {
             if showPageMenu {
                 pageActionMenu
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.82, anchor: .bottom).combined(with: .opacity))
-            } else if showPageList {
-                pageListPopout(listHeight: listHeight, rowHeight: rowHeight)
-                    .transition(reduceMotion ? .opacity : .scale(scale: 0.90, anchor: .bottom).combined(with: .opacity))
             }
 
             HStack(spacing: 10) {
@@ -1832,7 +1839,7 @@ private struct PageControlBar: View {
                         .font(.system(size: 18, weight: .medium))
                         .foregroundStyle(.white.opacity(activeIndex > 0 ? 0.92 : 0.32))
                         .frame(width: 56, height: 56)
-                        .glassEffect(.clear.tint(.black.opacity(0.28)).interactive(), in: Circle())
+                        .glassEffect(Self.pageGlass.interactive(), in: Circle())
                         .shadow(color: .black.opacity(0.38), radius: 14, y: 6)
                         .contentShape(Circle())
                 }
@@ -1877,29 +1884,13 @@ private struct PageControlBar: View {
                             .padding(.horizontal, 20)
                             .frame(height: 56)
                             .contentShape(Capsule())
-                            .overlay {
-                                NotebookGestureOverlay(
-                                    onTap: {
-                                        withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.42, bounce: 0.26)) {
-                                            showPageMenu = false
-                                            showPageList.toggle()
-                                        }
-                                    },
-                                    onLongPress: { recognizer in
-                                        guard recognizer.state == .began else { return }
-                                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                        withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.42, bounce: 0.30)) {
-                                            showPageList = false
-                                            showPageMenu = true
-                                        }
-                                    }
-                                )
-                            }
+                            .onLongPressGesture(minimumDuration: 0.28, maximumDistance: 20, perform: showPageActions)
+                            .accessibilityAction(named: "Page actions", showPageActions)
                     }
                 }
                 .frame(height: 56)
                 .clipShape(pillShape)
-                .glassEffect(.clear.tint(.black.opacity(0.28)).interactive(), in: pillShape)
+                .glassEffect(Self.pageGlass.interactive(), in: pillShape)
                 .shadow(color: .black.opacity(0.38), radius: 14, y: 6)
 
                 Button {
@@ -1909,7 +1900,7 @@ private struct PageControlBar: View {
                         .font(.system(size: 18, weight: .medium))
                         .foregroundStyle(.white.opacity(activeIndex < pages.count - 1 ? 0.92 : 0.32))
                         .frame(width: 56, height: 56)
-                        .glassEffect(.clear.tint(.black.opacity(0.28)).interactive(), in: Circle())
+                        .glassEffect(Self.pageGlass.interactive(), in: Circle())
                         .shadow(color: .black.opacity(0.38), radius: 14, y: 6)
                         .contentShape(Circle())
                 }
@@ -1937,7 +1928,7 @@ private struct PageControlBar: View {
     }
 
     private var pageActionMenu: some View {
-        let menuWidth: CGFloat = 112
+        let menuWidth: CGFloat = 160
         let pointerSize: CGFloat = 10
         let shape = PopoverBubbleShape(
             pointerX: menuWidth / 2,
@@ -1946,13 +1937,14 @@ private struct PageControlBar: View {
             pointsUp: false
         )
         return HStack(spacing: 0) {
+            menuIcon("Insert page after", systemImage: "plus", action: insertPageAfterCurrent)
             menuIcon("Rename page", systemImage: "pencil", action: beginRename)
             menuIcon("Delete page", systemImage: "trash", destructive: true, action: deleteCurrentPage)
         }
         .padding(8)
         .frame(width: menuWidth, height: 64)
         .padding(.bottom, pointerSize)
-        .glassEffect(.clear.tint(.black.opacity(0.28)).interactive(), in: shape)
+        .glassEffect(Self.pageGlass.interactive(), in: shape)
         .shadow(color: .black.opacity(0.38), radius: 14, y: 6)
     }
 
@@ -1966,177 +1958,6 @@ private struct PageControlBar: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
-    }
-
-    private func pageListPopout(listHeight: CGFloat, rowHeight: CGFloat) -> some View {
-        let pointerSize: CGFloat = 10
-        let popoutWidth: CGFloat = 296
-        let shape = PopoverBubbleShape(
-            pointerX: popoutWidth / 2,
-            pointerSize: pointerSize,
-            cornerRadius: 28,
-            pointsUp: false
-        )
-        let rowSpacing: CGFloat = 4
-        let step = rowHeight + rowSpacing
-        let maxVisible = min(pages.count, 6)
-        let scrollHeight = CGFloat(maxVisible) * rowHeight + CGFloat(max(0, maxVisible - 1)) * rowSpacing
-
-        return ReorderablePageScrollView(
-            initialIndex: activeIndex,
-            itemCount: pages.count,
-            rowHeight: rowHeight,
-            rowSpacing: rowSpacing,
-            onLongPress: { state, contentPoint, windowPoint in
-                handlePageRowLongPress(
-                    state: state,
-                    contentPoint: contentPoint,
-                    windowPoint: windowPoint,
-                    rowHeight: rowHeight,
-                    rowSpacing: rowSpacing
-                )
-            }
-        ) {
-            VStack(spacing: rowSpacing) {
-                ForEach(Array(pages.enumerated()), id: \.element.id) { index, page in
-                    let isSelected = index == activeIndex
-                    let isDragging = draggingPageID == page.id
-
-                    HStack(spacing: 12) {
-                        Text("\(index + 1)")
-                            .font(.system(size: 13, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(isSelected ? .black : .white.opacity(0.60))
-                            .frame(width: 24, height: 24)
-                            .background {
-                                Circle()
-                                    .fill(isSelected ? Color.white : Color.white.opacity(0.12))
-                            }
-
-                        Text(page.title)
-                            .font(.system(size: 15, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(.white.opacity(isSelected ? 1.0 : 0.84))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-
-                        Spacer(minLength: 4)
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(height: rowHeight)
-                    .background {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(.white.opacity(isDragging ? 0.18 : (isSelected ? 0.12 : 0.0)))
-                    }
-                    .scaleEffect(isDragging ? 1.03 : 1.0)
-                    .offset(y: isDragging ? dragPageOffsetY : 0)
-                    .zIndex(isDragging ? 10 : 0)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        guard draggingPageID == nil,
-                              CACurrentMediaTime() - lastPageDragEndedAt > 0.15 else { return }
-                        selectIndex(index)
-                        withAnimation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.28, bounce: 0.14)) {
-                            showPageList = false
-                        }
-                    }
-                }
-            }
-            .padding(8)
-        }
-        .frame(width: popoutWidth, height: scrollHeight + 16)
-        .padding(.bottom, pointerSize)
-        .glassEffect(.clear.tint(.black.opacity(0.28)), in: shape)
-        .shadow(color: .black.opacity(0.40), radius: 18, y: 8)
-    }
-
-    private func handlePageRowLongPress(
-        state: UIGestureRecognizer.State,
-        contentPoint: CGPoint,
-        windowPoint: CGPoint,
-        rowHeight: CGFloat,
-        rowSpacing: CGFloat
-    ) {
-        let step = rowHeight + rowSpacing
-
-        switch state {
-        case .began:
-            guard !pages.isEmpty else { return }
-            let rawIdx = Int(floor((contentPoint.y - 8 + rowSpacing / 2) / step))
-            let startIdx = min(max(rawIdx, 0), pages.count - 1)
-            dragStartWindowY = windowPoint.y
-            dragStartPageIndex = startIdx
-            dragPageOffsetY = 0
-            withAnimation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.22, bounce: 0.18)) {
-                draggingPageID = pages[startIdx].id
-            }
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-
-        case .changed:
-            guard let pageID = draggingPageID,
-                  let startIdx = dragStartPageIndex,
-                  let currentIdx = pages.firstIndex(where: { $0.id == pageID }) else { return }
-
-            let translationY = windowPoint.y - dragStartWindowY
-            var offsetFromCurrent = translationY - CGFloat(currentIdx - startIdx) * step
-            if abs(offsetFromCurrent) > step * 0.55 {
-                let shiftSlots = Int((offsetFromCurrent / step).rounded())
-                let targetIdx = min(max(currentIdx + shiftSlots, 0), pages.count - 1)
-                if targetIdx != currentIdx {
-                    let activeID = pages.indices.contains(activeIndex) ? pages[activeIndex].id : nil
-                    withAnimation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.24, bounce: 0.14)) {
-                        let moved = pages.remove(at: currentIdx)
-                        pages.insert(moved, at: targetIdx)
-                        if let activeID, let newActive = pages.firstIndex(where: { $0.id == activeID }) {
-                            activeIndex = newActive
-                        }
-                    }
-                    offsetFromCurrent = translationY - CGFloat(targetIdx - startIdx) * step
-                    let minOff = -CGFloat(targetIdx) * step - 4
-                    let maxOff = CGFloat(pages.count - 1 - targetIdx) * step + 4
-                    dragPageOffsetY = min(max(offsetFromCurrent, minOff), maxOff)
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    return
-                }
-            }
-
-            let minOff = -CGFloat(currentIdx) * step - 4
-            let maxOff = CGFloat(pages.count - 1 - currentIdx) * step + 4
-            dragPageOffsetY = min(max(offsetFromCurrent, minOff), maxOff)
-
-        case .ended, .cancelled, .failed:
-            if draggingPageID != nil {
-                lastPageDragEndedAt = CACurrentMediaTime()
-                withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.28, bounce: 0.16)) {
-                    draggingPageID = nil
-                    dragPageOffsetY = 0
-                    dragStartPageIndex = nil
-                }
-            }
-
-        default:
-            break
-        }
-    }
-
-    private func darkGlassBackground<S: Shape>(in shape: S) -> some View {
-        shape.fill(
-            LinearGradient(
-                colors: [.black.opacity(0.24), .black.opacity(0.36)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        )
-    }
-
-    private func darkGlassBorder<S: InsettableShape>(in shape: S) -> some View {
-        shape.strokeBorder(
-            LinearGradient(
-                colors: [.white.opacity(0.24), .white.opacity(0.05), .white.opacity(0.14)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            lineWidth: 0.75
-        )
     }
 }
 
@@ -2301,122 +2122,6 @@ private struct NotebookGestureOverlay: UIViewRepresentable {
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.onTap = onTap
         context.coordinator.onLongPress = onLongPress
-    }
-}
-
-private struct ReorderablePageScrollView<Content: View>: UIViewRepresentable {
-    let initialIndex: Int
-    let itemCount: Int
-    let rowHeight: CGFloat
-    let rowSpacing: CGFloat
-    let onLongPress: (UIGestureRecognizer.State, CGPoint, CGPoint) -> Void
-    @ViewBuilder let content: () -> Content
-
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var hostController: UIHostingController<Content>
-        var onLongPress: (UIGestureRecognizer.State, CGPoint, CGPoint) -> Void
-        weak var scrollView: UIScrollView?
-        var didInitialScroll = false
-
-        init(
-            rootView: Content,
-            onLongPress: @escaping (UIGestureRecognizer.State, CGPoint, CGPoint) -> Void
-        ) {
-            let controller = UIHostingController(rootView: rootView)
-            controller.sizingOptions = .intrinsicContentSize
-            controller.safeAreaRegions = []
-            controller.view.backgroundColor = .clear
-            controller.view.clipsToBounds = false
-            controller.view.translatesAutoresizingMaskIntoConstraints = false
-            self.hostController = controller
-            self.onLongPress = onLongPress
-        }
-
-        @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
-            guard let scrollView else { return }
-            switch recognizer.state {
-            case .began:
-                scrollView.isScrollEnabled = false
-            case .ended, .cancelled, .failed:
-                scrollView.isScrollEnabled = true
-            default:
-                break
-            }
-            let contentPoint = recognizer.location(in: hostController.view)
-            let windowPoint = recognizer.location(in: nil)
-            onLongPress(recognizer.state, contentPoint, windowPoint)
-        }
-
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let scrollView else { return true }
-            let panState = scrollView.panGestureRecognizer.state
-            return panState != .began && panState != .changed
-        }
-
-        func gestureRecognizer(
-            _ gestureRecognizer: UIGestureRecognizer,
-            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-        ) -> Bool {
-            if let scrollView, otherGestureRecognizer === scrollView.panGestureRecognizer {
-                return gestureRecognizer.state == .possible
-            }
-            return true
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(rootView: content(), onLongPress: onLongPress)
-    }
-
-    func makeUIView(context: Context) -> UIScrollView {
-        let scrollView = UIScrollView()
-        scrollView.backgroundColor = .clear
-        scrollView.showsVerticalScrollIndicator = false
-        scrollView.showsHorizontalScrollIndicator = false
-        scrollView.alwaysBounceVertical = true
-        scrollView.clipsToBounds = true
-        context.coordinator.scrollView = scrollView
-
-        let hostView = context.coordinator.hostController.view!
-        scrollView.addSubview(hostView)
-        NSLayoutConstraint.activate([
-            hostView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
-            hostView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
-            hostView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
-            hostView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
-            hostView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor)
-        ])
-
-        let longPress = UILongPressGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.handleLongPress(_:))
-        )
-        longPress.minimumPressDuration = 0.22
-        longPress.allowableMovement = 14
-        longPress.delegate = context.coordinator
-        scrollView.addGestureRecognizer(longPress)
-
-        return scrollView
-    }
-
-    func updateUIView(_ scrollView: UIScrollView, context: Context) {
-        context.coordinator.hostController.rootView = content()
-        context.coordinator.onLongPress = onLongPress
-
-        if !context.coordinator.didInitialScroll {
-            context.coordinator.didInitialScroll = true
-            DispatchQueue.main.async {
-                scrollView.layoutIfNeeded()
-                let step = rowHeight + rowSpacing
-                let contentHeight = CGFloat(itemCount) * rowHeight + CGFloat(max(0, itemCount - 1)) * rowSpacing + 16
-                let visibleHeight = scrollView.bounds.height
-                guard visibleHeight > 0, contentHeight > visibleHeight else { return }
-                let targetCenterY = 8 + CGFloat(initialIndex) * step + rowHeight / 2
-                let maxOffsetY = max(0, contentHeight - visibleHeight)
-                let clampedY = min(max(targetCenterY - visibleHeight / 2, 0), maxOffsetY)
-                scrollView.setContentOffset(CGPoint(x: 0, y: clampedY), animated: false)
-            }
-        }
     }
 }
 
