@@ -41,6 +41,7 @@ struct PenArtwork: View {
                 .offset(x: 109)
         }
         .frame(width: 128, height: 28)
+        .drawingGroup()
         .shadow(color: .black.opacity(0.45), radius: 3, y: 2)
     }
 }

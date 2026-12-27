@@ -296,7 +296,7 @@ private struct ToolTipArtwork: View {
                         }
                         .blendMode(.sourceAtop)
                 }
-                .compositingGroup()
+                .drawingGroup()
                 .shadow(color: .black.opacity(0.35), radius: 3, y: 2)
         }
     }

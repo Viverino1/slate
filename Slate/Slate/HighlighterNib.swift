@@ -4,7 +4,7 @@ import CoreGraphics
 /// editable as vector geometry at every zoom level.
 struct HighlighterNib {
     private let width: CGFloat = 18
-    private let transform: CGAffineTransform
+    let transform: CGAffineTransform
 
     init(roll: CGFloat = 0) {
         transform = CGAffineTransform(rotationAngle: 0.14 + roll).scaledBy(x: 0.4, y: 1)

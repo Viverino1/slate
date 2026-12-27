@@ -356,12 +356,15 @@ enum ShapeRecognizer {
                 guard chordLen >= 24.0 / zoom else { continue }
 
                 // Measure straightness of segment i..j
-                var maxLineErr: CGFloat = 0
+                let dx = b.x - a.x
+                let dy = b.y - a.y
+                var maxCross: CGFloat = 0
                 for step in 0...span {
                     let pt = points[(i + step) % n]
-                    maxLineErr = max(maxLineErr, perpendicularDistance(pt, from: a, to: b))
+                    let cross = abs(dx * (a.y - pt.y) - (a.x - pt.x) * dy)
+                    if cross > maxCross { maxCross = cross }
                 }
-                let lineRatio = maxLineErr / chordLen
+                let lineRatio = (maxCross / chordLen) / chordLen
                 guard lineRatio < 0.065 else { continue }
 
                 // Measure circularity of the remaining arc around midpoint(a, b) with radius = chordLen / 2
@@ -601,26 +604,57 @@ enum ShapeRecognizer {
     }
 
     private static func rdp(_ points: [CGPoint], epsilon: CGFloat) -> [CGPoint] {
-        guard points.count > 2, let first = points.first, let last = points.last else {
-            return points
+        guard points.count > 2 else { return points }
+        var result: [CGPoint] = [points[0]]
+        result.reserveCapacity(points.count / 4 + 2)
+        rdpRange(points, start: 0, end: points.count - 1, epsilon: epsilon, into: &result)
+        return result
+    }
+
+    private static func rdpRange(
+        _ points: [CGPoint],
+        start: Int,
+        end: Int,
+        epsilon: CGFloat,
+        into result: inout [CGPoint]
+    ) {
+        guard end - start > 1 else {
+            result.append(points[end])
+            return
         }
+        let first = points[start]
+        let last = points[end]
+        let dx = last.x - first.x
+        let dy = last.y - first.y
+        let len = hypot(dx, dy)
 
         var maxDist: CGFloat = 0
-        var maxIdx = 0
-        for i in 1..<(points.count - 1) {
-            let d = perpendicularDistance(points[i], from: first, to: last)
-            if d > maxDist {
-                maxDist = d
-                maxIdx = i
+        var maxIdx = start
+        if len > 1e-6 {
+            let invLen = 1.0 / len
+            for i in (start + 1)..<end {
+                let p = points[i]
+                let d = abs(dx * (first.y - p.y) - (first.x - p.x) * dy) * invLen
+                if d > maxDist {
+                    maxDist = d
+                    maxIdx = i
+                }
+            }
+        } else {
+            for i in (start + 1)..<end {
+                let d = distance(points[i], first)
+                if d > maxDist {
+                    maxDist = d
+                    maxIdx = i
+                }
             }
         }
 
         if maxDist > epsilon {
-            let left = rdp(Array(points[0...maxIdx]), epsilon: epsilon)
-            let right = rdp(Array(points[maxIdx...]), epsilon: epsilon)
-            return Array(left.dropLast()) + right
+            rdpRange(points, start: start, end: maxIdx, epsilon: epsilon, into: &result)
+            rdpRange(points, start: maxIdx, end: end, epsilon: epsilon, into: &result)
         } else {
-            return [first, last]
+            result.append(last)
         }
     }
 
@@ -628,14 +662,14 @@ enum ShapeRecognizer {
         guard vertices.count >= 3, diag > 1e-4 else { return .greatestFiniteMagnitude }
         var sumSq: CGFloat = 0
         for pt in points {
-            var best = CGFloat.greatestFiniteMagnitude
+            var bestSq = CGFloat.greatestFiniteMagnitude
             for i in 0..<vertices.count {
                 let a = vertices[i]
                 let b = vertices[(i + 1) % vertices.count]
-                let d = segmentDistance(pt, from: a, to: b)
-                if d < best { best = d }
+                let dSq = segmentDistanceSquared(pt, from: a, to: b)
+                if dSq < bestSq { bestSq = dSq }
             }
-            sumSq += best * best
+            sumSq += bestSq
         }
         return sqrt(sumSq / CGFloat(points.count)) / (diag * 0.5)
     }
@@ -794,18 +828,32 @@ enum ShapeRecognizer {
         return abs(dx * (a.y - p.y) - (a.x - p.x) * dy) / len
     }
 
-    private static func segmentDistance(_ p: CGPoint, from a: CGPoint, to b: CGPoint) -> CGFloat {
+    private static func segmentDistanceSquared(_ p: CGPoint, from a: CGPoint, to b: CGPoint) -> CGFloat {
         let dx = b.x - a.x
         let dy = b.y - a.y
         let lenSq = dx * dx + dy * dy
-        guard lenSq > 1e-8 else { return distance(p, a) }
+        guard lenSq > 1e-8 else {
+            let ex = p.x - a.x
+            let ey = p.y - a.y
+            return ex * ex + ey * ey
+        }
         let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
-        let proj = CGPoint(x: a.x + t * dx, y: a.y + t * dy)
-        return distance(p, proj)
+        let rx = p.x - (a.x + t * dx)
+        let ry = p.y - (a.y + t * dy)
+        return rx * rx + ry * ry
     }
 
     private static func maxPerpendicularDistance(of points: [CGPoint], from a: CGPoint, to b: CGPoint) -> CGFloat {
-        points.reduce(0) { max($0, perpendicularDistance($1, from: a, to: b)) }
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let len = hypot(dx, dy)
+        guard len > 1e-6 else {
+            return points.reduce(0) { max($0, distance($1, a)) }
+        }
+        let maxCross = points.reduce(0 as CGFloat) { best, p in
+            max(best, abs(dx * (a.y - p.y) - (a.x - p.x) * dy))
+        }
+        return maxCross / len
     }
 
     private static func circumcircle(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint) -> (CGPoint, CGFloat)? {

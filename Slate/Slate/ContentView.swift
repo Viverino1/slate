@@ -58,6 +58,7 @@ struct ContentView: View {
     @State private var trayGlobalFrame: CGRect = .zero
     @State private var shelfGlobalFrame: CGRect = .zero
     @State private var scrollOffsetX: CGFloat = 0
+    @State private var shelfScroll = ShelfScrollBox()
     @State private var scrollPosition = ScrollPosition(x: 0)
     @State private var secondaryScrollAnchorX: CGFloat?
     @State private var pullCreateTracking = false
@@ -112,7 +113,7 @@ struct ContentView: View {
         let maxNorm = normalCount > 0
             ? max(0, 40 + CGFloat(normalCount - 1) * step + Self.bookWidth + 40 - max(320, trayGlobalFrame.width))
             : 0
-        if scrollOffsetX > maxNorm {
+        if shelfScroll.x > maxNorm {
             scrollPosition.scrollTo(x: maxNorm)
         }
     }
@@ -170,7 +171,8 @@ struct ContentView: View {
     }
 
     private func createNewNotebook(step: CGFloat) {
-        let pullRight = max(0, -scrollOffsetX)
+        let pullRight = max(0, -shelfScroll.x)
+        scrollOffsetX = shelfScroll.x
         let title = uniqueNotebookTitle(for: "Untitled")
         let newBook = NotebookItem(title: title)
         if library.activeID != nil { canvasActions.flush?() }
@@ -277,6 +279,7 @@ struct ContentView: View {
         let gen = menuGeneration
         let wasMounted = menuBookID == id
         menuBookID = id
+        scrollOffsetX = shelfScroll.x
         if let idx = notebooks.firstIndex(where: { $0.id == id }) {
             menuBookIndex = idx
             menuBookArchived = notebooks[idx].isArchived
@@ -574,7 +577,7 @@ struct ContentView: View {
             archiveRevealOpacity = 0.80
         } completion: {
             if archiveRevealGen == gen, !archiveRevealArmed {
-                let currentPast = scrollOffsetX - maxNormalOffset
+                let currentPast = shelfScroll.x - maxNormalOffset
                 if currentPast > Self.overscrollBuffer {
                     didOverscrollForArchiveReveal = true
                     archivePeekVisible = true
@@ -603,7 +606,7 @@ struct ContentView: View {
         let firstArchivedRight = 40 + CGFloat(normalCount) * step + Self.separatorGap + bookWidth + 40
         let maxExpandedOffset = max(0, expandedWidth - viewportWidth)
         let targetX = min(maxExpandedOffset, max(0, firstArchivedRight - viewportWidth))
-        if targetX > scrollOffsetX + 2 {
+        if targetX > shelfScroll.x + 2 {
             let anim: Animation = reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.46, bounce: 0.24)
             withAnimation(anim) {
                 scrollPosition.scrollTo(x: targetX)
@@ -628,7 +631,7 @@ struct ContentView: View {
         }
         guard abs(delta.height) <= bookHeight * 0.65 else { return updated }
         let otherNormal = otherNormalCount(excluding: drag.sourceIndex)
-        let dragCenterLocalX = drag.originCenter.x + delta.width - (trayGlobalFrame.minX - scrollOffsetX)
+        let dragCenterLocalX = drag.originCenter.x + delta.width - (trayGlobalFrame.minX - shelfScroll.x)
         let currentNormalCount = updated.targetArchived ? otherNormal : (otherNormal + 1)
         let boundaryX = separatorLocalX(
             normalCount: currentNormalCount,
@@ -658,7 +661,7 @@ struct ContentView: View {
         let otherNormal = otherNormalCount(excluding: drag.sourceIndex)
         let visibleTotal = showArchived ? notebooks.count - 1 : otherNormal
         let otherArchived = max(0, visibleTotal - otherNormal)
-        let rowStartX = trayGlobalFrame.minX - scrollOffsetX
+        let rowStartX = trayGlobalFrame.minX - shelfScroll.x
         let dragLeftX = drag.originCenter.x + drag.offset.width - rowStartX - bookWidth / 2
         if showArchived && drag.targetArchived {
             let archivedStart = 40 + CGFloat(otherNormal) * step + Self.separatorGap
@@ -688,7 +691,7 @@ struct ContentView: View {
     ) -> CGPoint {
         let leftX = slotLeftX(for: index, isArchivedSlot: isArchivedSlot, step: step, showSeparator: showSeparator)
         return CGPoint(
-            x: trayGlobalFrame.minX - scrollOffsetX + leftX + bookWidth / 2,
+            x: trayGlobalFrame.minX - shelfScroll.x + leftX + bookWidth / 2,
             y: rowGlobalFrame.minY + travel / 2
         )
     }
@@ -705,7 +708,7 @@ struct ContentView: View {
         let sideMargin: CGFloat = 40
         let bookMinX = slotLeftX(for: index, isArchivedSlot: isArchivedSlot, step: step, showSeparator: showSeparator)
         let bookMaxX = bookMinX + bookWidth
-        let visibleMinX = scrollOffsetX
+        let visibleMinX = shelfScroll.x
         let visibleMaxX = visibleMinX + viewportWidth
         let maxOffset = max(0, totalRowWidth - viewportWidth)
 
@@ -737,7 +740,7 @@ struct ContentView: View {
         let maxOffset = max(0, totalRowWidth - viewportWidth)
         switch pan.state {
         case .began:
-            secondaryScrollAnchorX = scrollOffsetX
+            secondaryScrollAnchorX = shelfScroll.x
             if menuVisible { dismissMenu() }
             if dragBook == nil, let session = activeGesture, pressedBookID == session.id {
                 let isArchivedSlot = session.sourceIndex < notebooks.count ? notebooks[session.sourceIndex].isArchived : false
@@ -1140,14 +1143,6 @@ struct ContentView: View {
                     ForEach(Array(visibleNotebooks.enumerated()), id: \.element.id) { index, item in
                         let isFloating = dragBook?.id == item.id || settlingBook?.id == item.id || archivingBook?.id == item.id
                         let slot = visualSlot(for: index, drag: dragBook, insertionSlot: activeInsertion?.slot)
-                        let center = slotGlobalCenter(
-                            for: index,
-                            isArchivedSlot: item.isArchived,
-                            showSeparator: hasSeparator,
-                            bookWidth: bookWidth,
-                            step: step,
-                            travel: travel
-                        )
                         let leftX = slotLeftX(
                             for: slot,
                             isArchivedSlot: item.isArchived,
@@ -1195,6 +1190,14 @@ struct ContentView: View {
                                         }
                                     },
                                     onLongPress: { recognizer in
+                                        let center = slotGlobalCenter(
+                                            for: index,
+                                            isArchivedSlot: item.isArchived,
+                                            showSeparator: hasSeparator,
+                                            bookWidth: bookWidth,
+                                            step: step,
+                                            travel: travel
+                                        )
                                         handleBookGesture(
                                             recognizer,
                                             item: item,
@@ -1237,7 +1240,16 @@ struct ContentView: View {
             .onScrollGeometryChange(for: CGFloat.self) { scrollGeometry in
                 scrollGeometry.contentOffset.x
             } action: { _, newValue in
-                scrollOffsetX = newValue
+                shelfScroll.x = newValue
+                let needsLiveScrollOffset = menuBookID != nil
+                    || creationReveal?.compensateScroll == true
+                    || didOverscrollForPullCreate
+                    || didOverscrollForArchiveReveal
+                    || newValue < -Self.overscrollBuffer
+                    || (hasArchivedBooks && !showArchived && newValue > maxNormalOffset + Self.overscrollBuffer)
+                if needsLiveScrollOffset, scrollOffsetX != newValue {
+                    scrollOffsetX = newValue
+                }
                 let pullRight = max(0, -newValue)
                 if lowered && pullCreateTracking {
                     if pullRight > Self.overscrollBuffer {
@@ -1304,16 +1316,20 @@ struct ContentView: View {
                         }
                     }
                     pullCreateTracking = true
-                    didOverscrollForPullCreate = scrollOffsetX < -Self.overscrollBuffer
+                    didOverscrollForPullCreate = shelfScroll.x < -Self.overscrollBuffer
                     archiveRevealTracking = !showArchived && hasArchivedBooks
                     archiveRevealArmed = false
-                    let currentPastEnd = scrollOffsetX - maxNormalOffset
+                    let currentPastEnd = shelfScroll.x - maxNormalOffset
                     if !showArchived && hasArchivedBooks && currentPastEnd > Self.overscrollBuffer {
+                        scrollOffsetX = shelfScroll.x
                         didOverscrollForArchiveReveal = true
                         archivePeekVisible = true
                     } else {
                         didOverscrollForArchiveReveal = false
                         archivePeekVisible = false
+                    }
+                    if didOverscrollForPullCreate {
+                        scrollOffsetX = shelfScroll.x
                     }
                 } else if oldPhase == .interacting {
                     let shouldCreate = newBookArmed
@@ -1409,6 +1425,8 @@ struct ContentView: View {
             CanvasSurface(
                 url: library.activeNotebook.map { library.canvasURL(for: $0.currentPage.id) },
                 switchDirection: canvasSwitchDirection,
+                travel: travel,
+                step: step,
                 reveal: { track($0, travel: travel, step: step) },
                 onShowPages: {
                     guard !lowered, !pagesOpen else { return }
@@ -1437,6 +1455,7 @@ struct ContentView: View {
                 selection: library.activeNotebook?.toolSelection ?? ToolSelection(),
                 saveSelection: library.selectTools
             )
+            .equatable()
             .clipShape(.rect(cornerRadius: radius, style: .circular))
             .overlay(alignment: .top) {
                 CanvasRim(radius: radius)
@@ -2279,13 +2298,16 @@ private struct NotebookCard: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            Image(.notebookPages)
-                .resizable()
-                .interpolation(.high)
-            Image(.notebookCover)
-                .resizable()
-                .interpolation(.high)
-                .colorMultiply(tint)
+            ZStack {
+                Image(.notebookPages)
+                    .resizable()
+                    .interpolation(.high)
+                Image(.notebookCover)
+                    .resizable()
+                    .interpolation(.high)
+                    .colorMultiply(tint)
+            }
+            .drawingGroup()
 
             Group {
                 if isRenaming, let id, let renamingText, let focusedRenameID {
@@ -2498,9 +2520,15 @@ private struct ShelfMenuDismissTap: UIGestureRecognizerRepresentable {
     }
 }
 
-private struct CanvasSurface: View {
+private final class ShelfScrollBox {
+    var x: CGFloat = 0
+}
+
+private struct CanvasSurface: View, Equatable {
     let url: URL?
     let switchDirection: Int
+    let travel: CGFloat
+    let step: CGFloat
     let reveal: (UIPanGestureRecognizer) -> Void
     let onShowPages: () -> Void
     let onInteractionBegan: () -> Void
@@ -2516,6 +2544,14 @@ private struct CanvasSurface: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let selection: ToolSelection
     let saveSelection: (ToolSelection) throws -> Void
+
+    static func == (lhs: CanvasSurface, rhs: CanvasSurface) -> Bool {
+        lhs.url == rhs.url
+            && lhs.switchDirection == rhs.switchDirection
+            && lhs.travel == rhs.travel
+            && lhs.step == rhs.step
+            && lhs.selection == rhs.selection
+    }
     @State private var drag: SwitcherDrag?
     @State private var statusChip: StatusChip?
     @State private var menuPosition: CGPoint = .zero

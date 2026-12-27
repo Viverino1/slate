@@ -42,6 +42,7 @@ struct LassoArtwork: View {
             .clipShape(profile)
             .overlay(profile.stroke(.white.opacity(0.24), lineWidth: 0.7))
             .frame(width: 128, height: 34)
+            .drawingGroup()
             .shadow(color: .black.opacity(0.45), radius: 3, y: 2)
     }
 }
