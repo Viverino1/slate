@@ -89,13 +89,28 @@ vertex QuadVertexOut fullscreenQuadVertex(uint vid [[vertex_id]]) {
     return out;
 }
 
+inline float sdGeminiStar(float2 p, float R, float k) {
+    // 8-way fold into octant 0 <= q.y <= q.x
+    float2 a = abs(p);
+    float2 q = (a.x >= a.y) ? a : float2(a.y, a.x);
+    float C = k * R;
+    float2 c = float2(C, C);
+    float2 tip = float2(R, 0.0);
+    float rc = length(tip - c);
+    float2 tangent = float2(-C, C - R);
+    if (dot(q - tip, tangent) < 0.0) {
+        return length(q - tip);
+    }
+    return rc - length(q - c);
+}
+
 fragment float4 dotGridFragment(QuadVertexOut in [[stage_in]],
                                 constant CanvasUniforms &u [[buffer(0)]]) {
     float2 viewPt = in.position.xy * u.invScale;
     float2 worldRel = u.gridPhase + viewPt / u.zoom;
     float2 nearest = round(worldRel / u.gridSpacing) * u.gridSpacing;
-    float distWorld = length(worldRel - nearest);
-    float distPx = (distWorld - u.gridRadius) * u.zoom * u.scale;
+    float distWorld = sdGeminiStar(worldRel - nearest, u.gridRadius, 1.05);
+    float distPx = distWorld * u.zoom * u.scale;
     float cov = clamp(0.5 - distPx, 0.0, 1.0);
     float3 rgb = mix(u.bgColor.rgb, u.gridColor.rgb, u.gridColor.a * cov);
     return float4(rgb, 1.0);

@@ -1971,7 +1971,7 @@ final class CanvasMetalRenderer {
             scale: scale,
             invScale: 1.0 / scale,
             gridSpacing: Float(state.gridSpacing),
-            gridRadius: 1.5,
+            gridRadius: 2.8,
             bgColor: rgba(state.bgColor),
             gridColor: rgba(state.gridColor)
         )
