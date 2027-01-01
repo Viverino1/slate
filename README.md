@@ -3,11 +3,11 @@
 Slate is a handwritten note-taking app for iPad and Apple Pencil. Each page is an infinite canvas. The tools slide in from the left edge when you need them and disappear when you lift your finger.
 
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/tool-switcher.png">
-  <img src="docs/slate-demo.webp" width="826" alt="Slate’s tool switcher beside a water molecule sketch. The demo switches from a yellow highlighter in Gen Chem 1 to a blue pen in Chem Lab and back.">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/notebooks.png">
+  <img src="docs/slate-demo.webp" width="826" alt="Slate’s notebook shelf above a sketch of a water molecule. From left to right, the covers are green CHEM135, black MATH141, red CMSC132, and blue FIRE120.">
 </picture>
 
-Each notebook remembers its own tool and color. In the [demo](docs/slate-demo.webp), you can draw a heating curve in blue, return to your chemistry notes, and keep highlighting in yellow without opening the tool switcher again.
+Each notebook remembers its own tool and color. In the [demo](docs/slate-demo.webp), you can check off a research task in FIRE120 with a blue pen and return to CHEM135 with the yellow highlighter still selected. Swipe up with three fingers, then tap the right arrow to open the heating curve on the next CHEM135 page.
 
 ## Writing and drawing
 
